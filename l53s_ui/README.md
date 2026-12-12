@@ -1,0 +1,61 @@
+# l53s_ui – the l53s look
+
+Shared design kit for all l53s tools: terminal style, neon color schemes, monospace font,
+boot screen, sidebar, status bar, settings and four languages.
+Copy the `l53s_ui` folder next to a new tool and every tool looks the same.
+Color scheme, font, size and language are stored once in `%APPDATA%\l53s\`
+and apply to all l53s tools.
+
+## A new tool in 20 lines
+
+```python
+import customtkinter as ctk
+from l53s_ui import BrandApp, Page, button, register, t
+
+register({
+    "hello":   ("Hello", "Hallo", "Hola", "Bonjour"),
+    "d_hello": ("my first module", "mein erstes Modul", "mi primer módulo", "mon premier module"),
+})
+
+class HelloPage(Page):
+    key = "hello"                      # title = t("hello"), subtitle = t("d_hello")
+
+    def build(self):
+        panel = self.panel()
+        button(panel, "run", self.run).pack(padx=16, pady=14, anchor="w")
+        self.term = self.terminal()
+
+    def run(self):
+        self.term.run("hello --world")
+        self.term.ok("it works")
+
+class MyTool(BrandApp):
+    NAME = "MYTOOL"
+    VERSION = "1.0"
+    ICON = "icon.ico"                  # optional, shown in the taskbar only
+    PAGES = [HelloPage]
+
+MyTool().mainloop()
+```
+
+## Building blocks
+
+| Name | What it does |
+|---|---|
+| `Page` | one sidebar module; `panel()`, `row()`, `folder_row()`, `terminal()`, `bg()` for background work, `confirm()` |
+| `button(parent, text, cmd, kind)` | `[ TEXT ]` button, kind = `primary`, `ghost` or `danger` |
+| `label`, `section` | text and `── HEADING` labels |
+| `Terminal` | output box: `run(cmd)`, `ok()`, `info()`, `warn()`, `err()`, `out()` |
+| `Meter` | label + bar that turns yellow / red when full |
+| `ScrollFrame` | scroll area whose scrollbar only appears when needed |
+| `BrandApp.WEBSITE` | project URL, adds a "check for updates" button that opens `<url>/releases/latest` |
+| `BrandApp.status_items()` | override to show live values in the status bar |
+
+## Design rules
+
+- Dark background, one accent color per scheme, no light mode.
+- Monospace font everywhere.
+- Square corners, thin 1 px accent borders.
+- Titles: `> TITLE_IN_CAPS`, subtitles and hints: `// lower case comment`.
+- Messages: `[+]` success, `[*]` info, `[!]` warning, `[-]` error.
+- Users can only pick from the tested schemes, fonts and sizes, so a tool can't become unreadable.
