@@ -1,17 +1,18 @@
 <div align="center">
 
 ```
-                     ██      ███████ ██████  ███████
-                     ██      ██           ██ ██
-                     ██      ███████  █████  ███████
-                     ██           ██      ██      ██
-                     ███████ ███████ ██████  ███████
-
-███    ███ ██    ██ ██      ████████ ██ ████████  ██████   ██████  ██
-████  ████ ██    ██ ██         ██    ██    ██    ██    ██ ██    ██ ██
-██ ████ ██ ██    ██ ██         ██    ██    ██    ██    ██ ██    ██ ██
-██  ██  ██ ██    ██ ██         ██    ██    ██    ██    ██ ██    ██ ██
-██      ██  ██████  ███████    ██    ██    ██     ██████   ██████  ███████
+██╗     ███████╗██████╗ ███████╗
+██║     ██╔════╝╚════██╗██╔════╝
+██║     ███████╗ █████╔╝███████╗
+██║     ╚════██║ ╚═══██╗╚════██║
+███████╗███████║██████╔╝███████║
+╚══════╝╚══════╝╚═════╝ ╚══════╝
+███╗   ███╗██╗   ██╗██╗  ████████╗██╗████████╗ ██████╗  ██████╗ ██╗
+████╗ ████║██║   ██║██║  ╚══██╔══╝██║╚══██╔══╝██╔═══██╗██╔═══██╗██║
+██╔████╔██║██║   ██║██║     ██║   ██║   ██║   ██║   ██║██║   ██║██║
+██║╚██╔╝██║██║   ██║██║     ██║   ██║   ██║   ██║   ██║██║   ██║██║
+     ██║ ╚═╝ ██║╚██████╔╝███████╗██║   ██║   ██║   ╚██████╔╝╚██████╔╝███████╗
+     ╚═╝     ╚═╝ ╚═════╝ ╚══════╝╚═╝   ╚═╝   ╚═╝    ╚═════╝  ╚═════╝ ╚══════╝
 ```
 
 **8 tools. 1 window. Zero bloat.**
@@ -43,11 +44,6 @@ l53s@multitool:~$ ./multitool --help
 [*] save your favorite folders and jump there with one click
 [+] runs fully local · no account · no telemetry · no ads
 ```
-
-The **l53s Multitool** bundles the little tools you normally google for into one fast window.
-No installer wizards, no subscriptions, nothing running in the background. Just open it and get things done.
-
----
 
 ## ▌ Features
 
@@ -106,14 +102,6 @@ After that just double-click `Multitool.exe`, or right-click it → **Pin to Sta
 python -m pip install --user customtkinter
 pythonw main.py
 ```
-</details>
-
-<details>
-<summary><b>"Windows protected your PC" / Unknown publisher?</b></summary>
-
-The exe is built on your own PC and isn't signed, so SmartScreen doesn't know it yet.
-Click **More info → Run anyway**. You can read every line of code in this repository.
-</details>
 
 ---
 
@@ -142,7 +130,6 @@ assets/            files copied next to the exe
 ```
 
 Built with Python and [customtkinter](https://github.com/TomSchimansky/CustomTkinter), packed with [PyInstaller](https://pyinstaller.org).
-Want your own tool in the same look? Check out [`l53s_ui`](l53s_ui/README.md).
 
 ---
 
