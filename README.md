@@ -70,12 +70,20 @@ l53s@multitool:~$ ./multitool --help
     <td align="center"><img src="docs/screenshots/notes.png" alt="Notes"><br><sub><b>Notes</b></sub></td>
   </tr>
   <tr>
+    <td align="center"><img src="docs/screenshots/sort.png" alt="Sort folder"><br><sub><b>Sort folder</b></sub></td>
     <td align="center"><img src="docs/screenshots/duplicates.png" alt="Duplicates"><br><sub><b>Duplicates</b></sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/screenshots/largest.png" alt="Largest files"><br><sub><b>Largest files</b></sub></td>
+    <td align="center"><img src="docs/screenshots/checksum.png" alt="Checksum"><br><sub><b>Checksum</b></sub></td>
+  </tr>
+  <tr>
     <td align="center"><img src="docs/screenshots/network.png" alt="Network"><br><sub><b>Network</b></sub></td>
+    <td align="center"><img src="docs/screenshots/cleanup.png" alt="Cleanup"><br><sub><b>Cleanup</b></sub></td>
   </tr>
   <tr>
     <td align="center"><img src="docs/screenshots/boot.png" alt="Boot screen"><br><sub><b>Boot screen</b></sub></td>
-    <td align="center"><img src="docs/screenshots/settings.png" alt="Settings"><br><sub><b>Color schemes</b></sub></td>
+    <td align="center"><img src="docs/screenshots/settings.png" alt="Color schemes"><br><sub><b>Color schemes</b></sub></td>
   </tr>
 </table>
 
@@ -102,6 +110,7 @@ After that just double-click `Multitool.exe`, or right-click it → **Pin to Sta
 python -m pip install --user customtkinter
 pythonw main.py
 ```
+</details>
 
 ---
 
