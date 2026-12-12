@@ -22,8 +22,11 @@
 ![Python](https://img.shields.io/badge/python-3.9%2B-b26bff?style=for-the-badge&logo=python&logoColor=white)
 ![Version](https://img.shields.io/badge/version-1.0-b26bff?style=for-the-badge)
 ![License](https://img.shields.io/badge/license-MIT-b26bff?style=for-the-badge)
+[![Discord](https://img.shields.io/badge/discord-l53s-5865F2?style=for-the-badge&logo=discord&logoColor=white)](#-contact)
 
-[**⬇ Download**](../../releases/latest) · [Features](#-features) · [Get started](#-get-started) · [Safety](#-safe-by-design)
+[**⬇ Download**](../../releases/latest) · [Features](#-features) · [Get started](#-get-started) · [Safety](#-safe-by-design) · [Contact](#-contact)
+
+💬 **Questions, ideas or problems? Message me on Discord: `l53s`**
 
 </div>
 
@@ -142,10 +145,23 @@ Built with Python and [customtkinter](https://github.com/TomSchimansky/CustomTki
 
 ---
 
+## ▌ Contact
+
+```
+l53s@multitool:~$ ./contact --discord
+[+] discord: l53s
+```
+
+Questions, ideas for new features or problems with the tool?
+Add **`l53s`** on Discord and send me a message. I read everything and I am happy about feedback.
+
+---
+
 <div align="center">
 
 ```
 [+] made by l53s
+[+] discord: l53s
 ```
 
 MIT License · see [LICENSE](LICENSE)
