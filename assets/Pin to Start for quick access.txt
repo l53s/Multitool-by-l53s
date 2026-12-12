@@ -1,0 +1,29 @@
+﻿l53s // MULTITOOL  -  Pin to Start for quick access
+==================================================
+
+EN
+--
+You don't have to open this folder every time.
+
+1. Move Multitool.exe to where it should stay
+   (e.g. Documents\Tools). Do this BEFORE pinning,
+   moving it afterwards breaks the pin.
+2. Right-click Multitool.exe and choose:
+     - "Pin to Start"   -> start menu
+     - "Show more options" > "Pin to taskbar"   -> taskbar
+     - "Show more options" > "Send to" > "Desktop (create shortcut)"
+3. From now on start the tool with one click from there.
+
+
+DE
+--
+Du musst nicht jedes Mal in diesen Ordner.
+
+1. Verschiebe Multitool.exe dorthin, wo sie bleiben soll
+   (z. B. Dokumente\Tools). Mach das VOR dem Anheften,
+   sonst funktioniert die Verknüpfung nicht mehr.
+2. Rechtsklick auf Multitool.exe und wähle:
+     - "An Start anheften"   -> Startmenü
+     - "Weitere Optionen anzeigen" > "An Taskleiste anheften"   -> Taskleiste
+     - "Weitere Optionen anzeigen" > "Senden an" > "Desktop (Verknüpfung erstellen)"
+3. Ab jetzt startest du das Tool mit einem Klick von dort.
