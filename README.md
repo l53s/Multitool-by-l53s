@@ -91,24 +91,28 @@ The sidebar groups the 11 modules into **System · Files · Media · Network** �
 
 <table>
   <tr>
-    <td align="center"><img src="screenshots/system.png" alt="System info"><br><sub><b>System info</b></sub></td>
-    <td align="center"><img src="screenshots/notes.png" alt="Notes"><br><sub><b>Notes</b></sub></td>
+    <td align="center"><img src="screenshots/system.png" alt="System info"><br><sub><b>System info</b> — CPU, GPU + driver, RAM, drives</sub></td>
+    <td align="center"><img src="screenshots/download.png" alt="Media download"><br><sub><b>Download</b> — MP3 / MP4 up to 4K</sub></td>
   </tr>
   <tr>
-    <td align="center"><img src="screenshots/sort.png" alt="Sort folder"><br><sub><b>Sort folder</b></sub></td>
+    <td align="center"><img src="screenshots/convert.png" alt="Convert to MP3"><br><sub><b>Convert</b> — video/audio → MP3</sub></td>
+    <td align="center"><img src="screenshots/backup.png" alt="Backup"><br><sub><b>Backup</b> — save & restore your data</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="screenshots/notes.png" alt="Notes"><br><sub><b>Notes</b></sub></td>
+    <td align="center"><img src="screenshots/network.png" alt="Network"><br><sub><b>Network</b></sub></td>
+  </tr>
+  <tr>
     <td align="center"><img src="screenshots/duplicates.png" alt="Duplicates"><br><sub><b>Duplicates</b></sub></td>
+    <td align="center"><img src="screenshots/sort.png" alt="Sort folder"><br><sub><b>Sort folder</b></sub></td>
   </tr>
   <tr>
     <td align="center"><img src="screenshots/largest.png" alt="Largest files"><br><sub><b>Largest files</b></sub></td>
     <td align="center"><img src="screenshots/checksum.png" alt="Checksum"><br><sub><b>Checksum</b></sub></td>
   </tr>
   <tr>
-    <td align="center"><img src="screenshots/network.png" alt="Network"><br><sub><b>Network</b></sub></td>
     <td align="center"><img src="screenshots/cleanup.png" alt="Cleanup"><br><sub><b>Cleanup</b></sub></td>
-  </tr>
-  <tr>
-    <td align="center"><img src="screenshots/boot.png" alt="Boot screen"><br><sub><b>Boot screen</b></sub></td>
-    <td align="center"><img src="screenshots/settings.png" alt="Color schemes"><br><sub><b>Color schemes</b></sub></td>
+    <td align="center"><img src="screenshots/settings.png" alt="Color schemes"><br><sub><b>13 color schemes</b></sub></td>
   </tr>
 </table>
 
