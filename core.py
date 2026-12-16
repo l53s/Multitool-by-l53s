@@ -38,6 +38,68 @@ def ram():
     return m.total - m.avail, m.total
 
 
+def _ps(script):
+    """Run a PowerShell script hidden and return stdout, or '' on any failure."""
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=0x08000000, timeout=20)
+        return (out.stdout or "").strip()
+    except Exception:
+        return ""
+
+
+_HW_PS = r"""
+$c = Get-CimInstance Win32_Processor | Select-Object -First 1
+$g = Get-CimInstance Win32_VideoController
+$r = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
+$o = [ordered]@{
+  cpu = $c.Name; cores = $c.NumberOfCores; threads = $c.NumberOfLogicalProcessors
+  mhz = $c.MaxClockSpeed; ram = $r
+  gpus = @($g | ForEach-Object {
+    $dd = ''
+    if ($_.DriverDate) { $dd = $_.DriverDate.ToString('yyyy-MM-dd') }
+    [ordered]@{ name = $_.Name; driver = $_.DriverVersion; date = $dd }
+  })
+}
+$o | ConvertTo-Json -Depth 4 -Compress
+"""
+
+
+def hardware():
+    """CPU string, GPU list (name/driver/date) and total RAM, via one CIM query.
+    Best-effort: returns a dict with empty parts if the query fails."""
+    info = {"cpu": "", "gpus": [], "ram_total": 0}
+    try:
+        d = json.loads(_ps(_HW_PS))
+    except Exception:
+        return info
+    name = (d.get("cpu") or "").strip()
+    cores, mhz = d.get("cores"), d.get("mhz")
+    threads = d.get("threads") or os.cpu_count()
+    parts = [name] if name else []
+    if cores and threads:
+        parts.append(f"{cores}C / {threads}T")
+    elif threads:
+        parts.append(f"{threads}T")
+    if mhz:
+        parts.append(f"{mhz / 1000:.1f} GHz")
+    info["cpu"] = "  ·  ".join(parts)
+    try:
+        info["ram_total"] = int(d.get("ram") or 0)
+    except (TypeError, ValueError):
+        pass
+    gpus = d.get("gpus") or []
+    if isinstance(gpus, dict):
+        gpus = [gpus]
+    for g in gpus:
+        info["gpus"].append({"name": (g.get("name") or "").strip(),
+                             "driver": (g.get("driver") or "").strip(),
+                             "date": (g.get("date") or "").strip()})
+    return info
+
+
 def uptime():
     k32 = ctypes.windll.kernel32
     k32.GetTickCount64.restype = ctypes.c_ulonglong
@@ -272,6 +334,73 @@ def load_notes():
 
 def save_notes(notes):
     NOTES_FILE.write_text(json.dumps(notes, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+# ── backup / restore ──
+# Everything the tool stores lives flat in one folder (DATA_DIR = %APPDATA%\l53s):
+# notes, settings, language and anything added in future versions. A backup simply
+# zips that folder; a restore unzips it back — so new data is covered automatically.
+import zipfile
+from l53s_ui.storage import DATA_DIR
+
+BACKUP_MARK = "l53s-multitool-backup"
+_MANIFEST = "l53s-backup.json"
+
+
+def backup_targets():
+    """All files the tool currently stores (flat list under DATA_DIR)."""
+    if not DATA_DIR.exists():
+        return []
+    return [f for f in sorted(DATA_DIR.iterdir()) if f.is_file()]
+
+
+def make_backup(dest_dir):
+    """Zip all l53s data into dest_dir and return the backup file path."""
+    files = backup_targets()
+    if not files:
+        raise RuntimeError("no-data")
+    dest = Path(dest_dir)
+    dest.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M")
+    out = dest / f"{BACKUP_MARK}-{stamp}.zip"
+    n = 1
+    while out.exists():
+        out = dest / f"{BACKUP_MARK}-{stamp}-{n}.zip"
+        n += 1
+    manifest = {"tool": "l53s-multitool",
+                "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "files": [f.name for f in files]}
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr(_MANIFEST, json.dumps(manifest, ensure_ascii=False, indent=2))
+        for f in files:
+            z.write(f, f.name)          # stored by bare name → flat, portable
+    return out
+
+
+def restore_backup(zip_path):
+    """Restore a backup zip into DATA_DIR. Returns how many files were restored.
+    Only flat, path-free entries are extracted (protects against zip traversal)."""
+    try:
+        zf = zipfile.ZipFile(Path(zip_path))
+    except Exception:
+        raise RuntimeError("bad")
+    with zf:
+        names = zf.namelist()
+        if _MANIFEST not in names:
+            raise RuntimeError("bad")
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        count = 0
+        for name in names:
+            if name == _MANIFEST:
+                continue
+            base = os.path.basename(name)
+            if not base or name != base:     # reject folders / any path or ".."
+                continue
+            (DATA_DIR / base).write_bytes(zf.read(name))
+            count += 1
+    if count == 0:
+        raise RuntimeError("bad")
+    return count
 
 
 def open_in_explorer(path):

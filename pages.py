@@ -1,30 +1,43 @@
+import threading
 import tkinter as tk
+from datetime import date
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
 import core
+import media
 from core import human
 from l53s_ui import Page, Meter, ScrollFrame, button, label, section, font, t
-from l53s_ui.brand import C, DANGER
+from l53s_ui.brand import C, DANGER, MUTED
 
 
 class SystemPage(Page):
     key = "sysinfo"
+    category = "system"
 
     def build(self):
         info = core.system_info()
         p = self.panel()
         section(p, t("host")).pack(anchor="w", padx=16, pady=(12, 4))
         grid = ctk.CTkFrame(p, fg_color="transparent")
-        grid.pack(fill="x", padx=16, pady=(0, 14))
-        rows = [(t("computer"), info["node"]), (t("system"), info["os"]), ("cpu", info["cpu"]), (t("uptime"), "")]
-        for i, (k, v) in enumerate(rows):
-            label(grid, f"{k.lower():<10}", muted=True).grid(row=i, column=0, sticky="w", pady=2)
-            val = label(grid, v, anchor="w")
+        grid.pack(fill="x", padx=16, pady=(0, 10))
+        rows = [("computer", t("computer"), info["node"]),
+                ("system",   t("system"),   info["os"]),
+                ("cpu",      "cpu",          "…"),
+                ("gpu",      "gpu",          "…"),
+                ("driver",   t("driver"),    "…"),
+                ("uptime",   t("uptime"),    "")]
+        self.vals = {}
+        for i, (code, lab, v) in enumerate(rows):
+            label(grid, f"{lab.lower():<10}", muted=True).grid(row=i, column=0, sticky="nw", pady=2)
+            val = label(grid, v, anchor="w", wraplength=560, justify="left")
             val.grid(row=i, column=1, sticky="w", padx=(12, 0), pady=2)
-        self.uptime = val
+            self.vals[code] = val
+        self.uptime = self.vals["uptime"]
+        self.drv_note = label(p, "", muted=True, size=11, wraplength=640, justify="left")
+        self.drv_note.pack(anchor="w", padx=16, pady=(0, 10))
 
         p = self.panel()
         section(p, "ram").pack(anchor="w", padx=16, pady=(12, 6))
@@ -40,6 +53,51 @@ class SystemPage(Page):
             m.pack(fill="x", padx=10, pady=(6, 10))
             self.drives[d] = m
         self.refresh()
+        # CPU/GPU/driver come from a slow PowerShell query → load off the UI thread,
+        # then fill in via the main-thread timer (safe, unlike after() from a thread).
+        self._hw = None
+        threading.Thread(target=self._load_hw, daemon=True).start()
+        self.later(150, self._poll_hw)
+
+    def _load_hw(self):
+        try:
+            self._hw = core.hardware()
+        except Exception:
+            self._hw = {"cpu": "", "gpus": [], "ram_total": 0}
+
+    def _poll_hw(self):
+        if self._hw is None:
+            self.later(150, self._poll_hw)
+        else:
+            self._fill_hw(self._hw)
+
+    @staticmethod
+    def _drv_status(datestr):
+        if not datestr:
+            return "unknown"
+        try:
+            y, m, d = map(int, datestr.split("-"))
+            return "ok" if (date.today() - date(y, m, d)).days <= 180 else "old"
+        except Exception:
+            return "unknown"
+
+    def _fill_hw(self, hw):
+        if not self.winfo_exists():
+            return
+        self.vals["cpu"].configure(text=hw.get("cpu") or "?")
+        gpus = hw.get("gpus") or []
+        self.vals["gpu"].configure(text="\n".join(g["name"] for g in gpus if g["name"]) or "?")
+        lines, need_note = [], False
+        for g in gpus:
+            if not (g["driver"] or g["date"]):
+                continue
+            st = self._drv_status(g["date"])
+            word = {"ok": t("drv_ok"), "old": t("drv_old"), "unknown": t("drv_unknown")}[st]
+            lines.append(" · ".join(x for x in (g["driver"], g["date"], word) if x))
+            need_note = need_note or st != "ok"
+        self.vals["driver"].configure(text="\n".join(lines) or "?")
+        if need_note:
+            self.drv_note.configure(text="// " + t("drv_note"))
 
     def refresh(self):
         used, total = core.ram()
@@ -53,6 +111,7 @@ class SystemPage(Page):
 
 class SortPage(Page):
     key = "sort"
+    category = "files"
 
     def build(self):
         p = self.panel()
@@ -99,6 +158,7 @@ class SortPage(Page):
 
 class DuplicatesPage(Page):
     key = "dupes"
+    category = "files"
     MAX_GROUPS = 200
 
     def build(self):
@@ -200,6 +260,7 @@ class DuplicatesPage(Page):
 
 class BiggestPage(Page):
     key = "biggest"
+    category = "files"
 
     def build(self):
         p = self.panel()
@@ -229,6 +290,7 @@ class BiggestPage(Page):
 
 class HashPage(Page):
     key = "checksum"
+    category = "files"
 
     def build(self):
         p = self.panel()
@@ -288,6 +350,7 @@ class HashPage(Page):
 
 class NetworkPage(Page):
     key = "network"
+    category = "network"
 
     def build(self):
         p = self.panel()
@@ -364,6 +427,7 @@ class NetworkPage(Page):
 
 class CleanupPage(Page):
     key = "cleanup"
+    category = "system"
 
     def build(self):
         p = self.panel()
@@ -423,6 +487,7 @@ class CleanupPage(Page):
 
 class NotesPage(Page):
     key = "notes"
+    category = "files"
 
     def build(self):
         self.notes = core.load_notes()
@@ -541,4 +606,231 @@ class NotesPage(Page):
                 w.bind("<Double-Button-1>", lambda e, n=n: self.open(n))
 
 
-PAGES = [SystemPage, NotesPage, SortPage, DuplicatesPage, BiggestPage, HashPage, NetworkPage, CleanupPage]
+class DownloadPage(Page):
+    key = "download"
+    category = "media"
+
+    # MP4 resolutions (max height) and MP3 bitrates
+    VIDEO_Q = ["Best", "4K", "2K", "1080p", "720p", "480p", "360p"]
+    AUDIO_Q = ["320k", "256k", "192k", "128k"]
+    VMAP = {"Best": None, "4K": 2160, "2K": 1440, "1080p": 1080,
+            "720p": 720, "480p": 480, "360p": 360}
+
+    def build(self):
+        p = self.panel()
+        r = self.row(p, (14, 6))
+        label(r, "URL>", color=C.accent, bold=True, width=50, anchor="w").pack(side="left")
+        self.url = ctk.CTkEntry(r, height=38, placeholder_text="https://youtube.com/watch?v=…")
+        self.url.pack(side="left", fill="x", expand=True)
+
+        r = self.row(p, (6, 6))
+        label(r, "FMT>", color=C.accent, bold=True, width=50, anchor="w").pack(side="left")
+        self.fmt = ctk.CTkSegmentedButton(r, values=["MP3", "MP4"], height=36, command=self.switch_fmt)
+        self.fmt.set("MP3")
+        self.fmt.pack(side="left")
+        self.quality = ctk.CTkOptionMenu(r, values=self.VIDEO_Q, height=36, width=120)
+        self.quality.set("Best")
+
+        r = self.row(p, (6, 6))
+        label(r, "LOGIN>", color=C.accent, bold=True, width=50, anchor="w").pack(side="left")
+        self.cookies = ctk.CTkOptionMenu(r, values=["Off", "Chrome", "Edge", "Firefox", "Brave", "Opera"],
+                                         height=36, width=130)
+        self.cookies.set("Off")
+        self.cookies.pack(side="left")
+        label(r, "// " + t("login_hint"), muted=True, size=12).pack(side="left", padx=(12, 0))
+
+        self.folder = self.folder_row(p, media.DOWNLOADS)
+        r = self.row(p, (0, 14))
+        self.btn = button(r, t("download_now"), self.start, width=170)
+        self.btn.pack(side="left")
+        self.note = label(p, "", muted=True, size=12, wraplength=620, justify="left")
+        self.note.pack(anchor="w", padx=16, pady=(0, 10))
+        self.term = self.terminal()
+        self.switch_fmt("MP3")
+        self.check_env()
+
+    def switch_fmt(self, value):
+        # same dropdown serves both: resolutions for MP4, bitrates for MP3
+        if value == "MP4":
+            self.quality.configure(values=self.VIDEO_Q)
+            self.quality.set("Best")
+        else:
+            self.quality.configure(values=self.AUDIO_Q)
+            self.quality.set("192k")
+        self.quality.pack(side="left", padx=(10, 0))
+
+    def check_env(self):
+        if not media.ytdlp_version():
+            self.note.configure(text="[!] " + t("no_ytdlp"), text_color=DANGER)
+        elif not media.find_ffmpeg():
+            self.note.configure(text="[!] " + t("no_ffmpeg"), text_color=C.accent)
+        else:
+            self.note.configure(text="// yt-dlp " + media.ytdlp_version() + "  ·  ffmpeg ok", text_color=MUTED)
+
+    def start(self):
+        url = self.url.get().strip()
+        if not url:
+            return
+        if not media.ytdlp_version():
+            return messagebox.showerror("l53s", t("no_ytdlp"))
+        folder = self.get_folder(self.folder)
+        if not folder:
+            return
+        fmt = self.fmt.get().lower()
+        qsel = self.quality.get()
+        if fmt == "mp4":
+            quality, bitrate = self.VMAP.get(qsel), "192"
+        else:
+            quality, bitrate = None, qsel.rstrip("k")
+        browser = self.cookies.get().lower()
+        cookies = None if browser == "off" else browser
+        self.term.run(f"download --{fmt} -q {qsel} \"{url}\"")
+
+        def on_line(tag, text):
+            self.after(0, lambda: getattr(self.term, {"progress": "info", "ok": "ok",
+                       "info": "info", "err": "err"}.get(tag, "out"))(text))
+
+        def work():
+            try:
+                title = media.download(url, fmt, quality, folder, on_line, cookies, bitrate)
+                self.after(0, lambda: self.term.ok(f"saved: {title}"))
+            except media.BotCheck:
+                self.after(0, lambda: self.term.err(t("bot_check")))
+            except media.NeedFfmpeg:
+                self.after(0, lambda: self.term.err(t("need_ffmpeg")))
+            except Exception as e:
+                self.after(0, lambda e=e: self.term.err(str(e)))
+
+        self.bg(work, lambda _: None, self.btn)
+
+
+class ConvertPage(Page):
+    key = "convert"
+    category = "media"
+
+    def build(self):
+        p = self.panel()
+        self.files = []
+        r = self.row(p, (14, 6))
+        self.pick_btn = button(r, t("pick_videos"), self.pick, kind="ghost", width=170)
+        self.pick_btn.pack(side="left")
+        label(r, "BITRATE>", color=C.accent, bold=True).pack(side="left", padx=(16, 8))
+        self.bitrate = ctk.CTkOptionMenu(r, values=["128k", "192k", "256k", "320k"], height=36, width=110)
+        self.bitrate.set("192k")
+        self.bitrate.pack(side="left")
+
+        self.folder = self.folder_row(p)
+        label(p, "// " + t("convert_hint"), muted=True, size=12).pack(anchor="w", padx=16, pady=(0, 6))
+        r = self.row(p, (0, 14))
+        self.btn = button(r, t("convert_now"), self.start, width=170)
+        self.btn.pack(side="left")
+        self.note = label(p, "", muted=True, size=12)
+        self.note.pack(anchor="w", padx=16, pady=(0, 10))
+        self.term = self.terminal()
+        if not media.find_ffmpeg():
+            self.note.configure(text="[!] " + t("no_ffmpeg"), text_color=DANGER)
+
+    def pick(self):
+        chosen = filedialog.askopenfilenames(
+            filetypes=[("Video / audio", "*.mp4 *.mkv *.avi *.mov *.webm *.m4a *.wav *.flac *.aac"),
+                       ("All files", "*.*")])
+        if chosen:
+            self.files = list(chosen)
+            self.term.run(f"queue {len(self.files)} file(s)")
+            for f in self.files:
+                self.term.out(f"    {f}")
+
+    def start(self):
+        if not self.files:
+            return self.pick()
+        if not media.find_ffmpeg():
+            return messagebox.showerror("l53s", t("no_ffmpeg"))
+        out = Path(self.folder.get()).expanduser()
+        out = out if out.is_dir() else None
+        bitrate = self.bitrate.get()
+        files = list(self.files)
+
+        def on_line(tag, text):
+            self.after(0, lambda: self.term.info(text))
+
+        def work():
+            done = []
+            for f in files:
+                try:
+                    dest = media.to_mp3(f, out, bitrate, on_line)
+                    self.after(0, lambda d=dest: self.term.ok(f"→ {d.name}"))
+                    done.append(dest)
+                except Exception as e:
+                    self.after(0, lambda e=e, f=f: self.term.err(f"{Path(f).name}: {e}"))
+            return done
+
+        def finished(done):
+            self.term.ok(t("converted", len(done)))
+            self.files = []
+        self.bg(work, finished, self.btn, self.pick_btn)
+
+
+class BackupPage(Page):
+    key = "backup"
+    category = "system"
+
+    def build(self):
+        p = self.panel()
+        section(p, t("bk_create")).pack(anchor="w", padx=16, pady=(12, 4))
+        label(p, "// " + t("bk_hint"), muted=True, size=12, wraplength=620,
+              justify="left").pack(anchor="w", padx=16, pady=(0, 6))
+        self.folder = self.folder_row(p, core.DOWNLOADS)
+        r = self.row(p, (0, 14))
+        self.save_btn = button(r, t("bk_save"), self.save, width=200)
+        self.save_btn.pack(side="left")
+
+        p = self.panel()
+        section(p, t("bk_restore")).pack(anchor="w", padx=16, pady=(12, 4))
+        label(p, "// " + t("bk_restore_hint"), muted=True, size=12, wraplength=620,
+              justify="left").pack(anchor="w", padx=16, pady=(0, 6))
+        r = self.row(p, (0, 14))
+        self.load_btn = button(r, t("bk_pick"), self.restore, kind="ghost", width=200)
+        self.load_btn.pack(side="left")
+
+        self.term = self.terminal()
+
+    def save(self):
+        folder = self.get_folder(self.folder)
+        if not folder:
+            return
+        if not core.backup_targets():
+            return self.term.err(t("bk_none"))
+        self.term.run(f'backup --save "{folder}"')
+        self.bg(lambda: core.make_backup(folder),
+                lambda path: self.term.ok(t("bk_done", path)), self.save_btn)
+
+    def restore(self):
+        path = filedialog.askopenfilename(
+            title="l53s backup",
+            initialdir=str(core.DOWNLOADS),
+            filetypes=[("l53s backup", "*.zip"), ("All files", "*.*")])
+        if not path:
+            return
+        if not self.confirm(t("bk_confirm")):
+            return
+        self.term.run(f'backup --restore "{path}"')
+
+        def work():
+            try:
+                return ("ok", core.restore_backup(path))
+            except Exception:
+                return ("bad", 0)
+
+        def done(res):
+            tag, count = res
+            if tag == "bad":
+                self.term.err(t("bk_bad"))
+            else:
+                self.term.ok(t("bk_restored", count))
+                messagebox.showinfo("l53s", t("bk_restart"))
+
+        self.bg(work, done, self.load_btn)
+
+
+PAGES = [SystemPage, CleanupPage, BackupPage, NotesPage, SortPage, DuplicatesPage,
+         BiggestPage, HashPage, DownloadPage, ConvertPage, NetworkPage]

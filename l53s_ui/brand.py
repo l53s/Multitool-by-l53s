@@ -17,12 +17,22 @@ MUTED = "#5f6e76"
 WARN = "#ffb000"
 DANGER = "#ff3b5c"
 
+# Every scheme is a bright accent on the fixed dark background, so text always stays
+# readable. Only accent / dim / tint / hover change — never the text or background colors.
 SCHEMES = {
-    "purple": {"accent": "#b26bff", "dim": "#5a3a86", "tint": "#1a0f2b", "hover": "#2a1845"},
-    "green":  {"accent": "#00ff9c", "dim": "#0d6b45", "tint": "#06231a", "hover": "#0b3a2a"},
-    "cyan":   {"accent": "#00e5ff", "dim": "#0b6676", "tint": "#04222a", "hover": "#083844"},
-    "orange": {"accent": "#ffb000", "dim": "#7a5600", "tint": "#251a00", "hover": "#3a2a00"},
-    "red":    {"accent": "#ff2e4d", "dim": "#7d1a2a", "tint": "#26070d", "hover": "#3d0c16"},
+    "purple":  {"accent": "#b26bff", "dim": "#5a3a86", "tint": "#1a0f2b", "hover": "#2a1845"},
+    "blue":    {"accent": "#4c8dff", "dim": "#1f4a85", "tint": "#0a1626", "hover": "#12264a"},
+    "cyan":    {"accent": "#00e5ff", "dim": "#0b6676", "tint": "#04222a", "hover": "#083844"},
+    "teal":    {"accent": "#1fd1b3", "dim": "#0e6b5c", "tint": "#04231f", "hover": "#083a33"},
+    "green":   {"accent": "#00ff9c", "dim": "#0d6b45", "tint": "#06231a", "hover": "#0b3a2a"},
+    "lime":    {"accent": "#a6e22e", "dim": "#5c7a15", "tint": "#1a2606", "hover": "#2a3a0b"},
+    "yellow":  {"accent": "#ffd21f", "dim": "#7a6300", "tint": "#251e00", "hover": "#3a2f00"},
+    "orange":  {"accent": "#ffb000", "dim": "#7a5600", "tint": "#251a00", "hover": "#3a2a00"},
+    "coral":   {"accent": "#ff7a59", "dim": "#8a3a26", "tint": "#2a0f07", "hover": "#3f1810"},
+    "red":     {"accent": "#ff2e4d", "dim": "#7d1a2a", "tint": "#26070d", "hover": "#3d0c16"},
+    "pink":    {"accent": "#ff5cad", "dim": "#8a2a5e", "tint": "#2a0a1c", "hover": "#3f0f2a"},
+    "magenta": {"accent": "#e24bff", "dim": "#7a2a86", "tint": "#230a2a", "hover": "#380f3f"},
+    "mono":    {"accent": "#e6edf3", "dim": "#59636b", "tint": "#1a2026", "hover": "#2a333a"},
 }
 FONTS = ["Consolas", "Cascadia Mono", "Cascadia Code", "Lucida Console", "Courier New", "DejaVu Sans Mono"]
 SCALE_MIN, SCALE_MAX = 85, 120

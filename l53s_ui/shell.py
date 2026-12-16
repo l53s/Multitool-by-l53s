@@ -119,14 +119,46 @@ class BrandApp(ctk.CTk):
 
         nav = ScrollFrame(side, fg_color="transparent", corner_radius=0)
         nav.pack(fill="both", expand=True, padx=(6, 0))
-        self.buttons = []
-        for i, page_cls in enumerate(self.PAGES):
-            b = ctk.CTkButton(nav, text="", anchor="w", height=36, corner_radius=0, border_width=0,
-                              fg_color="transparent", hover_color=C.tint, text_color=MUTED, font=font(13),
-                              command=lambda i=i: self.show(i))
-            b.pack(fill="x", padx=(4, 8), pady=1)
-            b.name = f"{i + 1:02d}  {t(page_cls.key).lower().replace(' ', '_')}"
-            self.buttons.append(b)
+        if not hasattr(self, "_collapsed"):
+            self._collapsed = {}
+        self.buttons = [None] * len(self.PAGES)
+        self._group_boxes = {}
+        self._group_headers = {}
+
+        # Grouped, collapsible nav when pages declare a `category`; flat numbered list otherwise.
+        grouped = any(getattr(pc, "category", None) for pc in self.PAGES)
+        if grouped:
+            order, members = [], {}
+            for i, pc in enumerate(self.PAGES):
+                cat = getattr(pc, "category", "misc")
+                if cat not in members:
+                    members[cat] = []
+                    order.append(cat)
+                members[cat].append(i)
+            for cat in order:
+                header = ctk.CTkButton(nav, text="", anchor="w", height=26, corner_radius=0, border_width=0,
+                                       fg_color="transparent", hover_color=C.tint, text_color=C.accent,
+                                       font=font(11, "bold"), command=lambda c=cat: self._toggle_group(c))
+                header.pack(fill="x", padx=(6, 8), pady=(10, 2))
+                box = ctk.CTkFrame(nav, fg_color="transparent")
+                box.pack(fill="x", after=header)
+                self._group_headers[cat], self._group_boxes[cat] = header, box
+                for i in members[cat]:
+                    b = ctk.CTkButton(box, text="", anchor="w", height=34, corner_radius=0, border_width=0,
+                                      fg_color="transparent", hover_color=C.tint, text_color=MUTED, font=font(13),
+                                      command=lambda i=i: self.show(i))
+                    b.pack(fill="x", padx=(18, 8), pady=1)
+                    b.name = t(self.PAGES[i].key).lower().replace(" ", "_")
+                    self.buttons[i] = b
+                self._set_group(cat)
+        else:
+            for i, page_cls in enumerate(self.PAGES):
+                b = ctk.CTkButton(nav, text="", anchor="w", height=36, corner_radius=0, border_width=0,
+                                  fg_color="transparent", hover_color=C.tint, text_color=MUTED, font=font(13),
+                                  command=lambda i=i: self.show(i))
+                b.pack(fill="x", padx=(4, 8), pady=1)
+                b.name = f"{i + 1:02d}  {t(page_cls.key).lower().replace(' ', '_')}"
+                self.buttons[i] = b
 
         self.content = ctk.CTkFrame(self, fg_color="transparent")
         self.content.grid(row=0, column=1, sticky="nsew", padx=32, pady=(24, 12))
@@ -153,7 +185,24 @@ class BrandApp(ctk.CTk):
         self.status_right.configure(text=f"l53s // {self.NAME.lower()}   │   {time.strftime('%H:%M:%S')}")
         self.after(500, self._tick)
 
+    def _set_group(self, cat):
+        collapsed = self._collapsed.get(cat, False)
+        self._group_headers[cat].configure(text=f"{'▸' if collapsed else '▾'} {t('cat_' + cat).upper()}")
+        box = self._group_boxes[cat]
+        if collapsed:
+            box.pack_forget()
+        else:
+            box.pack(fill="x", after=self._group_headers[cat])
+
+    def _toggle_group(self, cat):
+        self._collapsed[cat] = not self._collapsed.get(cat, False)
+        self._set_group(cat)
+
     def show(self, i):
+        cat = getattr(self.PAGES[i], "category", None)
+        if cat and cat in self._group_boxes and self._collapsed.get(cat):
+            self._collapsed[cat] = False
+            self._set_group(cat)
         if self.current is not None:
             self.pages[self.current].pack_forget()
             old = self.buttons[self.current]
