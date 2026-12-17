@@ -1,6 +1,5 @@
 import threading
 import tkinter as tk
-from datetime import date
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
@@ -10,7 +9,7 @@ import core
 import media
 from core import human
 from l53s_ui import Page, Meter, ScrollFrame, button, label, section, font, t
-from l53s_ui.brand import C, DANGER, MUTED
+from l53s_ui.brand import C
 
 
 class SystemPage(Page):
@@ -19,7 +18,9 @@ class SystemPage(Page):
 
     def build(self):
         info = core.system_info()
-        p = self.panel()
+        scroll = ScrollFrame(self, fg_color="transparent", corner_radius=0)
+        scroll.pack(fill="both", expand=True)
+        p = self.panel(scroll)
         section(p, t("host")).pack(anchor="w", padx=16, pady=(12, 4))
         grid = ctk.CTkFrame(p, fg_color="transparent")
         grid.pack(fill="x", padx=16, pady=(0, 10))
@@ -36,21 +37,33 @@ class SystemPage(Page):
             val.grid(row=i, column=1, sticky="w", padx=(12, 0), pady=2)
             self.vals[code] = val
         self.uptime = self.vals["uptime"]
-        self.drv_note = label(p, "", muted=True, size=11, wraplength=640, justify="left")
-        self.drv_note.pack(anchor="w", padx=16, pady=(0, 10))
+        # we can't reliably know the newest driver offline → point to the vendor app
+        label(p, "// " + t("drv_check"), muted=True, size=11, wraplength=640,
+              justify="left").pack(anchor="w", padx=16, pady=(0, 10))
 
-        p = self.panel()
-        section(p, "ram").pack(anchor="w", padx=16, pady=(12, 6))
+        # live usage: CPU load + RAM
+        p = self.panel(scroll)
+        section(p, t("usage")).pack(anchor="w", padx=16, pady=(12, 6))
+        self.cpuload = Meter(p, "cpu")
+        self.cpuload.pack(fill="x", padx=16, pady=(0, 8))
         self.ram = Meter(p, "mem")
         self.ram.pack(fill="x", padx=16, pady=(0, 14))
 
-        p = ScrollFrame(self, border_width=1, label_text=f"── {t('drives').upper()} ",
-                                   label_anchor="w", label_text_color=C.accent, label_font=font(13, "bold"))
-        p.pack(fill="both", expand=True)
+        # temperatures (best-effort)
+        p = self.panel(scroll)
+        section(p, t("temps")).pack(anchor="w", padx=16, pady=(12, 6))
+        self.temp_box = ctk.CTkFrame(p, fg_color="transparent")
+        self.temp_box.pack(fill="x", padx=16, pady=(0, 4))
+        label(self.temp_box, "…", muted=True).grid(row=0, column=0, sticky="w")
+        label(p, "// " + t("temp_note"), muted=True, size=11, wraplength=640,
+              justify="left").pack(anchor="w", padx=16, pady=(0, 12))
+
+        p = self.panel(scroll)
+        section(p, t("drives")).pack(anchor="w", padx=16, pady=(12, 6))
         self.drives = {}
         for d, _, _ in core.drives():
             m = Meter(p, d)
-            m.pack(fill="x", padx=10, pady=(6, 10))
+            m.pack(fill="x", padx=16, pady=(0, 10))
             self.drives[d] = m
         self.refresh()
         # CPU/GPU/driver come from a slow PowerShell query → load off the UI thread,
@@ -58,6 +71,7 @@ class SystemPage(Page):
         self._hw = None
         threading.Thread(target=self._load_hw, daemon=True).start()
         self.later(150, self._poll_hw)
+        self._refresh_sensors()
 
     def _load_hw(self):
         try:
@@ -71,33 +85,71 @@ class SystemPage(Page):
         else:
             self._fill_hw(self._hw)
 
-    @staticmethod
-    def _drv_status(datestr):
-        if not datestr:
-            return "unknown"
-        try:
-            y, m, d = map(int, datestr.split("-"))
-            return "ok" if (date.today() - date(y, m, d)).days <= 180 else "old"
-        except Exception:
-            return "unknown"
-
     def _fill_hw(self, hw):
         if not self.winfo_exists():
             return
         self.vals["cpu"].configure(text=hw.get("cpu") or "?")
         gpus = hw.get("gpus") or []
         self.vals["gpu"].configure(text="\n".join(g["name"] for g in gpus if g["name"]) or "?")
-        lines, need_note = [], False
+        lines = []
         for g in gpus:
-            if not (g["driver"] or g["date"]):
-                continue
-            st = self._drv_status(g["date"])
-            word = {"ok": t("drv_ok"), "old": t("drv_old"), "unknown": t("drv_unknown")}[st]
-            lines.append(" · ".join(x for x in (g["driver"], g["date"], word) if x))
-            need_note = need_note or st != "ok"
+            bit = " · ".join(x for x in (g["driver"], g["date"]) if x)
+            if bit:
+                lines.append(bit)
         self.vals["driver"].configure(text="\n".join(lines) or "?")
-        if need_note:
-            self.drv_note.configure(text="// " + t("drv_note"))
+
+    # ── live sensors (CPU load + temperatures) ──
+    def _refresh_sensors(self):
+        self._sensors = None
+        threading.Thread(target=self._load_sensors, daemon=True).start()
+        self.later(250, self._poll_sensors)
+
+    def _load_sensors(self):
+        try:
+            self._sensors = core.sensors()
+        except Exception:
+            self._sensors = {"cpu_load": None, "cpu_temp": None, "gpus": [], "disks": []}
+
+    def _poll_sensors(self):
+        if not self.winfo_exists():
+            return
+        if self._sensors is None:
+            self.later(250, self._poll_sensors)
+            return
+        self._fill_sensors(self._sensors)
+        self.later(4000, self._refresh_sensors)
+
+    @staticmethod
+    def _temp_color(c):
+        return C.danger if c >= 85 else (C.accent if c >= 70 else None)
+
+    def _fill_sensors(self, s):
+        if not self.winfo_exists():
+            return
+        load = s.get("cpu_load")
+        if isinstance(load, (int, float)):
+            self.cpuload.set(load, 100, f"{int(load)} %")
+        else:
+            self.cpuload.set(0, 100, t("temp_na"))
+        for w in self.temp_box.winfo_children():
+            w.destroy()
+        rows = []
+        ct = s.get("cpu_temp")
+        rows.append(("cpu", ct if isinstance(ct, (int, float)) else None))
+        for g in s.get("gpus", []):
+            rows.append((g["name"][:30].lower(), g.get("temp")))
+        if not s.get("gpus"):
+            rows.append(("gpu", None))
+        for d in s.get("disks", []):
+            rows.append((d["name"][:30].lower(), d.get("temp")))
+        for i, (lab, c) in enumerate(rows):
+            label(self.temp_box, f"{lab:<18}", muted=True).grid(row=i, column=0, sticky="w", pady=1)
+            if isinstance(c, (int, float)):
+                label(self.temp_box, f"{c:.0f} °C", anchor="w",
+                      color=self._temp_color(c)).grid(row=i, column=1, sticky="w", padx=(12, 0), pady=1)
+            else:
+                label(self.temp_box, t("temp_na"), anchor="w", muted=True).grid(
+                    row=i, column=1, sticky="w", padx=(12, 0), pady=1)
 
     def refresh(self):
         used, total = core.ram()
@@ -179,7 +231,7 @@ class DuplicatesPage(Page):
         self.summary = label(r, "", muted=True)
         self.summary.pack(side="right", padx=14)
 
-        self.list = ScrollFrame(self, border_width=1, fg_color="#040606")
+        self.list = ScrollFrame(self, border_width=1, fg_color=C.term)
         self.list.pack(fill="both", expand=True)
         self.groups = []
 
@@ -345,7 +397,7 @@ class HashPage(Page):
         if not exp or self.vars["md5"].get() in ("", t("working")):
             return self.result.configure(text=" ")
         match = exp in (v.get() for v in self.vars.values())
-        self.result.configure(text=t("hmatch") if match else t("hnomatch"), text_color=C.accent if match else DANGER)
+        self.result.configure(text=t("hmatch") if match else t("hnomatch"), text_color=C.accent if match else C.danger)
 
 
 class NetworkPage(Page):
@@ -524,7 +576,7 @@ class NotesPage(Page):
         self.count = label(r, "", muted=True)
         self.count.pack(side="right")
 
-        self.list = ScrollFrame(self, border_width=1, fg_color="#040606")
+        self.list = ScrollFrame(self, border_width=1, fg_color=C.term)
         self.list.pack(fill="both", expand=True)
         self.render()
 
@@ -588,7 +640,7 @@ class NotesPage(Page):
             label(self.list, f"[*] {t('n_empty')}", muted=True).pack(anchor="w", padx=10, pady=8)
         for n in shown:
             exists = Path(n["path"]).exists()
-            item = ctk.CTkFrame(self.list, border_width=1, fg_color="#0c1013")
+            item = ctk.CTkFrame(self.list, border_width=1, fg_color=C.panel2)
             item.pack(fill="x", padx=6, pady=4)
             buttons = ctk.CTkFrame(item, fg_color="transparent")
             buttons.pack(side="right", padx=10, pady=8)
@@ -599,7 +651,7 @@ class NotesPage(Page):
             info.pack(side="left", fill="x", expand=True, padx=12, pady=8)
             label(info, f"▸ {n['name']}", color=C.accent, bold=True, size=14, anchor="w").pack(anchor="w")
             path_text = n["path"] if exists else f"[-] {t('n_missing')}:  {n['path']}"
-            label(info, path_text, color=None if exists else DANGER, muted=exists, size=12, anchor="w").pack(anchor="w")
+            label(info, path_text, color=None if exists else C.danger, muted=exists, size=12, anchor="w").pack(anchor="w")
             if n.get("note"):
                 label(info, f"// {n['note']}", size=12, anchor="w", wraplength=520, justify="left").pack(anchor="w")
             for w in (item, info, *info.winfo_children()):
@@ -640,9 +692,11 @@ class DownloadPage(Page):
         label(r, "// " + t("login_hint"), muted=True, size=12).pack(side="left", padx=(12, 0))
 
         self.folder = self.folder_row(p, media.DOWNLOADS)
-        r = self.row(p, (0, 14))
+        r = self.row(p, (0, 10))
         self.btn = button(r, t("download_now"), self.start, width=170)
         self.btn.pack(side="left")
+        label(p, "// " + t("dl_retry"), muted=True, size=12, wraplength=620,
+              justify="left").pack(anchor="w", padx=16, pady=(0, 4))
         self.note = label(p, "", muted=True, size=12, wraplength=620, justify="left")
         self.note.pack(anchor="w", padx=16, pady=(0, 10))
         self.term = self.terminal()
@@ -661,11 +715,11 @@ class DownloadPage(Page):
 
     def check_env(self):
         if not media.ytdlp_version():
-            self.note.configure(text="[!] " + t("no_ytdlp"), text_color=DANGER)
+            self.note.configure(text="[!] " + t("no_ytdlp"), text_color=C.danger)
         elif not media.find_ffmpeg():
             self.note.configure(text="[!] " + t("no_ffmpeg"), text_color=C.accent)
         else:
-            self.note.configure(text="// yt-dlp " + media.ytdlp_version() + "  ·  ffmpeg ok", text_color=MUTED)
+            self.note.configure(text="// yt-dlp " + media.ytdlp_version() + "  ·  ffmpeg ok", text_color=C.muted)
 
     def start(self):
         url = self.url.get().strip()
@@ -728,7 +782,7 @@ class ConvertPage(Page):
         self.note.pack(anchor="w", padx=16, pady=(0, 10))
         self.term = self.terminal()
         if not media.find_ffmpeg():
-            self.note.configure(text="[!] " + t("no_ffmpeg"), text_color=DANGER)
+            self.note.configure(text="[!] " + t("no_ffmpeg"), text_color=C.danger)
 
     def pick(self):
         chosen = filedialog.askopenfilenames(

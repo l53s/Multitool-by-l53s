@@ -7,7 +7,7 @@ from tkinter import filedialog, messagebox
 import customtkinter as ctk
 
 from . import brand
-from .brand import C, MUTED, TEXT, WARN, DANGER, PANEL2
+from .brand import C
 from .i18n import t
 
 HOST = "l53s"
@@ -21,14 +21,15 @@ def button(parent, text, command, kind="primary", **kw):
     """kind: primary | ghost | danger"""
     kw.setdefault("height", 38)
     style = {"primary": {},
-             "ghost": dict(fg_color=PANEL2, hover_color=C.tint, border_color=MUTED, text_color=TEXT),
-             "danger": dict(fg_color="#24070d", hover_color="#3d0c16", border_color=DANGER, text_color=DANGER)}[kind]
+             "ghost": dict(fg_color=C.panel2, hover_color=C.tint, border_color=C.muted, text_color=C.text),
+             "danger": dict(fg_color=brand.shade(C.danger, "tint"), hover_color=brand.shade(C.danger, "hover"),
+                            border_color=C.danger, text_color=C.danger)}[kind]
     return ctk.CTkButton(parent, text=f"[ {text.upper()} ]", command=command,
                          font=font(13, "bold"), **{**style, **kw})
 
 
 def label(parent, text, muted=False, size=13, bold=False, color=None, **kw):
-    return ctk.CTkLabel(parent, text=text, text_color=color or (MUTED if muted else TEXT),
+    return ctk.CTkLabel(parent, text=text, text_color=color or (C.muted if muted else C.text),
                         font=font(size, "bold" if bold else "normal"), **kw)
 
 
@@ -41,8 +42,8 @@ class Terminal(ctk.CTkTextbox):
     def __init__(self, parent, host=HOST, **kw):
         super().__init__(parent, font=font(13), wrap="none", **kw)
         self.host = host
-        for tag, color in (("prompt", MUTED), ("ok", C.accent), ("warn", WARN), ("err", DANGER),
-                           ("hl", C.accent), ("dim", MUTED)):
+        for tag, color in (("prompt", C.muted), ("ok", C.accent), ("warn", C.warn), ("err", C.danger),
+                           ("hl", C.accent), ("dim", C.muted)):
             self.tag_config(tag, foreground=color)
         self.configure(state="disabled")
 
@@ -130,8 +131,8 @@ class Page(ctk.CTkFrame):
         head.pack(fill="x", pady=(0, 16))
         title = t(self.key).upper().replace(" ", "_")
         ctk.CTkLabel(head, text=f"> {title}", text_color=C.accent, font=font(26, "bold")).pack(anchor="w")
-        ctk.CTkLabel(head, text=f"// {t('d_' + self.key)}", text_color=MUTED, font=font(13)).pack(anchor="w")
-        ctk.CTkFrame(head, height=1, fg_color=C.dim, corner_radius=0).pack(fill="x", pady=(10, 0))
+        ctk.CTkLabel(head, text=f"// {t('d_' + self.key)}", text_color=C.muted, font=font(13)).pack(anchor="w")
+        ctk.CTkFrame(head, height=1, fg_color=C.line, corner_radius=0).pack(fill="x", pady=(10, 0))
         self.build()
 
     def build(self):

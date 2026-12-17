@@ -1,15 +1,16 @@
-"""The l53s app shell: window, sidebar, status bar, boot screen and settings. Subclass BrandApp for a new tool."""
+"""The l53s app shell: window, sidebar, status bar, boot screen and in-menu settings."""
 import ctypes
 import random
+import threading
 import time
 import tkinter as tk
-import webbrowser
 from pathlib import Path
+from tkinter import messagebox
 
 import customtkinter as ctk
 
 from . import brand, i18n, widgets
-from .brand import C, BG, PANEL, MUTED
+from .brand import C
 from .i18n import t
 from .widgets import font, button, label, ScrollFrame
 
@@ -36,7 +37,7 @@ class BrandApp(ctk.CTk):
     NAME = "TOOL"          # shown in the sidebar and title bar
     VERSION = "1.0"
     ICON = None            # path to an .ico for the taskbar
-    WEBSITE = None         # project page, e.g. a GitHub repo: adds an update button
+    WEBSITE = None         # project page, e.g. a GitHub repo
     PAGES = []             # list of widgets.Page subclasses
 
     def __init__(self):
@@ -49,7 +50,7 @@ class BrandApp(ctk.CTk):
             pass
         super().__init__()
         brand.apply()
-        self.configure(fg_color=BG)
+        self.configure(fg_color=C.bg)
         if self.ICON:
             self.iconbitmap(self.ICON)
             for ms in (300, 1000, 2500):
@@ -59,12 +60,14 @@ class BrandApp(ctk.CTk):
         self.minsize(980, 640)
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
-        self.settings_win = None
+        self._overlay = None
         self.build(0)
         if brand.settings["boot"]:
             Splash(self)
+        if hasattr(self, "check_update"):
+            self.after(1500, self._startup_update)
 
-    # Taskbar: big icon from the .ico (set on the window and its class). Title bar: empty small icon.
+    # Taskbar: big icon from the .ico; title bar: empty small icon.
     def _taskbar_only_icon(self):
         try:
             u32 = ctypes.windll.user32
@@ -74,12 +77,12 @@ class BrandApp(ctk.CTk):
                           ctypes.c_size_t, ctypes.c_void_p)
             set_class = _win32(u32.SetClassLongPtrW, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p)
             hwnd = int(self.wm_frame(), 16)
-            big = load(None, self.ICON, 1, 0, 0, 0x10 | 0x40)       # LR_LOADFROMFILE | LR_DEFAULTSIZE
+            big = load(None, self.ICON, 1, 0, 0, 0x10 | 0x40)
             small = load(None, BLANK_ICON, 1, 16, 16, 0x10)
-            send(hwnd, 0x80, 1, big)                                  # WM_SETICON, ICON_BIG
-            send(hwnd, 0x80, 0, small)                                # WM_SETICON, ICON_SMALL
-            set_class(hwnd, -14, big)                                 # GCLP_HICON
-            set_class(hwnd, -34, small)                               # GCLP_HICONSM
+            send(hwnd, 0x80, 1, big)
+            send(hwnd, 0x80, 0, small)
+            set_class(hwnd, -14, big)
+            set_class(hwnd, -34, small)
         except Exception:
             pass
 
@@ -88,34 +91,38 @@ class BrandApp(ctk.CTk):
         return []
 
     # ── layout ──
-    def build(self, page):
+    def build(self, current):
+        self.configure(fg_color=C.bg)
         for w in self.winfo_children():
-            if w is not self.settings_win and not isinstance(w, Splash):
+            if w is not self._overlay and not isinstance(w, Splash):
                 w.destroy()
 
-        side = ctk.CTkFrame(self, width=250, corner_radius=0, fg_color=PANEL, border_width=0)
+        side = ctk.CTkFrame(self, width=250, corner_radius=0, fg_color=C.panel, border_width=0)
         side.grid(row=0, column=0, sticky="ns")
         side.pack_propagate(False)
-        ctk.CTkFrame(self, width=1, corner_radius=0, fg_color=C.dim).grid(row=0, column=0, sticky="nse")
+        ctk.CTkFrame(self, width=1, corner_radius=0, fg_color=C.line).grid(row=0, column=0, sticky="nse")
 
         head = ctk.CTkFrame(side, fg_color="transparent")
         head.pack(fill="x", padx=22, pady=(26, 0))
-        label(head, self.NAME, color=C.accent, size=26, bold=True).pack(anchor="w")
+        titlerow = ctk.CTkFrame(head, fg_color="transparent")
+        titlerow.pack(anchor="w", fill="x")
+        label(titlerow, self.NAME, color=C.accent, size=26, bold=True).pack(side="left")
+        self.bell_btn = ctk.CTkButton(titlerow, text="🔔", width=30, height=30, corner_radius=2,
+                                      fg_color="transparent", hover_color=C.tint, text_color=C.muted,
+                                      font=font(15), command=self.show_whatsnew)
+        self.bell_btn.pack(side="left", padx=(8, 0), pady=(4, 0))
         line = ctk.CTkFrame(head, fg_color="transparent")
         line.pack(anchor="w")
         label(line, "by l53s", size=14, bold=True).pack(side="left")
         self.cursor = label(line, "█", color=C.accent, size=14)
         self.cursor.pack(side="left", padx=(4, 0))
         label(head, f"v{self.VERSION}  //  {len(self.PAGES)} modules", muted=True, size=11).pack(anchor="w", pady=(2, 0))
-        ctk.CTkFrame(side, height=1, corner_radius=0, fg_color=C.dim).pack(fill="x", padx=16, pady=(18, 8))
+        ctk.CTkFrame(side, height=1, corner_radius=0, fg_color=C.line).pack(fill="x", padx=16, pady=(18, 8))
 
-        button(side, t("settings"), self.open_settings, kind="ghost", height=34).pack(side="bottom", fill="x", padx=16, pady=(8, 18))
-        if self.WEBSITE:
-            button(side, t("updates"), self.open_website, height=34).pack(side="bottom", fill="x", padx=16, pady=(8, 0))
-        menu = ctk.CTkOptionMenu(side, values=i18n.NAMES, command=self.change_lang, height=32, font=font(12))
-        menu.set(i18n.NAMES[i18n.current])
-        menu.pack(side="bottom", fill="x", padx=16)
-        label(side, f"// {t('language').lower()}", muted=True, size=11).pack(side="bottom", anchor="w", padx=18, pady=(0, 2))
+        self.settings_btn = ctk.CTkButton(side, text=f"[ {t('settings').upper()} ]", command=self.show_settings,
+                                          font=font(13, "bold"), height=34, corner_radius=2, border_width=1,
+                                          fg_color=C.panel2, hover_color=C.tint, border_color=C.muted, text_color=C.text)
+        self.settings_btn.pack(side="bottom", fill="x", padx=16, pady=(8, 18))
 
         nav = ScrollFrame(side, fg_color="transparent", corner_radius=0)
         nav.pack(fill="both", expand=True, padx=(6, 0))
@@ -125,7 +132,7 @@ class BrandApp(ctk.CTk):
         self._group_boxes = {}
         self._group_headers = {}
 
-        # Grouped, collapsible nav when pages declare a `category`; flat numbered list otherwise.
+        # Grouped, collapsible nav when pages declare a `category`; flat list otherwise.
         grouped = any(getattr(pc, "category", None) for pc in self.PAGES)
         if grouped:
             order, members = [], {}
@@ -145,41 +152,50 @@ class BrandApp(ctk.CTk):
                 self._group_headers[cat], self._group_boxes[cat] = header, box
                 for i in members[cat]:
                     b = ctk.CTkButton(box, text="", anchor="w", height=34, corner_radius=0, border_width=0,
-                                      fg_color="transparent", hover_color=C.tint, text_color=MUTED, font=font(13),
+                                      fg_color="transparent", hover_color=C.tint, text_color=C.muted, font=font(13),
                                       command=lambda i=i: self.show(i))
                     b.pack(fill="x", padx=(18, 8), pady=1)
                     b.name = t(self.PAGES[i].key).lower().replace(" ", "_")
+                    b.configure(text=f"  {b.name}")
                     self.buttons[i] = b
                 self._set_group(cat)
         else:
             for i, page_cls in enumerate(self.PAGES):
                 b = ctk.CTkButton(nav, text="", anchor="w", height=36, corner_radius=0, border_width=0,
-                                  fg_color="transparent", hover_color=C.tint, text_color=MUTED, font=font(13),
+                                  fg_color="transparent", hover_color=C.tint, text_color=C.muted, font=font(13),
                                   command=lambda i=i: self.show(i))
                 b.pack(fill="x", padx=(4, 8), pady=1)
                 b.name = f"{i + 1:02d}  {t(page_cls.key).lower().replace(' ', '_')}"
+                b.configure(text=f"  {b.name}")
                 self.buttons[i] = b
 
         self.content = ctk.CTkFrame(self, fg_color="transparent")
         self.content.grid(row=0, column=1, sticky="nsew", padx=32, pady=(24, 12))
 
-        bar = ctk.CTkFrame(self, height=28, corner_radius=0, fg_color=PANEL, border_width=0)
+        bar = ctk.CTkFrame(self, height=28, corner_radius=0, fg_color=C.panel, border_width=0)
         bar.grid(row=1, column=0, columnspan=2, sticky="ew")
-        ctk.CTkFrame(bar, height=1, corner_radius=0, fg_color=C.dim).pack(fill="x", side="top")
+        ctk.CTkFrame(bar, height=1, corner_radius=0, fg_color=C.line).pack(fill="x", side="top")
         self.status_left = label(bar, "", color=C.accent, size=11)
         self.status_left.pack(side="left", padx=14)
         self.status_right = label(bar, "", muted=True, size=11)
         self.status_right.pack(side="right", padx=14)
 
-        self.pages, self.current = {}, None
-        self.show(page)
+        self.pages, self.current, self._settings_view, self._whatsnew_view = {}, None, None, None
+        if current == "settings":
+            self.show_settings()
+        elif current == "whatsnew":
+            self.show_whatsnew()
+        else:
+            self.show(current if isinstance(current, int) else 0)
+        if self._overlay is not None and self._overlay.winfo_exists():
+            self._overlay.tkraise()
         self._tick()
 
     def _tick(self):
         if not self.status_left.winfo_exists():
             return
         blink = int(time.time() * 2) % 2 == 0
-        self.cursor.configure(text_color=C.accent if blink else PANEL)
+        self.cursor.configure(text_color=C.accent if blink else C.panel)
         self.status_left.configure(text=f"{'●' if blink else '○'} {t('online')}   │   " +
                                    "   │   ".join(self.status_items()))
         self.status_right.configure(text=f"l53s // {self.NAME.lower()}   │   {time.strftime('%H:%M:%S')}")
@@ -198,53 +214,408 @@ class BrandApp(ctk.CTk):
         self._collapsed[cat] = not self._collapsed.get(cat, False)
         self._set_group(cat)
 
+    def _deselect_current(self):
+        """Un-highlight whatever is shown (a module page, settings or what's-new)."""
+        if self.current == "settings":
+            if self._settings_view is not None:
+                self._settings_view.place_forget()
+            self.settings_btn.configure(fg_color=C.panel2, text_color=C.text)
+        elif self.current == "whatsnew":
+            if self._whatsnew_view is not None:
+                self._whatsnew_view.place_forget()
+            self.bell_btn.configure(fg_color="transparent", text_color=C.muted)
+        elif isinstance(self.current, int):
+            self.pages[self.current].place_forget()
+            b = self.buttons[self.current]
+            b.configure(fg_color="transparent", text_color=C.muted, text=f"  {b.name}")
+
     def show(self, i):
         cat = getattr(self.PAGES[i], "category", None)
         if cat and cat in self._group_boxes and self._collapsed.get(cat):
             self._collapsed[cat] = False
             self._set_group(cat)
-        if self.current is not None:
-            self.pages[self.current].pack_forget()
-            old = self.buttons[self.current]
-            old.configure(fg_color="transparent", text_color=MUTED, text=f"  {old.name}")
+        self._deselect_current()
         if i not in self.pages:
             self.pages[i] = self.PAGES[i](self.content)
-        self.pages[i].pack(fill="both", expand=True)
+        self._reveal_content(self.pages[i])
         b = self.buttons[i]
         b.configure(fg_color=C.tint, text_color=C.accent, text=f"▌ {b.name}")
         for j, other in enumerate(self.buttons):
             if j != i:
                 other.configure(text=f"  {other.name}")
         self.current = i
+        self._animate_nav(b)
 
-    def open_website(self):
-        webbrowser.open(self.WEBSITE.rstrip("/") + "/releases/latest")
+    def _reveal_content(self, w):
+        """Place a page/settings view filling the content area and slide it in smoothly."""
+        w.place(relx=0, rely=0, relwidth=1, relheight=1)
+        w.lift()
+        self._anim_token = getattr(self, "_anim_token", 0) + 1
+        self._animate_in(w, self._anim_token, 0)
 
-    def change_lang(self, name):
-        i18n.set_lang(i18n.NAMES.index(name))
-        self.build(self.current)
-        if self.settings_win and self.settings_win.winfo_exists():
-            self.settings_win.draw()
+    def _animate_in(self, w, token, step):
+        """Short ease-out slide-in from a small offset, so every menu switch feels smooth."""
+        if token != getattr(self, "_anim_token", None) or not w.winfo_exists():
+            return
+        steps = 7
+        t = step / steps
+        eased = 1 - (1 - t) ** 3          # ease-out cubic
+        w.place_configure(relx=(1 - eased) * 0.035)
+        if step < steps:
+            self.after(13, lambda: self._animate_in(w, token, step + 1))
+        else:
+            w.place_configure(relx=0)
 
-    def open_settings(self):
-        if self.settings_win and self.settings_win.winfo_exists():
-            return self.settings_win.bring_up()
-        self.settings_win = SettingsWindow(self)
+    def _animate_nav(self, btn, step=0):
+        """A short highlight pulse when a nav item becomes active."""
+        steps = 6
+        if not btn.winfo_exists() or not isinstance(self.current, int) or self.buttons[self.current] is not btn:
+            return
+        btn.configure(fg_color=brand.mix(C.hover, C.tint, step / steps))
+        if step < steps:
+            self.after(16, lambda: self._animate_nav(btn, step + 1))
 
-    def restyle(self):
+    # ── what's-new view (bell) — only the changes of the running version ──
+    def show_whatsnew(self):
+        if self.current == "whatsnew":
+            return
+        self._deselect_current()
+        if self._whatsnew_view is not None and self._whatsnew_view.winfo_exists():
+            self._whatsnew_view.destroy()
+        self._whatsnew_view = self._render_whatsnew(self.content)
+        self._reveal_content(self._whatsnew_view)
+        self.bell_btn.configure(fg_color=C.tint, text_color=C.accent)
+        self.current = "whatsnew"
+
+    def _render_whatsnew(self, parent):
+        container = ctk.CTkFrame(parent, fg_color="transparent")
+        head = ctk.CTkFrame(container, fg_color="transparent")
+        head.pack(fill="x", pady=(0, 16))
+        label(head, f"> {t('whatsnew').upper()}", color=C.accent, size=22, bold=True).pack(anchor="w")
+        label(head, f"// {t('whatsnew_sub', self.VERSION)}", muted=True, size=12).pack(anchor="w", pady=(2, 0))
+        box = ScrollFrame(container, fg_color="transparent")
+        box.pack(fill="both", expand=True)
+        card = ctk.CTkFrame(box, fg_color=C.panel, corner_radius=4, border_width=1, border_color=C.line)
+        card.pack(fill="x", pady=(0, 10))
+        for ln in t("whatsnew_body").split("\n"):
+            if not ln.strip():
+                continue
+            row = ctk.CTkFrame(card, fg_color="transparent")
+            row.pack(fill="x", padx=16, pady=5)
+            label(row, "▸", color=C.accent, size=14, bold=True).pack(side="left", anchor="n", padx=(0, 10))
+            label(row, ln, size=14, wraplength=760, justify="left", anchor="w").pack(side="left", anchor="w")
+        return container
+
+    # ── settings view (in the content area, no separate window) ──
+    def show_settings(self):
+        if self.current == "settings":
+            return
+        self._deselect_current()
+        if self._settings_view is not None and self._settings_view.winfo_exists():
+            self._settings_view.destroy()
+        self._settings_view = self._render_settings(self.content)
+        self._reveal_content(self._settings_view)
+        self.settings_btn.configure(fg_color=C.tint, text_color=C.accent)
+        self.current = "settings"
+
+    def _render_settings(self, parent):
+        s = brand.settings
+        # staged changes: nothing takes effect until Apply is pressed
+        self._pending = {"scheme": s["scheme"], "mode": s["mode"], "font": brand.family(),
+                         "scale": s["scale"], "boot": s["boot"], "lang": i18n.current}
+        if hasattr(self, "autostart_state") and self.autostart_state() is not None:
+            self._pending["autostart"] = self.autostart_state()
+
+        container = ctk.CTkFrame(parent, fg_color="transparent")
+
+        # sticky Apply bar — pinned to the bottom, always visible whatever the scroll height
+        barwrap = ctk.CTkFrame(container, fg_color="transparent")
+        barwrap.pack(side="bottom", fill="x")
+        ctk.CTkFrame(barwrap, height=2, corner_radius=0, fg_color=C.accent).pack(fill="x")
+        abar = ctk.CTkFrame(barwrap, fg_color=C.panel, corner_radius=0)
+        abar.pack(fill="x")
+        ctk.CTkButton(abar, text=f"[ {t('apply').upper()} ]", command=self._apply_pending,
+                      fg_color=C.accent, hover_color=C.dim, text_color=C.bg, font=font(15, "bold"),
+                      width=240, height=44, corner_radius=2, border_width=0).pack(side="right", padx=(8, 2), pady=12)
+        button(abar, t("reset"), self.reset_settings, kind="ghost", width=120, height=44).pack(side="right", pady=12)
+        label(abar, f"// {t('apply_hint')}", muted=True, size=11, wraplength=360,
+              justify="left").pack(side="left", padx=(2, 10), pady=12)
+
+        # scrollable controls above the bar
+        box = ScrollFrame(container, fg_color="transparent")
+        box.pack(side="top", fill="both", expand=True)
+        label(box, f"> {t('settings').upper()}", color=C.accent, size=24, bold=True).pack(anchor="w")
+        label(box, f"// {t('d_settings')}", muted=True, size=13).pack(anchor="w")
+        ctk.CTkFrame(box, height=1, corner_radius=0, fg_color=C.line).pack(fill="x", pady=(10, 0))
+
+        def heading(key):
+            label(box, f"// {t(key).lower()}", muted=True, size=12).pack(anchor="w", pady=(16, 6))
+
+        heading("language")
+        lang = ctk.CTkOptionMenu(box, values=i18n.NAMES, width=240, height=34,
+                                 command=lambda v: self._pending.update(lang=i18n.NAMES.index(v)))
+        lang.set(i18n.NAMES[i18n.current])
+        lang.pack(anchor="w")
+
+        heading("scheme")
+        grid = ctk.CTkFrame(box, fg_color="transparent")
+        grid.pack(anchor="w")
+        self._scheme_chips = {}
+        for i, name in enumerate(brand.SCHEMES):
+            sc = brand.scheme_display(name)
+            b = ctk.CTkButton(grid, width=150, height=34, anchor="w", fg_color=sc["tint"], hover_color=sc["hover"],
+                              text_color=sc["accent"], font=font(13, "bold"), command=lambda n=name: self._pick_scheme(n))
+            b.grid(row=i // 2, column=i % 2, padx=(0, 8), pady=4, sticky="w")
+            b._sc = sc
+            self._scheme_chips[name] = b
+        self._refresh_chips()
+
+        heading("lightmode")
+        mode = ctk.CTkSwitch(box, text="", command=lambda: self._pending.update(mode="light" if mode.get() else "dark"))
+        if s["mode"] == "light":
+            mode.select()
+        mode.pack(anchor="w")
+
+        heading("fontl")
+        menu = ctk.CTkOptionMenu(box, values=brand.available_fonts(), width=240, height=34,
+                                 command=lambda v: self._pending.update(font=v))
+        menu.set(brand.family())
+        menu.pack(anchor="w")
+
+        heading("size")
+        row = ctk.CTkFrame(box, fg_color="transparent")
+        row.pack(fill="x")
+        value = label(row, f"{s['scale']}%", color=C.accent, width=60)
+        slider = ctk.CTkSlider(row, from_=brand.SCALE_MIN, to=brand.SCALE_MAX, number_of_steps=7, width=240,
+                               command=lambda v: (value.configure(text=f"{int(v)}%"), self._pending.update(scale=int(v))))
+        slider.set(s["scale"])
+        slider.pack(side="left")
+        value.pack(side="left", padx=(10, 0))
+
+        heading("boot")
+        boot = ctk.CTkSwitch(box, text="", command=lambda: self._pending.update(boot=bool(boot.get())))
+        if s["boot"]:
+            boot.select()
+        boot.pack(anchor="w")
+
+        if "autostart" in self._pending:
+            heading("autostart")
+            asw = ctk.CTkSwitch(box, text="", command=lambda: self._pending.update(autostart=bool(asw.get())))
+            if self._pending["autostart"]:
+                asw.select()
+            asw.pack(anchor="w")
+
+        if hasattr(self, "check_update"):
+            heading("updates")
+            urow = ctk.CTkFrame(box, fg_color="transparent")
+            urow.pack(fill="x")
+            button(urow, t("check_updates"), self._check_update, kind="ghost").pack(side="left")
+            self._upd_now = button(urow, t("update_now"), self._do_update, width=160)
+            self._upd_status = label(box, "", muted=True, size=12, wraplength=360, justify="left")
+            self._upd_status.pack(anchor="w", pady=(6, 0))
+            info = getattr(self, "_update_info", None)
+            if info and info.get("available"):
+                self._upd_now.pack(side="left", padx=(8, 0))
+                self._upd_status.configure(text=t("update_available", info.get("latest", "")))
+
+        if hasattr(self, "uninstall_app"):
+            heading("danger_zone")
+            button(box, t("uninstall"), self._uninstall, kind="danger").pack(anchor="w", pady=(0, 16))
+        return container
+
+    def _pick_scheme(self, name):
+        self._pending["scheme"] = name
+        self._refresh_chips()
+
+    def _refresh_chips(self):
+        for name, b in self._scheme_chips.items():
+            chosen = name == self._pending["scheme"]
+            b.configure(text=("▌ " if chosen else "  ") + t(f"c_{name}"),
+                        border_color=b._sc["accent"] if chosen else b._sc["dim"],
+                        border_width=2 if chosen else 1)
+
+    def _apply_pending(self):
+        p = self._pending
+        if p["lang"] != i18n.current:
+            i18n.set_lang(p["lang"])
+        if "autostart" in p and p["autostart"] != bool(self.autostart_state()):
+            try:
+                self.set_autostart(p["autostart"])
+            except Exception:
+                pass
+        for k in ("scheme", "mode", "font", "scale", "boot"):
+            brand.settings[k] = p[k]
         brand.save()
+        self._reload()
+
+    def _check_update(self):
+        self._upd_status.configure(text=t("checking"))
+        self.update_idletasks()
+        info = self.check_update()
+        self._update_info = info
+        if info.get("error"):
+            self._upd_status.configure(text=t("update_fail"))
+            self._upd_now.pack_forget()
+        elif info.get("available"):
+            self._upd_status.configure(text=t("update_available", info.get("latest", "")))
+            self._upd_now.pack(side="left", padx=(8, 0))
+        else:
+            self._upd_status.configure(text=t("up_to_date", info.get("current", self.VERSION)))
+            self._upd_now.pack_forget()
+
+    def _do_update(self):
+        self._upd_status.configure(text=t("update_page"))
+        self.update_idletasks()
+        try:
+            self.do_update_flow()
+        except Exception:
+            self._upd_status.configure(text=t("update_fail"))
+
+    def _uninstall(self):
+        if messagebox.askyesno("l53s", t("uninstall_q"), icon="warning"):
+            self.uninstall_app()
+
+    def reset_settings(self):
+        brand.reset()
+        self._reload()
+
+    # ── apply settings: rebuild the whole UI behind a loading screen ──
+    def _reload(self):
+        self._show_overlay()
+        self.update()            # force the overlay to paint fully before the heavy rebuild
+        self.after(80, self._do_reload)
+
+    def _do_reload(self):
         brand.apply()
         self.build(self.current)
-        self.settings_win.draw()
-        for ms in (150, 400):
-            self.settings_win.after(ms, self.settings_win.bring_up)
+        self._reveal_tries = 0
+        self._reveal_when_ready()
+
+    def _reveal_when_ready(self):
+        # Keep the loading screen (a separate top-most window) up until the
+        # rebuilt UI has actually laid itself out, then reveal it in one clean
+        # paint. The scrollable nav and the content page settle over a few
+        # event-loop turns (see ScrollFrame), so a fixed timer either flashes a
+        # half-built menu or waits too long.
+        self._lift_overlay()
+        self.update_idletasks()
+        self._reveal_tries += 1
+        if self._reveal_tries < 40 and not self._ui_ready():
+            self.after(40, self._reveal_when_ready)
+            return
+        self.update()  # final layout pass while the overlay window still covers everything
+        self._lift_overlay()
+        self.after(80, self._hide_overlay)  # brief settle, then reveal the finished UI
+
+    def _ui_ready(self):
+        """True once the rebuilt sidebar and content are really drawn (not 1px stubs)."""
+        try:
+            if getattr(self, "content", None) is None or self.content.winfo_width() <= 1:
+                return False
+            visible = [b for b in getattr(self, "buttons", []) if b is not None and b.winfo_ismapped()]
+            if visible and any(b.winfo_width() <= 1 for b in visible):
+                return False
+            return True
+        except Exception:
+            return True
+
+    def _show_overlay(self):
+        if self._overlay is not None and self._overlay.winfo_exists():
+            self._lift_overlay()
+            return
+        # A separate borderless top-most window, not a child frame: the UI is
+        # rebuilt *behind* it, so none of the re-rendering (new language, colors,
+        # scheme) ever shows through while widgets are being recreated.
+        self.update_idletasks()
+        ov = tk.Toplevel(self)
+        ov.overrideredirect(True)
+        try:
+            ov.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        ov.configure(bg=C.bg)
+        w, h = self.winfo_width(), self.winfo_height()
+        x, y = self.winfo_rootx(), self.winfo_rooty()
+        ov.geometry(f"{max(w, 1)}x{max(h, 1)}+{x}+{y}")
+        fam = brand.settings.get("font") or "Consolas"
+        tk.Label(ov, text=self.NAME, bg=C.bg, fg=C.accent,
+                 font=(fam, 26, "bold")).place(relx=0.5, rely=0.46, anchor="center")
+        self._overlay_dots = tk.Label(ov, text=f"// {t('loading')}", bg=C.bg, fg=C.muted,
+                                      font=(fam, 13))
+        self._overlay_dots.place(relx=0.5, rely=0.53, anchor="center")
+        self._overlay = ov
+        ov.lift()
+        ov.update_idletasks()
+        self._animate_dots(1)
+
+    def _lift_overlay(self):
+        ov = self._overlay
+        if ov is not None and ov.winfo_exists():
+            try:
+                ov.lift()
+                ov.attributes("-topmost", True)
+            except tk.TclError:
+                pass
+
+    def _animate_dots(self, n):
+        if self._overlay is None or not self._overlay.winfo_exists():
+            return
+        self._overlay_dots.configure(text=f"// {t('loading')} {'.' * (n % 4)}")
+        self.after(250, lambda: self._animate_dots(n + 1))
+
+    def _hide_overlay(self):
+        if self._overlay is not None and self._overlay.winfo_exists():
+            self._overlay.destroy()
+        self._overlay = None
+
+    # ── update check: silent on startup, a banner if a newer version exists ──
+    def _startup_update(self):
+        self._upd_result = None
+        threading.Thread(target=self._startup_update_work, daemon=True).start()
+        self.after(300, self._startup_update_poll)
+
+    def _startup_update_work(self):
+        try:
+            self._upd_result = self.check_update()
+        except Exception:
+            self._upd_result = {"error": "x"}
+
+    def _startup_update_poll(self):
+        if not self.winfo_exists():
+            return
+        if self._upd_result is None:
+            self.after(300, self._startup_update_poll)
+            return
+        self._update_info = self._upd_result
+        if self._upd_result.get("available"):
+            self.notify_update(self._upd_result.get("latest", ""))
+
+    def notify_update(self, latest):
+        if getattr(self, "_update_banner", None) and self._update_banner.winfo_exists():
+            return
+        bar = ctk.CTkFrame(self.content, fg_color=C.tint, border_width=1, border_color=C.accent)
+        bar.pack(fill="x", pady=(0, 10), before=self.content.winfo_children()[0] if self.content.winfo_children() else None)
+        label(bar, "⬆  " + t("update_banner", latest), color=C.accent, bold=True, size=13).pack(side="left", padx=12, pady=8)
+        ctk.CTkButton(bar, text="✕", width=30, height=28, fg_color="transparent", hover_color=C.hover,
+                      text_color=C.muted, command=bar.destroy).pack(side="right", padx=(0, 6), pady=6)
+        button(bar, t("update_now"), self._banner_update, height=28, width=150).pack(side="right", padx=(0, 4), pady=6)
+        self._update_banner = bar
+
+    def _banner_update(self):
+        if hasattr(self, "do_update_flow"):
+            try:
+                self.do_update_flow()
+                return
+            except Exception:
+                pass
+        self.show_settings()
 
 
 class Splash(tk.Canvas):
     """Matrix rain with the l53s name. Click to skip."""
 
     def __init__(self, app):
-        super().__init__(app, bg=BG, highlightthickness=0, cursor="hand2")
+        super().__init__(app, bg=C.bg, highlightthickness=0, cursor="hand2")
         self.place(relx=0, rely=0, relwidth=1, relheight=1)
         tk.Misc.tkraise(self)
         self.bind("<Button-1>", lambda e: self.finish())
@@ -281,7 +652,7 @@ class Splash(tk.Canvas):
             shown = rows[:min(len(rows), int((elapsed - 0.5) * 14) + 1)]
             box_w, box_h = 440, 170
             x0, y0 = (w - box_w) / 2, (h - box_h) / 2
-            self.create_rectangle(x0, y0, x0 + box_w, y0 + box_h, fill=BG, outline=C.accent, tags="fg")
+            self.create_rectangle(x0, y0, x0 + box_w, y0 + box_h, fill=C.bg, outline=C.accent, tags="fg")
             self.create_text(w / 2, y0 + 30, text="\n".join(shown), anchor="n", fill=C.accent,
                              font=(self.family, 13, "bold"), justify="left", tags="fg")
         if elapsed > 2.9:
@@ -291,88 +662,3 @@ class Splash(tk.Canvas):
     def finish(self):
         if self.winfo_exists():
             self.destroy()
-
-
-class SettingsWindow(ctk.CTkToplevel):
-    def __init__(self, app):
-        super().__init__(app)
-        self.app = app
-        self.resizable(False, False)
-        self.transient(app)
-        self.iconbitmap(BLANK_ICON)
-        self.draw()
-        self.after(150, self.bring_up)
-
-    def bring_up(self):
-        if self.winfo_exists():
-            self.deiconify()
-            self.lift()
-            self.focus_force()
-
-    def draw(self):
-        for w in self.winfo_children():
-            w.destroy()
-        self.configure(fg_color=BG)
-        self.title(f"l53s // {t('settings')}")
-        s = brand.settings
-        box = ctk.CTkFrame(self, fg_color="transparent")
-        box.pack(fill="both", expand=True, padx=26, pady=22)
-
-        label(box, f"> {t('settings').upper()}", color=C.accent, size=22, bold=True).pack(anchor="w")
-        ctk.CTkFrame(box, height=1, corner_radius=0, fg_color=C.dim).pack(fill="x", pady=(8, 4))
-
-        def heading(key):
-            label(box, f"// {t(key).lower()}", muted=True, size=12).pack(anchor="w", pady=(16, 6))
-
-        heading("scheme")
-        grid = ctk.CTkFrame(box, fg_color="transparent")
-        grid.pack(anchor="w")
-        for i, (name, sc) in enumerate(brand.SCHEMES.items()):
-            chosen = name == s["scheme"]
-            ctk.CTkButton(grid, text=("▌ " if chosen else "  ") + t(f"c_{name}"), width=150, height=34, anchor="w",
-                          fg_color=sc["tint"], hover_color=sc["hover"], text_color=sc["accent"],
-                          border_color=sc["accent"] if chosen else sc["dim"], border_width=2 if chosen else 1,
-                          font=font(13, "bold"), command=lambda n=name: self.set("scheme", n)
-                          ).grid(row=i // 2, column=i % 2, padx=(0, 8), pady=4, sticky="w")
-
-        heading("fontl")
-        fonts = brand.available_fonts()
-        menu = ctk.CTkOptionMenu(box, values=fonts, width=240, height=34, command=lambda v: self.set("font", v))
-        menu.set(brand.family())
-        menu.pack(anchor="w")
-
-        heading("size")
-        row = ctk.CTkFrame(box, fg_color="transparent")
-        row.pack(fill="x")
-        value = label(row, f"{s['scale']}%", color=C.accent, width=60)
-        slider = ctk.CTkSlider(row, from_=brand.SCALE_MIN, to=brand.SCALE_MAX, number_of_steps=7, width=240,
-                               command=lambda v: value.configure(text=f"{int(v)}%"))
-        slider.set(s["scale"])
-        slider.bind("<ButtonRelease-1>", lambda e: self.set("scale", int(slider.get())))
-        slider.pack(side="left")
-        value.pack(side="left", padx=(10, 0))
-
-        heading("boot")
-        switch = ctk.CTkSwitch(box, text="", command=lambda: self.set("boot", bool(switch.get())))
-        if s["boot"]:
-            switch.select()
-        switch.pack(anchor="w")
-
-        button(box, t("reset"), self.reset, kind="ghost").pack(anchor="w", pady=(26, 0))
-        self.box = box
-        self._fit()
-        self.after(250, self._fit)
-
-    def _fit(self):
-        if self.winfo_exists():
-            self.update_idletasks()
-            tk.Toplevel.geometry(self, f"{self.box.winfo_reqwidth() + 60}x{self.box.winfo_reqheight() + 50}")
-
-    def set(self, key, value):
-        if brand.settings[key] != value:
-            brand.settings[key] = value
-            self.app.restyle()
-
-    def reset(self):
-        brand.reset()
-        self.app.restyle()

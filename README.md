@@ -20,7 +20,7 @@
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-b26bff?style=for-the-badge&logo=windows&logoColor=white)
 ![Python](https://img.shields.io/badge/python-3.9%2B-b26bff?style=for-the-badge&logo=python&logoColor=white)
-![Version](https://img.shields.io/badge/version-1.1-b26bff?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-1.2-b26bff?style=for-the-badge)
 ![License](https://img.shields.io/badge/license-MIT-b26bff?style=for-the-badge)
 
 [**⬇ Download**](../../releases/latest) · [Features](#-features) · [Get started](#-get-started) · [Safety](#-safe-by-design)
@@ -43,6 +43,7 @@ l53s@multitool:~$ ./multitool --help
 [*] find duplicates, sort downloads, check hashes, test your network
 [*] download music & video, convert files, save folders you use often
 [*] back up your notes and settings and carry them to the next version
+[*] update yourself with one click — right from the app
 [+] runs fully local · no account · no telemetry · no ads
 ```
 
@@ -54,7 +55,7 @@ The sidebar groups the 11 modules into **System · Files · Media · Network** �
 
 | | Module | What it does |
 |:---:|---|---|
-| `01` | **System info** | Live CPU, **GPU + driver status**, RAM, drives and uptime, with bars that turn yellow and red when it gets full |
+| `01` | **System info** | Live **CPU + RAM usage**, **GPU + driver status**, **temperatures**, drives and uptime, with bars that turn yellow and red when it gets full |
 | `02` | **Cleanup** | Removes empty folders and temp files older than 24 h |
 | `03` | **Backup** | Saves your notes and settings to a `.zip` and restores them later — so everything carries over to the next version |
 
@@ -81,9 +82,11 @@ The sidebar groups the 11 modules into **System · Files · Media · Network** �
 |:---:|---|---|
 | `11` | **Network** | Local and public IP, ping, port check and a download speed test |
 
-**Stay up to date:** the **Check for updates** button opens the latest release on GitHub.
+**Stay up to date:** the **Update** button checks GitHub for the newest release and, when one is ready, updates the app with **one click** — plus a small banner on start when an update is waiting.
 
-**Make it yours:** 4 languages (English, Deutsch, Español, Français) · **13 color schemes** · monospace fonts · size 85–120 % · matrix boot animation
+**What's new, in-app:** the 🔔 bell next to the title opens a clean list of everything that changed **in the version you're running**.
+
+**Make it yours:** 4 languages (English · Deutsch · Español · Français) · **13 color schemes** · **light & dark mode** · monospace fonts · size 85–120 % · matrix boot animation · smooth menu animations · settings right in the menu · optional **start with Windows**.
 
 ---
 
@@ -91,8 +94,12 @@ The sidebar groups the 11 modules into **System · Files · Media · Network** �
 
 <table>
   <tr>
-    <td align="center"><img src="screenshots/system.png" alt="System info"><br><sub><b>System info</b> — CPU, GPU + driver, RAM, drives</sub></td>
+    <td align="center"><img src="screenshots/system.png" alt="System info"><br><sub><b>System info</b> — CPU/RAM usage, GPU + driver, temps</sub></td>
     <td align="center"><img src="screenshots/download.png" alt="Media download"><br><sub><b>Download</b> — MP3 / MP4 up to 4K</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="screenshots/settings.png" alt="Settings"><br><sub><b>Settings</b> — in the menu, 13 schemes & light mode</sub></td>
+    <td align="center"><img src="screenshots/whatsnew.png" alt="What's new"><br><sub><b>What's new</b> — the 🔔 bell shows this version's changes</sub></td>
   </tr>
   <tr>
     <td align="center"><img src="screenshots/convert.png" alt="Convert to MP3"><br><sub><b>Convert</b> — video/audio → MP3</sub></td>
@@ -110,10 +117,6 @@ The sidebar groups the 11 modules into **System · Files · Media · Network** �
     <td align="center"><img src="screenshots/largest.png" alt="Largest files"><br><sub><b>Largest files</b></sub></td>
     <td align="center"><img src="screenshots/checksum.png" alt="Checksum"><br><sub><b>Checksum</b></sub></td>
   </tr>
-  <tr>
-    <td align="center"><img src="screenshots/cleanup.png" alt="Cleanup"><br><sub><b>Cleanup</b></sub></td>
-    <td align="center"><img src="screenshots/settings.png" alt="Color schemes"><br><sub><b>13 color schemes</b></sub></td>
-  </tr>
 </table>
 
 ---
@@ -129,8 +132,8 @@ The sidebar groups the 11 modules into **System · Files · Media · Network** �
 [+]  Done. Multitool.exe opens in the dist folder
 ```
 
-`build_exe.bat` sets everything up for you: it installs what the tool needs, updates **yt-dlp** to the newest version, downloads **ffmpeg** once and builds it straight into `Multitool.exe`, then opens the folder. The Media module works out of the box — nothing is installed system-wide and nothing is added to your PATH.
-After that just double-click `Multitool.exe`, or right-click it → **Pin to Start** so you never have to open the folder again.
+`build_exe.bat` sets everything up for you: it installs what the tool needs, updates **yt-dlp** to the newest version, downloads **ffmpeg** once (and caches it for next time) and builds it straight into `Multitool.exe`, then opens the folder. The Media module works out of the box — nothing is installed system-wide and nothing is added to your PATH.
+After that just double-click `Multitool.exe`, or right-click it → **Pin to Start** so you never have to open the folder again. From then on the app can update itself with one click.
 
 <details>
 <summary><b>Run from source without building</b></summary>
@@ -149,12 +152,13 @@ For the Media module you also need `ffmpeg` on your PATH (or next to the script)
 
 | | |
 |---|---|
-| 🔒 **Local only** | No account, no telemetry, no auto updates, nothing runs in the background |
-| 🌐 **Internet on click only** | The app goes online only when you press a button: **Network** (`api.ipify.org`, `speed.cloudflare.com`, fallbacks `proof.ovh.net` / `speedtest.tele2.net`) and **Media download** (yt-dlp fetches the link you paste). **Check for updates** just opens the releases page in your browser |
+| 🔒 **Local only** | No account, no telemetry, no ads, no background services. Updating is optional and only runs when you press the button |
+| 🌐 **Internet on click only** | The app goes online only when you press a button: **Network** (`api.ipify.org`, `speed.cloudflare.com`, fallbacks `proof.ovh.net` / `speedtest.tele2.net`), **Media download** (yt-dlp fetches the link you paste) and **Update** (checks GitHub's latest release and, if you confirm, downloads the new version) |
 | ✋ **Asks first** | `build_exe.bat` shows exactly what it installs and downloads and waits for **Y**. Files are only moved or deleted after a confirmation |
 | ♻️ **Recycle Bin** | Duplicates go to the Recycle Bin, and you can't select every copy of a file |
 | 💾 **Backup** | Export your notes and settings to a `.zip` and restore them in a new version. Restore only reads the tool's own data files — manipulated archive paths are ignored |
-| 📁 **Your data** | Settings, notes and everything else live in `%APPDATA%\l53s\`. Delete the folder to reset everything |
+| ⚙️ **Optional autostart** | Off by default. Turn it on in Settings to launch with Windows; turn it back off any time |
+| 📁 **Your data** | Settings, notes and everything else live in `%APPDATA%\l53s\`. Delete the folder (or use **Uninstall** in Settings) to reset everything |
 
 ---
 
@@ -164,7 +168,7 @@ For the Media module you also need `ffmpeg` on your PATH (or next to the script)
 build_exe.bat      one-click setup and build (asks before doing anything)
 main.py            starts the app
 pages.py           the 11 modules
-core.py            the actual work: files, network, system, backup
+core.py            the actual work: files, network, system, backup, updates
 media.py           media download (yt-dlp) and conversion (ffmpeg)
 strings.py         all texts in 4 languages
 l53s_ui/           the l53s design kit, reusable for other tools
@@ -175,10 +179,22 @@ Built with Python and [customtkinter](https://github.com/TomSchimansky/CustomTki
 
 ---
 
+## ▌ A note from the developer
+
+This tool is built and maintained by **one person** — me, **l53s** — in my free time. I test everything as well as I can, but because it's a one-person project, **bugs can still slip through. Sorry in advance if something doesn't work the way it should.**
+
+I'd genuinely love your input: I'm **open to new ideas** and I'm **happy to look into bug fixes** so the tool keeps getting better and works well for everyone. The quickest way to reach me is Discord:
+
+> 💬 **Discord: `l53s`**
+
+Found a bug, have a feature idea, or just want to say hi? Send me a message — every bit of feedback helps shape the next version. Thanks for trying it out! 🙌
+
+---
+
 <div align="center">
 
 ```
-[+] made by l53s
+[+] made by l53s  ·  Discord: l53s
 ```
 
 MIT License · see [LICENSE](LICENSE)

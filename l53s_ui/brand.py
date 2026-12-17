@@ -1,4 +1,5 @@
 """l53s brand: colors, fonts and the global widget theme. Shared by every l53s tool."""
+import colorsys
 import json
 import tkinter.font
 
@@ -8,17 +9,16 @@ from .storage import data_file
 
 FILE = data_file("settings.json")
 
-BG = "#07090a"
-PANEL = "#0c1013"
-PANEL2 = "#131a1f"
-TERM = "#040606"
-TEXT = "#c9d1d9"
-MUTED = "#5f6e76"
-WARN = "#ffb000"
-DANGER = "#ff3b5c"
+# Two base palettes. Dark is the classic l53s terminal look; light is a clean white mode.
+# Text and background live here; only the per-scheme accent set changes between schemes.
+DARK = {"bg": "#07090a", "panel": "#0c1013", "panel2": "#131a1f", "term": "#040606",
+        "text": "#c9d1d9", "muted": "#5f6e76", "warn": "#ffb000", "danger": "#ff3b5c"}
+LIGHT = {"bg": "#f1f2f4", "panel": "#ffffff", "panel2": "#e8eaee", "term": "#f6f7f9",
+         "text": "#13161a", "muted": "#515963", "warn": "#b26a00", "danger": "#d11a3a"}
+# a soft, neutral border/divider used only in light mode (scheme dim is kept in dark mode)
+LIGHT_LINE = "#dde1e6"
 
-# Every scheme is a bright accent on the fixed dark background, so text always stays
-# readable. Only accent / dim / tint / hover change — never the text or background colors.
+# Each scheme is defined for the dark theme; the light variants are derived from the accent.
 SCHEMES = {
     "purple":  {"accent": "#b26bff", "dim": "#5a3a86", "tint": "#1a0f2b", "hover": "#2a1845"},
     "blue":    {"accent": "#4c8dff", "dim": "#1f4a85", "tint": "#0a1626", "hover": "#12264a"},
@@ -36,14 +36,71 @@ SCHEMES = {
 }
 FONTS = ["Consolas", "Cascadia Mono", "Cascadia Code", "Lucida Console", "Courier New", "DejaVu Sans Mono"]
 SCALE_MIN, SCALE_MAX = 85, 120
-DEFAULTS = {"scheme": "purple", "font": "Consolas", "scale": 100, "boot": True}
+DEFAULTS = {"scheme": "purple", "font": "Consolas", "scale": 100, "boot": True, "mode": "dark"}
 
 settings = dict(DEFAULTS)
 
 
 class C:
-    """Current scheme colors (filled by apply)."""
+    """Current theme colors (filled by apply): scheme accents + the active base palette."""
     accent = dim = tint = hover = ""
+    bg = panel = panel2 = term = text = muted = warn = danger = line = ""
+
+
+# ── color helpers ──
+def _h2r(h):
+    h = h.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
+
+
+def _r2h(r, g, b):
+    return "#%02x%02x%02x" % tuple(max(0, min(255, round(v * 255))) for v in (r, g, b))
+
+
+def _with_l(hexc, lightness, sat_mul=1.0):
+    """Recolor hexc to a target lightness (0..1), optionally scaling saturation."""
+    r, g, b = _h2r(hexc)
+    h, _l, s = colorsys.rgb_to_hls(r, g, b)
+    s = max(0.0, min(1.0, s * sat_mul))
+    return _r2h(*colorsys.hls_to_rgb(h, max(0.0, min(1.0, lightness)), s))
+
+
+def mix(c1, c2, t):
+    """Blend two hex colors; t=0 gives c1, t=1 gives c2."""
+    a, b = _h2r(c1), _h2r(c2)
+    return _r2h(*(a[i] + (b[i] - a[i]) * t for i in range(3)))
+
+
+def _is_light():
+    return settings.get("mode") == "light"
+
+
+def shade(hexc, role):
+    """A fill derived from an accent/danger color, matched to the current light/dark mode."""
+    if role == "tint":
+        return _with_l(hexc, 0.93 if _is_light() else 0.10, 0.9 if _is_light() else 1.0)
+    if role == "hover":
+        return _with_l(hexc, 0.87 if _is_light() else 0.16, 0.9 if _is_light() else 1.0)
+    if role == "dim":
+        return _with_l(hexc, 0.76 if _is_light() else 0.32, 0.9)
+    return hexc
+
+
+def scheme_display(name):
+    """Accent set for a scheme in the current mode — the raw dark set, or a derived light set.
+    Used both to theme the app and to draw the scheme chips in settings."""
+    s = SCHEMES[name]
+    if not _is_light():
+        return s
+    if name == "mono":
+        return {"accent": "#2f363d", "dim": "#c9ced4", "tint": "#eceef1", "hover": "#e1e4e8"}
+    a = s["accent"]
+    return {"accent": _with_l(a, 0.40, 1.1), "dim": _with_l(a, 0.74, 0.9),
+            "tint": _with_l(a, 0.93, 0.9), "hover": _with_l(a, 0.86, 0.95)}
+
+
+def _scheme_colors():
+    return scheme_display(settings["scheme"])
 
 
 def load():
@@ -59,6 +116,8 @@ def load():
         settings["scale"] = min(max(data["scale"], SCALE_MIN), SCALE_MAX)
     if isinstance(data.get("boot"), bool):
         settings["boot"] = data["boot"]
+    if data.get("mode") in ("dark", "light"):
+        settings["mode"] = data["mode"]
 
 
 def save():
@@ -81,7 +140,7 @@ def family():
 
 
 def level_color(frac):
-    return C.accent if frac < 0.7 else WARN if frac < 0.9 else DANGER
+    return C.accent if frac < 0.7 else C.warn if frac < 0.9 else C.danger
 
 
 def _set(widget, **values):
@@ -91,32 +150,36 @@ def _set(widget, **values):
 
 
 def apply():
-    s = SCHEMES[settings["scheme"]]
-    C.accent, C.dim, C.tint, C.hover = s["accent"], s["dim"], s["tint"], s["hover"]
-    ctk.set_appearance_mode("dark")
+    sc = _scheme_colors()
+    pal = LIGHT if _is_light() else DARK
+    C.accent, C.dim, C.tint, C.hover = sc["accent"], sc["dim"], sc["tint"], sc["hover"]
+    C.bg, C.panel, C.panel2, C.term, C.text, C.muted, C.warn, C.danger = (
+        pal["bg"], pal["panel"], pal["panel2"], pal["term"], pal["text"], pal["muted"], pal["warn"], pal["danger"])
+    C.line = LIGHT_LINE if _is_light() else C.dim
+    ctk.set_appearance_mode("light" if _is_light() else "dark")
     ctk.ThemeManager.theme["CTkFont"]["family"] = family()
-    _set("CTk", fg_color=BG)
-    _set("CTkToplevel", fg_color=BG)
-    _set("CTkFrame", fg_color=PANEL, top_fg_color=PANEL2, border_color=C.dim, corner_radius=2)
+    _set("CTk", fg_color=C.bg)
+    _set("CTkToplevel", fg_color=C.bg)
+    _set("CTkFrame", fg_color=C.panel, top_fg_color=C.panel2, border_color=C.line, corner_radius=2)
     _set("CTkButton", fg_color=C.tint, hover_color=C.hover, border_color=C.accent, text_color=C.accent,
-         text_color_disabled=MUTED, corner_radius=2, border_width=1)
-    _set("CTkLabel", text_color=TEXT)
-    _set("CTkEntry", fg_color=TERM, border_color=C.dim, text_color=TEXT, placeholder_text_color=MUTED,
+         text_color_disabled=C.muted, corner_radius=2, border_width=1)
+    _set("CTkLabel", text_color=C.text)
+    _set("CTkEntry", fg_color=C.term, border_color=C.line, text_color=C.text, placeholder_text_color=C.muted,
          corner_radius=2, border_width=1)
-    _set("CTkCheckBox", fg_color=C.accent, hover_color=C.dim, border_color=C.dim, checkmark_color=BG,
-         text_color=TEXT, corner_radius=0, border_width=2)
-    _set("CTkSwitch", fg_color=PANEL2, progress_color=C.accent, button_color=TEXT, button_hover_color="#ffffff",
-         text_color=TEXT)
-    _set("CTkProgressBar", fg_color=PANEL2, progress_color=C.accent, corner_radius=0)
-    _set("CTkSlider", fg_color=PANEL2, progress_color=C.accent, button_color=C.accent,
-         button_hover_color=TEXT, corner_radius=0, button_corner_radius=0)
+    _set("CTkCheckBox", fg_color=C.accent, hover_color=C.dim, border_color=C.dim, checkmark_color=C.bg,
+         text_color=C.text, corner_radius=0, border_width=2)
+    _set("CTkSwitch", fg_color=C.panel2, progress_color=C.accent, button_color=C.text, button_hover_color=C.accent,
+         text_color=C.text)
+    _set("CTkProgressBar", fg_color=C.panel2, progress_color=C.accent, corner_radius=0)
+    _set("CTkSlider", fg_color=C.panel2, progress_color=C.accent, button_color=C.accent,
+         button_hover_color=C.text, corner_radius=0, button_corner_radius=0)
     _set("CTkOptionMenu", fg_color=C.tint, button_color=C.dim, button_hover_color=C.hover,
          text_color=C.accent, corner_radius=2)
     _set("CTkScrollbar", button_color=C.dim, button_hover_color=C.accent, corner_radius=0)
-    _set("CTkTextbox", fg_color=TERM, border_color=C.dim, text_color=TEXT, corner_radius=2, border_width=1,
+    _set("CTkTextbox", fg_color=C.term, border_color=C.line, text_color=C.text, corner_radius=2, border_width=1,
          scrollbar_button_color=C.dim, scrollbar_button_hover_color=C.accent)
-    _set("CTkScrollableFrame", label_fg_color=PANEL)
-    _set("CTkSegmentedButton", fg_color=PANEL2, selected_color=C.tint, selected_hover_color=C.hover,
-         unselected_color=PANEL2, unselected_hover_color=C.tint, text_color=TEXT, corner_radius=2)
-    _set("DropdownMenu", fg_color=PANEL, hover_color=C.tint, text_color=C.accent)
+    _set("CTkScrollableFrame", label_fg_color=C.panel)
+    _set("CTkSegmentedButton", fg_color=C.panel2, selected_color=C.tint, selected_hover_color=C.hover,
+         unselected_color=C.panel2, unselected_hover_color=C.tint, text_color=C.text, corner_radius=2)
+    _set("DropdownMenu", fg_color=C.panel, hover_color=C.tint, text_color=C.accent)
     ctk.set_widget_scaling(settings["scale"] / 100)

@@ -23,7 +23,7 @@ register({
     "no_ffmpeg":   ("ffmpeg not found. MP3 and high-quality MP4 need it. Install it (winget install ffmpeg) or put ffmpeg.exe next to the tool.", "ffmpeg nicht gefunden. MP3 und hochwertige MP4 brauchen es. Installiere es (winget install ffmpeg) oder lege ffmpeg.exe neben das Tool.", "ffmpeg no encontrado. MP3 y MP4 de alta calidad lo necesitan. Instálalo (winget install ffmpeg) o pon ffmpeg.exe junto a la herramienta.", "ffmpeg introuvable. MP3 et MP4 haute qualité en ont besoin. Installe-le (winget install ffmpeg) ou place ffmpeg.exe à côté de l'outil."),
     # pages
     "sysinfo":   ("System info", "Systeminfo", "Info del sistema", "Infos système"),
-    "d_sysinfo": ("cpu, gpu, ram, drives and uptime – live", "CPU, GPU, RAM, Laufwerke und Laufzeit – live", "cpu, gpu, ram, unidades y tiempo activo – en vivo", "cpu, gpu, ram, lecteurs et durée – en direct"),
+    "d_sysinfo": ("cpu, gpu, usage, temperatures, drives – live", "CPU, GPU, Auslastung, Temperaturen, Laufwerke – live", "cpu, gpu, uso, temperaturas, unidades – en vivo", "cpu, gpu, charge, températures, lecteurs – en direct"),
     "sort":      ("Sort folder", "Ordner sortieren", "Ordenar carpeta", "Trier dossier"),
     "d_sort":    ("organize files into folders by type", "Dateien nach Typ in Ordner einsortieren", "organizar archivos en carpetas por tipo", "ranger les fichiers par type"),
     "dupes":     ("Duplicates", "Duplikate", "Duplicados", "Doublons"),
@@ -110,6 +110,88 @@ register({
                   "Wiederhergestellt. Bitte starte das Multitool neu, damit alles geladen wird.",
                   "Restaurado. Reinicia el Multitool para que todo se cargue.",
                   "Restauré. Redémarre le Multitool pour tout charger."),
+    # system info: usage + temperatures
+    "usage":     ("Usage", "Auslastung", "Uso", "Utilisation"),
+    "temps":     ("Temperatures", "Temperaturen", "Temperaturas", "Températures"),
+    "temp_na":   ("n/a", "n/v", "n/d", "n/d"),
+    "temp_note": ("Windows exposes only some temperatures without admin rights; parts shown as n/a can't be read here.",
+                  "Windows gibt ohne Adminrechte nur manche Temperaturen frei; mit n/v markierte Teile lassen sich hier nicht auslesen.",
+                  "Windows solo expone algunas temperaturas sin permisos de admin; las partes con n/d no se pueden leer aquí.",
+                  "Windows n'expose que certaines températures sans droits admin ; les parties en n/d ne sont pas lisibles ici."),
+    "drv_check": ("newest version: check your GPU app (NVIDIA / AMD / Intel)",
+                  "neueste Version: in der App deiner Grafikkarte prüfen (NVIDIA / AMD / Intel)",
+                  "versión más reciente: revísala en la app de tu GPU (NVIDIA / AMD / Intel)",
+                  "dernière version : à vérifier dans l'app de ta carte (NVIDIA / AMD / Intel)"),
+    # download retry hint
+    "dl_retry":  ("Some links fail on the first try (YouTube throttling). Just press Download again — a second or third try usually works.",
+                  "Manche Links klappen beim ersten Versuch nicht (YouTube-Drosselung). Einfach nochmal auf Download klicken — beim zweiten oder dritten Mal geht es meist.",
+                  "Algunos enlaces fallan al primer intento (límite de YouTube). Pulsa Descargar otra vez — al segundo o tercer intento suele funcionar.",
+                  "Certains liens échouent au premier essai (limitation YouTube). Reclique sur Télécharger — au deuxième ou troisième essai ça marche en général."),
+    # settings: autostart, updates, uninstall
+    "autostart": ("Start with Windows", "Mit Windows starten", "Iniciar con Windows", "Démarrer avec Windows"),
+    "check_updates": ("Check for updates", "Nach Updates suchen", "Buscar actualizaciones", "Chercher des mises à jour"),
+    "update_now": ("Update now", "Jetzt aktualisieren", "Actualizar ahora", "Mettre à jour"),
+    "checking":  ("checking …", "prüfe …", "comprobando …", "vérification …"),
+    "update_available": ("update available: {}", "Update verfügbar: {}", "actualización disponible: {}", "mise à jour disponible : {}"),
+    "up_to_date": ("you have the latest version ({})", "du hast die neueste Version ({})", "tienes la última versión ({})", "tu as la dernière version ({})"),
+    "update_fail": ("could not check for updates", "Update-Prüfung fehlgeschlagen", "no se pudo comprobar", "échec de la vérification"),
+    "update_page": ("opening the download page …", "öffne die Download-Seite …", "abriendo la página de descarga …", "ouverture de la page de téléchargement …"),
+    "update_banner": ("Update available: {}", "Update verfügbar: {}", "Actualización disponible: {}", "Mise à jour disponible : {}"),
+    "uninstall": ("Uninstall", "Deinstallieren", "Desinstalar", "Désinstaller"),
+    "uninstall_q": ("Delete the entire Multitool folder and ALL its data (settings, notes)? Backups you saved elsewhere are kept. This closes the app and cannot be undone.",
+                  "Den kompletten Multitool-Ordner und ALLE Daten (Einstellungen, Notizen) löschen? Woanders gespeicherte Backups bleiben. Das schließt die App und lässt sich nicht rückgängig machen.",
+                  "¿Eliminar toda la carpeta del Multitool y TODOS sus datos (ajustes, notas)? Las copias guardadas en otro lugar se conservan. Cierra la app y no se puede deshacer.",
+                  "Supprimer tout le dossier du Multitool et TOUTES ses données (réglages, notes) ? Les sauvegardes ailleurs sont conservées. Ferme l'app, irréversible."),
+    "danger_zone": ("Danger zone", "Gefahrenzone", "Zona de peligro", "Zone de danger"),
+    "lightmode": ("Light mode (white)", "Heller Modus (Weiß)", "Modo claro (blanco)", "Mode clair (blanc)"),
+    "d_settings": ("colors, language, updates and more", "Farben, Sprache, Updates und mehr", "colores, idioma, updates y más", "couleurs, langue, mises à jour et plus"),
+    "loading": ("loading", "lädt", "cargando", "chargement"),
+    "apply": ("Apply", "Übernehmen", "Aplicar", "Appliquer"),
+    "apply_hint": ("Pick your settings above, then press Apply — nothing changes until you do.",
+                  "Oben alles einstellen, dann Übernehmen drücken — vorher ändert sich nichts.",
+                  "Elige los ajustes arriba y pulsa Aplicar — nada cambia hasta entonces.",
+                  "Choisis tes réglages ci-dessus puis appuie sur Appliquer — rien ne change avant."),
+    # what's new (bell)
+    "whatsnew":     ("What's new", "Neuheiten", "Novedades", "Nouveautés"),
+    "whatsnew_sub": ("everything new in v{}", "alles Neue in v{}", "todo lo nuevo en v{}", "tout le nouveau en v{}"),
+    "whatsnew_body": (
+        "White mode (light theme) that works with all 13 color schemes\n"
+        "Expanded system info: GPU + driver, live CPU/RAM usage and temperatures\n"
+        "Settings now live inside the menu — no extra window\n"
+        "One-click updates: check and auto-update right here, plus a start-up notice\n"
+        "Apply button: changes only take effect once you press it\n"
+        "Smooth slide-in animation on every menu switch\n"
+        "Start with Windows (autostart) and a clean uninstall\n"
+        "Faster builds: ffmpeg is bundled into the app and cached\n"
+        "Fixes: driver status, white-mode background, hidden tabs, loading screen",
+        "Heller Modus (White-Mode) für alle 13 Farbschemata\n"
+        "Erweiterte System-Infos: GPU + Treiber, CPU-/RAM-Auslastung und Temperaturen\n"
+        "Einstellungen jetzt direkt im Menü — kein extra Fenster\n"
+        "Ein-Klick-Updates: hier prüfen und automatisch aktualisieren, plus Hinweis beim Start\n"
+        "Übernehmen-Button: Änderungen greifen erst auf Klick\n"
+        "Sanfte Slide-in-Animation bei jedem Menüwechsel\n"
+        "Mit Windows starten (Autostart) und sauberes Deinstallieren\n"
+        "Schnellere Builds: ffmpeg ist in die App eingebettet und gecacht\n"
+        "Fixes: Treiber-Status, White-Mode-Hintergrund, unsichtbare Reiter, Ladescreen",
+        "Modo claro (white mode) para los 13 esquemas de color\n"
+        "Info del sistema ampliada: GPU + driver, uso de CPU/RAM y temperaturas\n"
+        "Los ajustes ahora están dentro del menú — sin ventana extra\n"
+        "Actualización con un clic: comprobar y actualizar aquí, más aviso al iniciar\n"
+        "Botón Aplicar: los cambios solo se aplican al pulsarlo\n"
+        "Animación suave de entrada en cada cambio de menú\n"
+        "Iniciar con Windows (autoarranque) y desinstalación limpia\n"
+        "Compilaciones más rápidas: ffmpeg incluido en la app y en caché\n"
+        "Arreglos: estado del driver, fondo del modo claro, pestañas, pantalla de carga",
+        "Mode clair (white mode) pour les 13 palettes de couleurs\n"
+        "Infos système étendues : GPU + pilote, utilisation CPU/RAM et températures\n"
+        "Les réglages sont maintenant dans le menu — sans fenêtre séparée\n"
+        "Mise à jour en un clic : vérifier et mettre à jour ici, plus un avis au démarrage\n"
+        "Bouton Appliquer : les changements ne s'appliquent qu'après l'avoir pressé\n"
+        "Animation d'entrée fluide à chaque changement de menu\n"
+        "Démarrer avec Windows (autostart) et désinstallation propre\n"
+        "Builds plus rapides : ffmpeg intégré à l'app et mis en cache\n"
+        "Corrections : état du pilote, fond du mode clair, onglets, écran de chargement",
+    ),
     # sort
     "sort_now":  ("Sort now", "Jetzt sortieren", "Ordenar ahora", "Trier"),
     "nosort":    ("No files to sort.", "Keine Dateien zum Sortieren.", "No hay archivos para ordenar.", "Aucun fichier à trier."),
