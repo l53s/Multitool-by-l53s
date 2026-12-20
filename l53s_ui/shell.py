@@ -64,7 +64,7 @@ class BrandApp(ctk.CTk):
         self.build(0)
         if brand.settings["boot"]:
             Splash(self)
-        if hasattr(self, "check_update"):
+        if hasattr(self, "check_update") and brand.settings.get("startup_update_check", True):
             self.after(1500, self._startup_update)
 
     # Taskbar: big icon from the .ico; title bar: empty small icon.
@@ -132,12 +132,14 @@ class BrandApp(ctk.CTk):
 
         nav = ScrollFrame(side, fg_color="transparent", corner_radius=0)
         nav.pack(fill="both", expand=True, padx=(6, 0))
+        self._nav = nav
         if not hasattr(self, "_collapsed"):
             self._collapsed = {}
         self.favorites = set(brand.settings.get("favorites", []))
         self.buttons = [None] * len(self.PAGES)
         self._group_boxes = {}
         self._group_headers = {}
+        self._group_order = []
         self._cat_members = {}
         self._fav_buttons = {}
         self._fav_header = self._fav_box = None
@@ -153,22 +155,7 @@ class BrandApp(ctk.CTk):
                     order.append(cat)
                 members[cat].append(i)
             self._cat_members = members
-
-            fav_indices = [i for i, pc in enumerate(self.PAGES) if pc.key in self.favorites]
-            if fav_indices:
-                fh = label(nav, f"★ {t('favorites').upper()}", color=C.accent, size=11, bold=True)
-                fh.pack(fill="x", padx=(12, 8), pady=(10, 2), anchor="w")
-                fbox = ctk.CTkFrame(nav, fg_color="transparent")
-                fbox.pack(fill="x", after=fh)
-                self._fav_header, self._fav_box = fh, fbox
-                for i in fav_indices:
-                    fb = ctk.CTkButton(fbox, text="", anchor="w", height=34, corner_radius=0, border_width=0,
-                                       fg_color="transparent", hover_color=C.tint, text_color=C.muted, font=font(13),
-                                       command=lambda i=i: self.show(i))
-                    fb.pack(fill="x", padx=(18, 8), pady=1)
-                    fb.name = t(self.PAGES[i].key).lower().replace(" ", "_")
-                    fb.configure(text=f"  {fb.name}")
-                    self._fav_buttons[i] = fb
+            self._group_order = order
 
             for cat in order:
                 header = ctk.CTkButton(nav, text="", anchor="w", height=26, corner_radius=0, border_width=0,
@@ -187,6 +174,7 @@ class BrandApp(ctk.CTk):
                     b.configure(text=f"  {b.name}")
                     self.buttons[i] = b
                 self._set_group(cat)
+            self._render_favorites()
         else:
             for i, page_cls in enumerate(self.PAGES):
                 b = ctk.CTkButton(nav, text="", anchor="w", height=36, corner_radius=0, border_width=0,
@@ -197,8 +185,15 @@ class BrandApp(ctk.CTk):
                 b.configure(text=f"  {b.name}")
                 self.buttons[i] = b
 
-        self.content = ctk.CTkFrame(self, fg_color="transparent")
-        self.content.grid(row=0, column=1, sticky="nsew", padx=32, pady=(24, 12))
+        # content area: an optional update banner sits in its own strip ABOVE the page,
+        # so it is always visible and never covered by a page placed over the content.
+        self.contentwrap = ctk.CTkFrame(self, fg_color="transparent")
+        self.contentwrap.grid(row=0, column=1, sticky="nsew", padx=32, pady=(24, 12))
+        self._banner_host = ctk.CTkFrame(self.contentwrap, fg_color="transparent")
+        self._banner_host.pack(fill="x")
+        self.content = ctk.CTkFrame(self.contentwrap, fg_color="transparent")
+        self.content.pack(fill="both", expand=True)
+        self._update_banner = None
 
         bar = ctk.CTkFrame(self, height=28, corner_radius=0, fg_color=C.panel, border_width=0)
         bar.grid(row=1, column=0, columnspan=2, sticky="ew")
@@ -217,7 +212,19 @@ class BrandApp(ctk.CTk):
             self.show(current if isinstance(current, int) else 0)
         if self._overlay is not None and self._overlay.winfo_exists():
             self._overlay.tkraise()
+        # one status-bar ticker only: cancel any ticker from a previous build() so
+        # applying settings or starring a module doesn't stack extra loops
+        if getattr(self, "_tick_job", None) is not None:
+            try:
+                self.after_cancel(self._tick_job)
+            except tk.TclError:
+                pass
+        self._tick_job = None
         self._tick()
+        # keep the update banner visible across rebuilds until it is dismissed
+        info = getattr(self, "_update_info", None)
+        if info and info.get("available") and not getattr(self, "_update_dismissed", False):
+            self.notify_update(info.get("latest", ""))
 
     def _tick(self):
         if not self.status_left.winfo_exists():
@@ -227,7 +234,7 @@ class BrandApp(ctk.CTk):
         self.status_left.configure(text=f"{'●' if blink else '○'} {t('online')}   │   " +
                                    "   │   ".join(self.status_items()))
         self.status_right.configure(text=f"l53s // {self.NAME.lower()}   │   {time.strftime('%H:%M:%S')}")
-        self.after(500, self._tick)
+        self._tick_job = self.after(500, self._tick)
 
     def _set_group(self, cat):
         collapsed = self._collapsed.get(cat, False)
@@ -242,13 +249,60 @@ class BrandApp(ctk.CTk):
         self._collapsed[cat] = not self._collapsed.get(cat, False)
         self._set_group(cat)
 
+    def _render_favorites(self):
+        """(Re)build only the Favorites section at the top of the nav, leaving every
+        page — and any running terminal session or scan on it — untouched."""
+        nav = getattr(self, "_nav", None)
+        if nav is None:
+            return
+        for w in (self._fav_header, self._fav_box):
+            if w is not None:
+                try:
+                    w.destroy()
+                except tk.TclError:
+                    pass
+        self._fav_header = self._fav_box = None
+        self._fav_buttons = {}
+        fav_indices = [i for i, pc in enumerate(self.PAGES) if pc.key in self.favorites]
+        if not fav_indices:
+            return
+        before = self._group_headers.get(self._group_order[0]) if self._group_order else None
+        fh = label(nav, f"★ {t('favorites').upper()}", color=C.accent, size=11, bold=True)
+        fh.pack(fill="x", padx=(12, 8), pady=(10, 2), anchor="w", before=before)
+        fbox = ctk.CTkFrame(nav, fg_color="transparent")
+        fbox.pack(fill="x", before=before)
+        self._fav_header, self._fav_box = fh, fbox
+        for i in fav_indices:
+            fb = ctk.CTkButton(fbox, text="", anchor="w", height=34, corner_radius=0, border_width=0,
+                               fg_color="transparent", hover_color=C.tint, text_color=C.muted, font=font(13),
+                               command=lambda i=i: self.show(i))
+            fb.pack(fill="x", padx=(18, 8), pady=1)
+            fb.name = t(self.PAGES[i].key).lower().replace(" ", "_")
+            fb.configure(text=f"  {fb.name}")
+            self._fav_buttons[i] = fb
+        cur = getattr(self, "current", None)       # may run during build(), before current is set
+        if isinstance(cur, int) and cur in self._fav_buttons:
+            fb = self._fav_buttons[cur]
+            fb.configure(fg_color=C.tint, text_color=C.accent, text=f"▌ {fb.name}")
+
     def toggle_favorite(self, key):
-        """Star / unstar a module (called from the star in a page header); persists and rebuilds the nav."""
-        favs = set(brand.settings.get("favorites", []))
+        """Star / unstar a module (called from the star in a page header). Persists and
+        refreshes just the Favorites section — never rebuilds the whole UI, so the
+        current page keeps its state."""
+        favs = set(self.favorites)
         favs.discard(key) if key in favs else favs.add(key)
+        self.favorites = favs
         brand.settings["favorites"] = sorted(favs)
         brand.save()
-        self.build(self.current)
+        if getattr(self, "_group_boxes", None):
+            self._render_favorites()
+            if hasattr(self, "search_entry") and self.search_entry.get().strip():
+                self._filter_nav()
+        else:
+            self.build(self.current)
+        page = self.pages.get(self.current) if isinstance(self.current, int) else None
+        if page is not None and hasattr(page, "set_fav_star"):
+            page.set_fav_star(page.key in self.favorites)
 
     def _filter_nav(self, *_):
         """Filter the module list by the sidebar search box."""
@@ -373,7 +427,8 @@ class BrandApp(ctk.CTk):
         label(head, f"// {t('wn_sub2')}", muted=True, size=12).pack(anchor="w", pady=(2, 0))
         box = ScrollFrame(container, fg_color="transparent")
         box.pack(fill="both", expand=True)
-        versions = [("v1.4", "cl_v14"), ("v1.3", "cl_v13"), ("v1.2", "cl_v12"), ("v1.1", "cl_v11"), ("v1.0", "cl_v10")]
+        versions = [("v1.4.1", "cl_v141"), ("v1.4", "cl_v14"), ("v1.3", "cl_v13"),
+                    ("v1.2", "cl_v12"), ("v1.1", "cl_v11"), ("v1.0", "cl_v10")]
         if not hasattr(self, "_wn_open"):
             self._wn_open = {"v" + self.VERSION}      # only current version expanded by default
         self._wn_sections = {}
@@ -436,7 +491,8 @@ class BrandApp(ctk.CTk):
         s = brand.settings
         # staged changes: nothing takes effect until Apply is pressed
         self._pending = {"scheme": s["scheme"], "mode": s["mode"], "font": brand.family(),
-                         "scale": s["scale"], "boot": s["boot"], "lang": i18n.current}
+                         "scale": s["scale"], "boot": s["boot"], "lang": i18n.current,
+                         "startup_update_check": s.get("startup_update_check", True)}
         if hasattr(self, "autostart_state") and self.autostart_state() is not None:
             self._pending["autostart"] = self.autostart_state()
 
@@ -521,6 +577,11 @@ class BrandApp(ctk.CTk):
 
         if hasattr(self, "check_update"):
             heading("updates")
+            su = ctk.CTkSwitch(box, text=t("startup_update"), font=font(13),
+                               command=lambda: self._pending.update(startup_update_check=bool(su.get())))
+            if self._pending["startup_update_check"]:
+                su.select()
+            su.pack(anchor="w", pady=(0, 10))
             urow = ctk.CTkFrame(box, fg_color="transparent")
             urow.pack(fill="x")
             button(urow, t("check_updates"), self._check_update, kind="ghost").pack(side="left")
@@ -557,16 +618,35 @@ class BrandApp(ctk.CTk):
                 self.set_autostart(p["autostart"])
             except Exception:
                 pass
-        for k in ("scheme", "mode", "font", "scale", "boot"):
+        for k in ("scheme", "mode", "font", "scale", "boot", "startup_update_check"):
             brand.settings[k] = p[k]
         brand.save()
         self._reload()
 
     def _check_update(self):
+        # network can take many seconds → run it off the UI thread, poll for the result
         self._upd_status.configure(text=t("checking"))
-        self.update_idletasks()
-        info = self.check_update()
+        self._upd_now.pack_forget()
+        self._check_result = None
+        threading.Thread(target=self._check_update_work, daemon=True).start()
+        self.after(200, self._check_update_poll)
+
+    def _check_update_work(self):
+        try:
+            self._check_result = self.check_update()
+        except Exception:
+            self._check_result = {"error": "x"}
+
+    def _check_update_poll(self):
+        if not self.winfo_exists() or self.current != "settings":
+            return
+        if self._check_result is None:
+            self.after(200, self._check_update_poll)
+            return
+        info = self._check_result
         self._update_info = info
+        if not (hasattr(self, "_upd_status") and self._upd_status.winfo_exists()):
+            return
         if info.get("error"):
             self._upd_status.configure(text=t("update_fail"))
             self._upd_now.pack_forget()
@@ -579,24 +659,55 @@ class BrandApp(ctk.CTk):
 
     def _do_update(self):
         self._upd_status.configure(text=t("update_page"))
-        self.update_idletasks()
-        try:
-            res = self.do_update_flow()
-        except Exception:
-            res = None
-        if res == "mismatch":
-            self._upd_status.configure(text=t("upd_mismatch"))
-        elif res == "manual":
-            self._upd_status.configure(text=t("upd_manual"))
-        elif res is None:
-            self._upd_status.configure(text=t("update_fail"))
+        self._upd_now.configure(state="disabled")
+
+        def on_result(res):
+            if hasattr(self, "_upd_status") and self._upd_status.winfo_exists():
+                self._upd_status.configure(text={"mismatch": t("upd_mismatch"),
+                                                 "manual": t("upd_manual")}.get(res, t("update_fail")))
+            if hasattr(self, "_upd_now") and self._upd_now.winfo_exists():
+                self._upd_now.configure(state="normal")
+        self._run_update_async(on_result)
+
+    def _run_update_async(self, on_result):
+        """Run do_update_flow() off the UI thread (it downloads the exe), then act on
+        the result in the main thread: on success the app quits so the swap can run."""
+        self._flow_result = None
+
+        def work():
+            try:
+                self._flow_result = self.do_update_flow()
+            except Exception:
+                self._flow_result = "fail"
+
+        def poll():
+            if not self.winfo_exists():
+                return
+            if self._flow_result is None:
+                self.after(200, poll)
+                return
+            if self._flow_result == "updating":
+                self.quit()
+                return
+            on_result(self._flow_result)
+        threading.Thread(target=work, daemon=True).start()
+        self.after(200, poll)
 
     def _uninstall(self):
-        if messagebox.askyesno("l53s", t("uninstall_q"), icon="warning"):
+        msg = t("uninstall_q")
+        info = self.uninstall_info() if hasattr(self, "uninstall_info") else None
+        if info:
+            if info.get("kind") == "none" or not info.get("path"):
+                msg = t("uninstall_src_q")               # running from source: nothing on disk is deleted
+            else:
+                msg = t("uninstall_path_q", info["path"])  # show the exact path to be deleted
+        if messagebox.askyesno("l53s", msg, icon="warning"):
             self.uninstall_app()
 
     def reset_settings(self):
-        brand.reset()
+        if not messagebox.askyesno("l53s", t("reset_q")):
+            return
+        brand.reset()           # resets appearance only; favorites and shortcuts are kept
         self._reload()
 
     # ── apply settings: rebuild the whole UI behind a loading screen ──
@@ -711,24 +822,40 @@ class BrandApp(ctk.CTk):
             self.notify_update(self._upd_result.get("latest", ""))
 
     def notify_update(self, latest):
+        host = getattr(self, "_banner_host", None)
+        if host is None or not host.winfo_exists():
+            return
         if getattr(self, "_update_banner", None) and self._update_banner.winfo_exists():
             return
-        bar = ctk.CTkFrame(self.content, fg_color=C.tint, border_width=1, border_color=C.accent)
-        bar.pack(fill="x", pady=(0, 10), before=self.content.winfo_children()[0] if self.content.winfo_children() else None)
-        label(bar, "⬆  " + t("update_banner", latest), color=C.accent, bold=True, size=13).pack(side="left", padx=12, pady=8)
+        bar = ctk.CTkFrame(host, fg_color=C.tint, border_width=1, border_color=C.accent)
+        bar.pack(fill="x", pady=(0, 10))
+        self._banner_label = label(bar, "⬆  " + t("update_banner", latest), color=C.accent, bold=True, size=13)
+        self._banner_label.pack(side="left", padx=12, pady=8)
+
+        def dismiss():
+            self._update_dismissed = True
+            bar.destroy()
         ctk.CTkButton(bar, text="✕", width=30, height=28, fg_color="transparent", hover_color=C.hover,
-                      text_color=C.muted, command=bar.destroy).pack(side="right", padx=(0, 6), pady=6)
-        button(bar, t("update_now"), self._banner_update, height=28, width=150).pack(side="right", padx=(0, 4), pady=6)
+                      text_color=C.muted, command=dismiss).pack(side="right", padx=(0, 6), pady=6)
+        self._banner_btn = button(bar, t("update_now"), self._banner_update, height=28, width=150)
+        self._banner_btn.pack(side="right", padx=(0, 4), pady=6)
         self._update_banner = bar
 
     def _banner_update(self):
-        if hasattr(self, "do_update_flow"):
-            try:
-                self.do_update_flow()
-                return
-            except Exception:
-                pass
-        self.show_settings()
+        if not hasattr(self, "do_update_flow"):
+            return self.show_settings()
+        if getattr(self, "_banner_btn", None) and self._banner_btn.winfo_exists():
+            self._banner_btn.configure(state="disabled")
+        if getattr(self, "_banner_label", None) and self._banner_label.winfo_exists():
+            self._banner_label.configure(text="⬆  " + t("update_page"))
+
+        def on_result(res):
+            if getattr(self, "_banner_label", None) and self._banner_label.winfo_exists():
+                self._banner_label.configure(text="⬆  " + {"mismatch": t("upd_mismatch"),
+                                             "manual": t("upd_manual")}.get(res, t("update_fail")))
+            if getattr(self, "_banner_btn", None) and self._banner_btn.winfo_exists():
+                self._banner_btn.configure(state="normal")
+        self._run_update_async(on_result)
 
 
 class Splash(tk.Canvas):

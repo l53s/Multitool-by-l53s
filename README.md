@@ -20,7 +20,7 @@
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-b26bff?style=for-the-badge&logo=windows&logoColor=white)
 ![Python](https://img.shields.io/badge/python-3.9%2B-b26bff?style=for-the-badge&logo=python&logoColor=white)
-![Version](https://img.shields.io/badge/version-1.4-b26bff?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-1.4.1-b26bff?style=for-the-badge)
 ![License](https://img.shields.io/badge/license-MIT-b26bff?style=for-the-badge)
 
 [**⬇ Download**](../../releases/latest) · [Features](#-features) · [Get started](#-get-started) · [Safety](#-safe-by-design)
@@ -84,7 +84,7 @@ The sidebar groups the 15 modules into **System · Files · Media · Network** �
 |:---:|---|---|
 | `12` | **Network** | Local and public IP, ping, port check and a download speed test |
 | `13` | **IP lookup** | Enter an IP or host and pull everything public about it — location, ISP, ASN, timezone, reverse DNS and proxy/hosting flags |
-| `14` | **Proxy checker** | Paste a list or load a file and test every proxy at once — handles `host:port` and `user:pass@host:port`, and shows which ones are **alive** (with latency) and which are **dead** |
+| `14` | **Proxy checker** | Paste a list or load a file and test every proxy at once — handles `host:port`, `host:port:user:pass` and `user:pass@host:port`, and shows which ones are **alive** (with latency) and which are **dead** (a captive-portal "200" is reported dead, not alive). **HTTP/HTTPS only** — SOCKS proxies are read but not tested |
 | `15` | **Link scanner** | Check a suspicious link for phishing/scam traits **before you open it**. **URL-only by default** — the link is never opened, so a targeted phishing sender can't tell you looked. Flags look-alike brand names, raw IPs, punycode, missing HTTPS, odd TLDs, shorteners and more, then gives a clear verdict. Following the redirect chain is **opt-in** (it does open the link, with a clear warning) |
 
 **Stay up to date:** the **Update** button checks GitHub for the newest release and, when one is ready, updates the app with **one click** — plus a small banner on start when an update is waiting.
@@ -167,8 +167,8 @@ For the Media module you also need `ffmpeg` on your PATH (or next to the script)
 
 | | |
 |---|---|
-| 🔒 **Local only** | No account, no telemetry, no ads, no background services. Updating is optional and only runs when you press the button |
-| 🌐 **Internet on click only** | The app goes online only when you press a button: **Network** (`api.ipify.org`, `speed.cloudflare.com`, fallbacks `proof.ovh.net` / `speedtest.tele2.net`), **IP lookup** (`ip-api.com`), **Proxy checker** (tests the proxies you paste), **Media download** (yt-dlp fetches the link you paste) and **Update** (checks GitHub's latest release and, if you confirm, downloads the verified new version) |
+| 🔒 **Local only** | No account, no telemetry, no ads, no background services. The only automatic network call is a quick **update check** a moment after start — turn it off with "Check for updates on start" in Settings. Actually **installing** an update only ever happens when you press the button |
+| 🌐 **Internet on connect** | The app goes online for: the startup **update check** (on by default, switchable in Settings), and when you press a button — **Network** (`api.ipify.org`, `speed.cloudflare.com`, fallbacks `proof.ovh.net` / `speedtest.tele2.net`), **IP lookup** (`ip-api.com`), **Proxy checker** (tests the proxies you paste), **Media download** (yt-dlp fetches the link you paste) and **Update** (downloads the verified new version after you confirm) |
 | 🛡️ **Link scanner stays quiet** | By default it only analyses the URL and **never opens the link**, so a targeted phishing link can't confirm you looked. Following redirects (which does open the link) is opt-in and clearly warned |
 | ✅ **Verified updates** | The one-click update downloads the new `.exe` and checks its **SHA256** against the checksum published with the release. No match, no checksum → it won't install and sends you to the release page instead |
 | 🖥️ **Terminal is yours** | The in-app terminal runs only the commands **you** type; Administrator mode is off until you turn it on and confirm the Windows prompt |
@@ -176,7 +176,7 @@ For the Media module you also need `ffmpeg` on your PATH (or next to the script)
 | ♻️ **Recycle Bin** | Duplicates go to the Recycle Bin, and you can't select every copy of a file |
 | 💾 **Backup** | Export your notes and settings to a `.zip` and restore them in a new version. Restore only reads the tool's own data files — manipulated archive paths are ignored |
 | ⚙️ **Optional autostart** | Off by default. Turn it on in Settings to launch with Windows; turn it back off any time |
-| 📁 **Your data** | Settings, notes, favorites and shortcuts live in `%APPDATA%\l53s\`. A backup zips that folder and an update keeps it untouched, so everything carries over. Delete the folder (or use **Uninstall** in Settings) to reset everything |
+| 📁 **Your data** | Settings, notes, favorites and shortcuts live in `%APPDATA%\l53s\` (shared by all l53s tools). A backup zips that folder and an update keeps it untouched, so everything carries over. **Reset** in Settings restores the appearance (your favorites and shortcuts stay). **Uninstall** removes the autostart entry and the Multitool's own data, and — only when it's a built, self-contained folder or a loose exe — the program itself; it shows the exact path first and never touches your source code or other l53s tools' data |
 
 ---
 

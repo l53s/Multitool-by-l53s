@@ -1,5 +1,7 @@
 """Shared language handling. Tools add their own texts with register()."""
-from .storage import data_file
+import os
+
+from .storage import data_file, ensure_dir
 
 LANGS = ["en", "de", "es", "fr"]
 NAMES = ["English", "Deutsch", "Español", "Français"]
@@ -15,7 +17,7 @@ def register(strings):
 def load():
     global current
     try:
-        code = FILE.read_text().strip()
+        code = FILE.read_text(encoding="utf-8").strip()
         if code in LANGS:
             current = LANGS.index(code)
     except OSError:
@@ -25,7 +27,13 @@ def load():
 def set_lang(index):
     global current
     current = index
-    FILE.write_text(LANGS[index])
+    try:
+        ensure_dir()
+        tmp = FILE.with_name(FILE.name + ".tmp")
+        tmp.write_text(LANGS[index], encoding="utf-8")
+        os.replace(tmp, FILE)
+    except OSError:
+        pass
 
 
 def t(key, *args):
@@ -42,7 +50,6 @@ register({
     "updates":  ("Check for updates", "Nach Updates suchen", "Buscar actualizaciones", "Mises à jour"),
     "reset":    ("Reset", "Zurücksetzen", "Restablecer", "Réinitialiser"),
     "online":   ("ONLINE", "ONLINE", "EN LÍNEA", "EN LIGNE"),
-    "folder":   ("Folder", "Ordner", "Carpeta", "Dossier"),
     "browse":   ("Browse", "Durchsuchen", "Examinar", "Parcourir"),
     "nofolder": ("Folder not found: {}", "Ordner nicht gefunden: {}", "Carpeta no encontrada: {}", "Dossier introuvable : {}"),
     "error":    ("Error: {}", "Fehler: {}", "Error: {}", "Erreur : {}"),

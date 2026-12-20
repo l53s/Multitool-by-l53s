@@ -7,10 +7,14 @@ rem -----------------------------------------------------------------
 rem  Builds dist\Multitool.exe with the l53s icon and ffmpeg built in
 rem  so the Media module download / convert works out of the box.
 rem  Fast rebuilds: packages and ffmpeg are reused, PyInstaller keeps
-rem  its cache. Run  build_exe.bat update  to refresh yt-dlp.
+rem  its cache. Run  build_exe.bat update  to refresh yt-dlp and ffmpeg.
 rem -----------------------------------------------------------------
 
 where python >nul 2>nul
+if errorlevel 1 goto nopython
+rem  'where python' also matches the Microsoft-Store stub (WindowsApps\python.exe),
+rem  which isn't a real interpreter. Confirm Python actually runs.
+python -c "import sys" >nul 2>nul
 if errorlevel 1 goto nopython
 
 set "DOUPD="
@@ -63,7 +67,7 @@ echo.
 echo     yt-dlp        : downloads media for the Media module
 echo                     status: %S_YTD%
 echo                     Tip: run  build_exe.bat update  now and then to get
-echo                     the newest yt-dlp (YouTube changes often).
+echo                     the newest yt-dlp and ffmpeg (YouTube changes often).
 echo.
 echo     pyinstaller   : packs Python and the tool into one .exe file
 echo                     status: %S_PYI%
@@ -96,6 +100,8 @@ python -m pip install --user --disable-pip-version-check --upgrade yt-dlp
 if errorlevel 1 echo  [!] yt-dlp update failed - no internet? Continuing with what is installed.
 
 :ffmpeg
+rem  'update' also refreshes ffmpeg: drop the cached + local copies so the newest is fetched
+if defined DOUPD del /q "ffmpeg.exe" "ffprobe.exe" "%FFCACHE%\ffmpeg.exe" "%FFCACHE%\ffprobe.exe" 2>nul
 if exist "ffmpeg.exe" if exist "ffprobe.exe" goto build
 if not exist "%FFCACHE%\ffmpeg.exe" goto ffdownload
 if not exist "%FFCACHE%\ffprobe.exe" goto ffdownload
@@ -108,20 +114,45 @@ goto build
 :ffdownload
 echo.
 echo  [*] Downloading ffmpeg - first build only, it is cached afterwards ...
+set "FFNAME=ffmpeg-master-latest-win64-gpl.zip"
 set "FFZIP=%TEMP%\l53s_ffmpeg.zip"
 set "FFDIR=%TEMP%\l53s_ffmpeg"
-curl -L --fail -o "%FFZIP%" "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
-if not errorlevel 1 goto ffextract
+set "FFSUMS=%TEMP%\l53s_ffmpeg.sha256"
+curl -L --fail -o "%FFZIP%" "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/%FFNAME%"
+if not errorlevel 1 goto ffverify
 echo  [!] Could not download ffmpeg - no internet or blocked. Building WITHOUT it.
 echo      The Media module will then explain how to add ffmpeg later; the rest works.
 goto build
 
+:ffverify
+rem  Verify the download against BtbN's published checksum. If the published hash
+rem  is unavailable we proceed (best effort); only a real MISMATCH aborts ffmpeg.
+curl -L --fail -s -o "%FFSUMS%" "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/%FFNAME%.sha256"
+if errorlevel 1 (
+  echo  [*] No published checksum reachable - skipping ffmpeg verification.
+  goto ffextract
+)
+set "FFEXPECT="
+for /f "usebackq tokens=1" %%H in ("%FFSUMS%") do if not defined FFEXPECT set "FFEXPECT=%%H"
+set "FFGOT="
+for /f "skip=1 tokens=* delims=" %%H in ('certutil -hashfile "%FFZIP%" SHA256') do if not defined FFGOT set "FFGOT=%%H"
+set "FFGOT=%FFGOT: =%"
+if /i "%FFEXPECT%"=="%FFGOT%" (
+  echo  [+] ffmpeg checksum verified.
+  goto ffextract
+)
+echo  [!] ffmpeg checksum MISMATCH - not using this download. Building WITHOUT ffmpeg.
+del "%FFZIP%" 2>nul
+del "%FFSUMS%" 2>nul
+goto build
+
 :ffextract
+del "%FFSUMS%" 2>nul
 rmdir /s /q "%FFDIR%" 2>nul
 mkdir "%FFDIR%"
 tar -xf "%FFZIP%" -C "%FFDIR%"
-for /r "%FFDIR%" %%F in (ffmpeg.exe)  do copy /y "%%F" "ffmpeg.exe"  >nul
-for /r "%FFDIR%" %%F in (ffprobe.exe) do copy /y "%%F" "ffprobe.exe" >nul
+for /r "%FFDIR%" %%F in (ffmpeg.exe)  do if exist "%%F" copy /y "%%F" "ffmpeg.exe"  >nul
+for /r "%FFDIR%" %%F in (ffprobe.exe) do if exist "%%F" copy /y "%%F" "ffprobe.exe" >nul
 del "%FFZIP%" 2>nul
 rmdir /s /q "%FFDIR%" 2>nul
 if not exist "ffmpeg.exe" goto fffail
@@ -144,6 +175,9 @@ python -m PyInstaller --noconfirm --onefile --windowed --name Multitool --icon i
   --collect-data customtkinter --collect-all yt_dlp %FFARG% main.py
 if errorlevel 1 goto failed
 copy /y "assets\Pin to Start for quick access.txt" "dist\" >nul
+rem  marker so Uninstall can recognise dist\ as a genuine, self-contained Multitool
+rem  folder that is safe to remove whole (and never a random folder with a main.py)
+> "dist\.l53s-multitool" echo l53s-multitool
 echo.
 echo  [+] Done:  %~dp0dist\Multitool.exe
 echo      Everything - Python, ffmpeg, the tool - is inside that one file.

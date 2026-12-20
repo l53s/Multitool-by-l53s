@@ -1,11 +1,13 @@
 """l53s brand: colors, fonts and the global widget theme. Shared by every l53s tool."""
 import colorsys
+import copy
 import json
+import os
 import tkinter.font
 
 import customtkinter as ctk
 
-from .storage import data_file
+from .storage import data_file, ensure_dir
 
 FILE = data_file("settings.json")
 
@@ -37,9 +39,9 @@ SCHEMES = {
 FONTS = ["Consolas", "Cascadia Mono", "Cascadia Code", "Lucida Console", "Courier New", "DejaVu Sans Mono"]
 SCALE_MIN, SCALE_MAX = 85, 120
 DEFAULTS = {"scheme": "purple", "font": "Consolas", "scale": 100, "boot": True, "mode": "dark",
-            "favorites": [], "shortcuts": []}
+            "startup_update_check": True, "favorites": [], "shortcuts": []}
 
-settings = dict(DEFAULTS)
+settings = copy.deepcopy(DEFAULTS)   # deepcopy so the mutable favorites/shortcuts lists are our own
 
 
 class C:
@@ -106,7 +108,7 @@ def _scheme_colors():
 
 def load():
     try:
-        data = json.loads(FILE.read_text())
+        data = json.loads(FILE.read_text(encoding="utf-8"))
     except Exception:
         return
     if data.get("scheme") in SCHEMES:
@@ -117,6 +119,8 @@ def load():
         settings["scale"] = min(max(data["scale"], SCALE_MIN), SCALE_MAX)
     if isinstance(data.get("boot"), bool):
         settings["boot"] = data["boot"]
+    if isinstance(data.get("startup_update_check"), bool):
+        settings["startup_update_check"] = data["startup_update_check"]
     if data.get("mode") in ("dark", "light"):
         settings["mode"] = data["mode"]
     if isinstance(data.get("favorites"), list):
@@ -132,11 +136,26 @@ def load():
 
 
 def save():
-    FILE.write_text(json.dumps(settings))
+    """Write settings atomically (temp file + replace), so a crash mid-write can't
+    leave a truncated settings.json behind."""
+    try:
+        ensure_dir()
+        tmp = FILE.with_name(FILE.name + ".tmp")
+        tmp.write_text(json.dumps(settings), encoding="utf-8")
+        os.replace(tmp, FILE)
+    except OSError:
+        pass
 
 
 def reset():
-    settings.update(DEFAULTS)
+    """Reset only the appearance settings. Favorites and shortcuts are user data and
+    are kept, so a theme reset never wipes them."""
+    keep_favorites = list(settings.get("favorites", []))
+    keep_shortcuts = copy.deepcopy(settings.get("shortcuts", []))
+    settings.clear()
+    settings.update(copy.deepcopy(DEFAULTS))
+    settings["favorites"] = keep_favorites
+    settings["shortcuts"] = keep_shortcuts
     save()
 
 

@@ -32,6 +32,12 @@ the published value **before** replacing the running program. A corrupted or
 tampered download never runs; without a checksum it won't auto-install at all
 and the user is sent to the release page instead.
 
+> ⚠️ **Important:** a SHA256 published **in the same release** only protects
+> against a corrupted or truncated download — it does **not** protect against a
+> hijacked GitHub account, since an attacker who controls the release would
+> simply publish a matching hash for their own file. The real defence against
+> that is account security (2FA), below.
+
 The checksum protects the download path. The account itself is protected by:
 
 ## Account hygiene (do this once)

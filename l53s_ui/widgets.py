@@ -56,18 +56,49 @@ class Terminal(ctk.CTkTextbox):
             self.tag_config("ansi_" + code, foreground=color)
         self._ansi_tag = None
         self._ansi_buf = ""
+        self._progress_active = False
         self.configure(state="disabled")
 
+    MAX_LINES = 5000
+
+    def _trim(self):
+        """Keep the terminal from growing without bound: drop the oldest lines once
+        it passes MAX_LINES (streaming a chatty shell can print tens of thousands)."""
+        try:
+            total = int(self.index("end-1c").split(".")[0])
+            if total > self.MAX_LINES + 200:
+                self.delete("1.0", f"{total - self.MAX_LINES}.0")
+        except tk.TclError:
+            pass
+
     def _put(self, text, tag=None):
+        self._progress_active = False
         if getattr(self, "_interactive", False):
             # insert output just before the user's current input line, then move
             # the input boundary past it, so whatever they are typing stays at the bottom
             self.insert("input", text, tag)
             self.mark_set("input", "input + %dc" % len(text))
+            self._trim()
             self.see("end")
             return
         self.configure(state="normal")
         self.insert("end", text, tag)
+        self._trim()
+        self.see("end")
+        self.configure(state="disabled")
+
+    def progress(self, text):
+        """Show a single live progress line, replacing the previous one instead of
+        printing a new line each time (used for download progress)."""
+        if getattr(self, "_interactive", False):
+            return self._put(text + "\n", "dim")
+        self.configure(state="normal")
+        if self._progress_active:
+            self.delete("end-1l linestart", "end-1c")
+        elif self.index("end-1c") != "1.0":
+            self.insert("end", "\n")
+        self.insert("end", text, "dim")
+        self._progress_active = True
         self.see("end")
         self.configure(state="disabled")
 
@@ -83,6 +114,7 @@ class Terminal(ctk.CTkTextbox):
         self.bind("<Return>", self._in_return)
         self.bind("<KeyPress>", self._in_guard)
         self.bind("<BackSpace>", self._in_backspace)
+        self.bind("<Delete>", self._in_backspace)
 
     def _in_return(self, _):
         text = self.get("input", "end-1c")
@@ -93,11 +125,30 @@ class Terminal(ctk.CTkTextbox):
             self._on_submit(text)
         return "break"
 
-    def _in_guard(self, _):
+    def _sel_touches_output(self):
+        """True if there is a selection that reaches into the read-only output region."""
+        try:
+            return bool(self.tag_ranges("sel")) and self.compare("sel.first", "<", "input")
+        except tk.TclError:
+            return False
+
+    def _in_guard(self, event):
+        # allow copy (Ctrl+C / Ctrl+Insert) and pure modifier/navigation keys through
+        ctrl = bool(event.state & 0x4)
+        if ctrl and event.keysym in ("c", "C", "Insert", "a", "A"):
+            return
+        if event.keysym in ("Left", "Right", "Up", "Down", "Home", "End",
+                            "Prior", "Next", "Shift_L", "Shift_R", "Control_L", "Control_R"):
+            return
+        # a selection that covers old output would be edited/overwritten by this key → block
+        if self._sel_touches_output():
+            return "break"
         if self.compare("insert", "<", "input"):
             self.mark_set("insert", "end")      # don't let typing edit old output
 
     def _in_backspace(self, _):
+        if self._sel_touches_output():
+            return "break"                      # don't delete a selection reaching into output
         if self.compare("insert", "<=", "input"):
             return "break"                      # nothing to delete in the output region
 
@@ -156,14 +207,18 @@ class Terminal(ctk.CTkTextbox):
                     self.clear()
                 i = j + m.end()
             elif rest[1] == "]":                     # OSC (window title etc.) -> drop
-                k = data.find("\x07", j)
-                if k == -1:
-                    if n - j < 256:
+                # OSC ends with BEL (\x07) or ST (ESC \). Take whichever comes first.
+                bel = data.find("\x07", j)
+                st = data.find("\x1b\\", j + 2)
+                ends = [(pos, length) for pos, length in ((bel, 1), (st, 2)) if pos != -1]
+                if not ends:
+                    if n - j < 512:
                         self._ansi_buf = rest
                         return
                     i = j + 2
                 else:
-                    i = k + 1
+                    pos, length = min(ends, key=lambda e: e[0])
+                    i = pos + length
             else:
                 i = j + 2                            # other short escapes -> drop
 
@@ -172,13 +227,24 @@ class Terminal(ctk.CTkTextbox):
             self._put(text, self._ansi_tag)
 
     def _apply_sgr(self, params):
-        for c in (params.split(";") if params else ["0"]):
+        codes = params.split(";") if params else ["0"]
+        i = 0
+        while i < len(codes):
+            c = codes[i]
+            if c in ("38", "48"):
+                # extended color: 38;5;N (256-color) or 38;2;R;G;B (truecolor).
+                # We don't render these, but we must skip their parameters so a value
+                # like the N in 38;5;33 isn't mistaken for SGR 33 (yellow).
+                mode = codes[i + 1] if i + 1 < len(codes) else ""
+                i += 3 if mode == "5" else 5 if mode == "2" else 1
+                continue
             if c in ("", "0"):
                 self._ansi_tag = None
             elif c == "2":
                 self._ansi_tag = "dim"
             elif c in self._ansi_colors:
                 self._ansi_tag = "ansi_" + c
+            i += 1
 
     def ok(self, text):
         self.out(f"[+] {text}", "ok")
@@ -265,6 +331,12 @@ class Page(ctk.CTkFrame):
         if hasattr(app, "toggle_favorite"):
             app.toggle_favorite(self.key)
 
+    def set_fav_star(self, on):
+        """Update this page's header star without rebuilding the page."""
+        star = getattr(self, "_fav_star", None)
+        if star is not None and star.winfo_exists():
+            star.configure(text=("★" if on else "☆"), text_color=(C.accent if on else C.muted))
+
     def build(self):
         pass
 
@@ -291,10 +363,21 @@ class Page(ctk.CTkFrame):
         return var
 
     def get_folder(self, var):
-        p = Path(var.get()).expanduser()
+        """Resolve the folder field to a real directory, or show an error and return
+        None. An empty field is rejected (never silently falls back to the current
+        working directory, which at autostart is C:\\Windows\\System32)."""
+        raw = var.get().strip().strip('"')
+        if not raw:
+            messagebox.showerror("l53s", t("pick_folder"))
+            return None
+        p = Path(raw).expanduser()
+        if not p.is_absolute():
+            messagebox.showerror("l53s", t("rel_path"))
+            return None
         if p.is_dir():
             return p
         messagebox.showerror("l53s", t("nofolder", p))
+        return None
 
     def terminal(self):
         term = Terminal(self)
@@ -305,9 +388,30 @@ class Page(ctk.CTkFrame):
         return messagebox.askyesno(t("confirm"), text)
 
     def later(self, ms, func, *args):
-        job = self.after(ms, func, *args)
+        """Like after(), but the job id is dropped from self.jobs once it has run, so
+        the set of pending timers doesn't grow without bound on a page that re-arms
+        a timer every few hundred milliseconds."""
+        holder = {}
+
+        def wrapper():
+            self.jobs.discard(holder.get("id"))
+            func(*args)
+        job = self.after(ms, wrapper)
+        holder["id"] = job
         self.jobs.add(job)
         return job
+
+    def _error_text(self, error):
+        """Turn an exception into a readable message: map known internal codes to
+        translated text, and never show an empty string."""
+        msg = str(error).strip()
+        mapped = {"no-data": "bk_none", "bad": "bk_bad", "empty": "invalid",
+                  "invalid": "invalid", "no-permission": "upd_manual",
+                  "download-failed": "update_fail", "checksum-mismatch": "upd_mismatch",
+                  "no-checksum": "upd_manual", "no-exe": "upd_manual"}.get(msg)
+        if mapped:
+            return t(mapped)
+        return t("error", msg or type(error).__name__)
 
     def bg(self, work, done, *disable):
         """Run work() in a thread, then done(result) on the UI thread."""
@@ -320,7 +424,7 @@ class Page(ctk.CTkFrame):
             for b in disable:
                 b.configure(state="normal")
             if error:
-                messagebox.showerror("l53s", t("error", error))
+                messagebox.showerror("l53s", self._error_text(error))
             else:
                 done(result)
 

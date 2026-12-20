@@ -1,3 +1,4 @@
+import queue
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -9,7 +10,7 @@ import core
 import media
 from core import human
 from l53s_ui import Page, Meter, ScrollFrame, button, label, section, font, t
-from l53s_ui import brand
+from l53s_ui import brand, i18n
 from l53s_ui.brand import C
 
 
@@ -56,7 +57,7 @@ class SystemPage(Page):
         self.temp_box = ctk.CTkFrame(p, fg_color="transparent")
         self.temp_box.pack(fill="x", padx=16, pady=(0, 4))
         label(self.temp_box, "…", muted=True).grid(row=0, column=0, sticky="w")
-        label(p, "// " + t("temp_note"), muted=True, size=11, wraplength=640,
+        label(p, "// " + t("temps_note"), muted=True, size=11, wraplength=640,
               justify="left").pack(anchor="w", padx=16, pady=(0, 12))
 
         p = self.panel(scroll)
@@ -66,13 +67,25 @@ class SystemPage(Page):
             m = Meter(p, d)
             m.pack(fill="x", padx=16, pady=(0, 10))
             self.drives[d] = m
-        self.refresh()
         # CPU/GPU/driver come from a slow PowerShell query → load off the UI thread,
         # then fill in via the main-thread timer (safe, unlike after() from a thread).
         self._hw = None
         threading.Thread(target=self._load_hw, daemon=True).start()
         self.later(150, self._poll_hw)
+        # live updates, each on its own cadence and all paused while the page is hidden:
+        #   CPU load every 1.5 s (cheap ctypes), RAM/uptime every 2 s, drives every 5 s
+        #   in a thread, temperatures every 20 s in a thread (PowerShell is slow).
+        self._drives_data = self._sensors = None
+        self._cpu_tick()
+        self.refresh()
+        self._refresh_drives()
         self._refresh_sensors()
+
+    def _visible(self):
+        try:
+            return bool(self.winfo_ismapped())
+        except Exception:
+            return False
 
     def _load_hw(self):
         try:
@@ -99,26 +112,66 @@ class SystemPage(Page):
                 lines.append(bit)
         self.vals["driver"].configure(text="\n".join(lines) or "?")
 
-    # ── live sensors (CPU load + temperatures) ──
+    # ── CPU load: cheap GetSystemTimes sample on the UI thread, often ──
+    def _cpu_tick(self):
+        if not self.winfo_exists():
+            return
+        if self._visible():
+            load = core.cpu_load()
+            if isinstance(load, (int, float)):
+                self.cpuload.set(load, 100, f"{int(load)} %")
+        self.later(1500, self._cpu_tick)
+
+    # ── drives: disk_usage can block on network/removable drives → off the UI thread ──
+    def _refresh_drives(self):
+        if not self.winfo_exists():
+            return
+        if not self._visible():
+            return self.later(2000, self._refresh_drives)
+        self._drives_data = None
+        threading.Thread(target=self._load_drives, daemon=True).start()
+        self.later(300, self._poll_drives)
+
+    def _load_drives(self):
+        try:
+            self._drives_data = core.drives()
+        except Exception:
+            self._drives_data = []
+
+    def _poll_drives(self):
+        if not self.winfo_exists():
+            return
+        if self._drives_data is None:
+            return self.later(300, self._poll_drives)
+        for d, used, total in self._drives_data:
+            if d in self.drives:
+                self.drives[d].set(used, total, t("used_of", human(used), human(total)))
+        self.later(5000, self._refresh_drives)
+
+    # ── temperatures: slow PowerShell query → every 20 s, in a thread, when visible ──
     def _refresh_sensors(self):
+        if not self.winfo_exists():
+            return
+        if not self._visible():
+            return self.later(3000, self._refresh_sensors)
         self._sensors = None
         threading.Thread(target=self._load_sensors, daemon=True).start()
-        self.later(250, self._poll_sensors)
+        self.later(300, self._poll_sensors)
 
     def _load_sensors(self):
         try:
             self._sensors = core.sensors()
         except Exception:
-            self._sensors = {"cpu_load": None, "cpu_temp": None, "gpus": [], "disks": []}
+            self._sensors = {"cpu_temp": None, "gpus": [], "disks": []}
 
     def _poll_sensors(self):
         if not self.winfo_exists():
             return
         if self._sensors is None:
-            self.later(250, self._poll_sensors)
+            self.later(300, self._poll_sensors)
             return
         self._fill_sensors(self._sensors)
-        self.later(4000, self._refresh_sensors)
+        self.later(20000, self._refresh_sensors)
 
     @staticmethod
     def _temp_color(c):
@@ -127,11 +180,6 @@ class SystemPage(Page):
     def _fill_sensors(self, s):
         if not self.winfo_exists():
             return
-        load = s.get("cpu_load")
-        if isinstance(load, (int, float)):
-            self.cpuload.set(load, 100, f"{int(load)} %")
-        else:
-            self.cpuload.set(0, 100, t("temp_na"))
         for w in self.temp_box.winfo_children():
             w.destroy()
         rows = []
@@ -153,12 +201,15 @@ class SystemPage(Page):
                     row=i, column=1, sticky="w", padx=(12, 0), pady=1)
 
     def refresh(self):
-        used, total = core.ram()
-        self.ram.set(used, total, t("used_of", human(used), human(total)))
-        self.uptime.configure(text=t("uptimef", *core.uptime()))
-        for d, used, total in core.drives():
-            if d in self.drives:
-                self.drives[d].set(used, total, t("used_of", human(used), human(total)))
+        if not self.winfo_exists():
+            return
+        if self._visible():
+            try:
+                used, total = core.ram()
+                self.ram.set(used, total, t("used_of", human(used), human(total)))
+                self.uptime.configure(text=t("uptimef", *core.uptime()))
+            except Exception:
+                pass
         self.later(2000, self.refresh)
 
 
@@ -181,7 +232,10 @@ class SortPage(Page):
         if not folder:
             return None
         self.term.run(f"sort {cmd} \"{folder}\"")
-        plan = core.sort_plan(folder, t)
+        # category folder names in every language, so an existing "Bilder" is reused
+        # after a language switch instead of making a second "Images" next to it
+        aliases = {cat: list(i18n.S.get(cat, ())) for cat in list(core.CATEGORIES) + ["c_other"]}
+        plan = core.sort_plan(folder, t, aliases)
         if not plan:
             self.term.warn(t("nosort"))
         return plan
@@ -235,6 +289,8 @@ class DuplicatesPage(Page):
         self.list = ScrollFrame(self, border_width=1, fg_color=C.term)
         self.list.pack(fill="both", expand=True)
         self.groups = []
+        self._progress = 0.0
+        self._scanning = False
 
     def scan(self):
         folder = self.get_folder(self.folder)
@@ -242,8 +298,24 @@ class DuplicatesPage(Page):
             return
         self.bar.set(0)
         self.clear(f"[*] {t('working')}")
-        progress = lambda f: self.after(0, self.bar.set, f)
-        self.bg(lambda: core.find_duplicates(folder, progress), self.done, self.btn, self.del_btn)
+        # the worker writes progress into a variable; the UI reads it on a timer, so
+        # we never flood the event queue with one after() call per file
+        self._progress, self._scanning = 0.0, True
+        self.later(120, self._poll_progress)
+
+        def prog(f):
+            self._progress = f
+        self.bg(lambda: core.find_duplicates(folder, prog), self.done, self.btn, self.del_btn)
+
+    def _poll_progress(self):
+        if not self.winfo_exists():
+            return
+        try:
+            self.bar.set(self._progress)
+        except Exception:
+            pass
+        if self._scanning:
+            self.later(120, self._poll_progress)
 
     def clear(self, message=""):
         for w in self.list.winfo_children():
@@ -254,20 +326,22 @@ class DuplicatesPage(Page):
         self.update_summary()
 
     def done(self, groups):
+        self._scanning = False
         self.bar.set(1)
         self.clear()
         if not groups:
             return label(self.list, f"[+] {t('nodupes')}", color=C.accent).pack(anchor="w", padx=10, pady=6)
-        wasted = sum(size * (len(g) - 1) for size, g in groups)
+        wasted = sum(size * (len(members) - 1) for size, members in groups)
         info = f"[+] {t('wasted', len(groups), human(wasted))}"
         if len(groups) > self.MAX_GROUPS:
             info += f"   [!] {t('toomany', self.MAX_GROUPS)}"
         label(self.list, info, color=C.accent, bold=True).pack(anchor="w", padx=10, pady=(6, 2))
-        for n, (size, paths) in enumerate(groups[:self.MAX_GROUPS], 1):
-            paths = sorted(paths, key=lambda p: p.stat().st_mtime)
-            label(self.list, f"┌─ #{n:03d}  {human(size)}  ×{len(paths)}", color=C.accent).pack(anchor="w", padx=10, pady=(12, 2))
+        # members already arrive oldest-first with their size/mtime from the worker,
+        # so there is no stat() here (a file deleted meanwhile can't crash the UI)
+        for n, (size, members) in enumerate(groups[:self.MAX_GROUPS], 1):
+            label(self.list, f"┌─ #{n:03d}  {human(size)}  ×{len(members)}", color=C.accent).pack(anchor="w", padx=10, pady=(12, 2))
             items = []
-            for i, p in enumerate(paths):
+            for i, (p, _mtime) in enumerate(members):
                 var = tk.BooleanVar(value=i > 0)
                 text = f"{p}" + (f"   <{t('oldest')}>" if i == 0 else "")
                 ctk.CTkCheckBox(self.list, text=text, variable=var, command=self.update_summary,
@@ -489,7 +563,8 @@ class CleanupPage(Page):
         r = self.row(p, (0, 14))
         self.scan_btn = button(r, t("scan"), self.scan_empty, kind="ghost", width=140)
         self.scan_btn.pack(side="left")
-        button(r, t("remove"), self.remove_empty, width=140).pack(side="left", padx=10)
+        self.remove_btn = button(r, t("remove"), self.remove_empty, width=140)
+        self.remove_btn.pack(side="left", padx=10)
 
         p = self.panel()
         section(p, t("tempf")).pack(anchor="w", padx=16, pady=(12, 0))
@@ -498,7 +573,8 @@ class CleanupPage(Page):
         r = self.row(p, (10, 14))
         self.tscan_btn = button(r, t("scan"), self.scan_temp, kind="ghost", width=140)
         self.tscan_btn.pack(side="left")
-        button(r, t("clean"), self.clean_temp, kind="danger", width=140).pack(side="left", padx=10)
+        self.clean_btn = button(r, t("clean"), self.clean_temp, kind="danger", width=140)
+        self.clean_btn.pack(side="left", padx=10)
         self.term = self.terminal()
         self.empty, self.temp = [], []
 
@@ -518,9 +594,12 @@ class CleanupPage(Page):
     def remove_empty(self):
         if not self.empty:
             return self.scan_empty()
-        if self.confirm(t("rm_q", len(self.empty))):
-            self.term.ok(t("removed", core.remove_folders(self.empty)))
-            self.empty = []
+        if not self.confirm(t("rm_q", len(self.empty))):
+            return
+        folders, self.empty = self.empty, []
+        self.bg(lambda: core.remove_folders(folders),
+                lambda n: self.term.ok(t("removed", n)),
+                self.scan_btn, self.remove_btn)
 
     def scan_temp(self):
         self.term.run("find %TEMP% --older-than 24h")
@@ -541,7 +620,9 @@ class CleanupPage(Page):
         if self.confirm(t("temp_q", len(self.temp), human(sum(s for _, s in self.temp)))):
             files, self.temp = self.temp, []
             self.term.run("rm %TEMP% --older-than 24h")
-            self.bg(lambda: core.delete_files(files), lambda freed: self.term.ok(t("freed", human(freed))))
+            self.bg(lambda: core.delete_files(files),
+                    lambda freed: self.term.ok(t("freed", human(freed))),
+                    self.tscan_btn, self.clean_btn)
 
 
 class NotesPage(Page):
@@ -551,6 +632,8 @@ class NotesPage(Page):
     def build(self):
         self.notes = core.load_notes()
         self.editing = None
+        self._exists = {}          # path -> bool, filled off-thread so the search never blocks
+        self._search_job = None
         p = self.panel()
         section(p, t("new")).pack(anchor="w", padx=16, pady=(12, 0))
 
@@ -579,13 +662,41 @@ class NotesPage(Page):
         label(r, "FIND>", color=C.accent, bold=True, width=60, anchor="w").pack(side="left")
         self.search = ctk.CTkEntry(r, height=34, width=300, placeholder_text=t("search"))
         self.search.pack(side="left")
-        self.search.bind("<KeyRelease>", lambda e: self.render())
+        self.search.bind("<KeyRelease>", lambda e: self._search_changed())
         self.count = label(r, "", muted=True)
         self.count.pack(side="right")
 
         self.list = ScrollFrame(self, border_width=1, fg_color=C.term)
         self.list.pack(fill="both", expand=True)
         self.render()
+        self._recheck_paths()
+
+    def _search_changed(self):
+        if self._search_job:
+            try:
+                self.after_cancel(self._search_job)
+            except tk.TclError:
+                pass
+        self._search_job = self.after(200, self.render)   # debounce: don't re-render per keystroke
+
+    def _recheck_paths(self):
+        """Check each note's path once, off the UI thread, so a note on a slow network
+        share can't freeze the list or the search box."""
+        notes = list(self.notes)
+
+        def work():
+            cache = {}
+            for n in notes:
+                try:
+                    cache[n["path"]] = Path(n["path"]).exists()
+                except Exception:
+                    cache[n["path"]] = False
+            self._exists = cache
+            try:
+                self.after(0, self.render)
+            except (RuntimeError, tk.TclError):
+                pass
+        threading.Thread(target=work, daemon=True).start()
 
     def pick_folder(self):
         if chosen := filedialog.askdirectory():
@@ -607,16 +718,25 @@ class NotesPage(Page):
             return messagebox.showwarning("l53s", t("n_need"))
         if not Path(path).exists():
             return messagebox.showerror("l53s", t("n_gone", path))
-        replace = {self.editing, name}
-        self.notes = [n for n in self.notes if n["name"] not in replace]
+        lname = name.lower()
+        # overwriting a different entry with the same name must be confirmed, not silent
+        if any(n["name"].lower() == lname and n["name"] != self.editing for n in self.notes):
+            if not self.confirm(t("n_exists", name)):
+                return
+        self.notes = [n for n in self.notes
+                      if n["name"].lower() != lname and n["name"] != self.editing]
         self.notes.append({"name": name, "path": path, "note": note})
         self.notes.sort(key=lambda n: n["name"].lower())
-        core.save_notes(self.notes)
+        try:
+            core.save_notes(self.notes)
+        except OSError as e:
+            return messagebox.showerror("l53s", t("error", e))
         self.editing = None
         for entry in (self.name, self.path, self.note):
             entry.delete(0, "end")
         self.save_btn.configure(text=f"[ {t('save').upper()} ]")
         self.render()
+        self._recheck_paths()
 
     def edit(self, n):
         self.editing = n["name"]
@@ -629,7 +749,10 @@ class NotesPage(Page):
     def delete(self, n):
         if self.confirm(t("n_del_q", n["name"])):
             self.notes = [x for x in self.notes if x is not n]
-            core.save_notes(self.notes)
+            try:
+                core.save_notes(self.notes)
+            except OSError as e:
+                return messagebox.showerror("l53s", t("error", e))
             self.render()
 
     def open(self, n):
@@ -641,12 +764,12 @@ class NotesPage(Page):
         for w in self.list.winfo_children():
             w.destroy()
         query = self.search.get().strip().lower()
-        shown = [n for n in self.notes if not query or query in (n["name"] + n["path"] + n.get("note", "")).lower()]
+        shown = [n for n in self.notes if not query or query in (n["name"] + n["path"] + (n.get("note") or "")).lower()]
         self.count.configure(text=t("n_count", len(shown)))
         if not self.notes:
             label(self.list, f"[*] {t('n_empty')}", muted=True).pack(anchor="w", padx=10, pady=8)
         for n in shown:
-            exists = Path(n["path"]).exists()
+            exists = self._exists.get(n["path"], True)   # from the cached check, never blocks here
             item = ctk.CTkFrame(self.list, border_width=1, fg_color=C.panel2)
             item.pack(fill="x", padx=6, pady=4)
             buttons = ctk.CTkFrame(item, fg_color="transparent")
@@ -670,9 +793,9 @@ class DownloadPage(Page):
     category = "media"
 
     # MP4 resolutions (max height) and MP3 bitrates
-    VIDEO_Q = ["Best", "4K", "2K", "1080p", "720p", "480p", "360p"]
+    VIDEO_Q = ["Best", "4K", "1440p", "1080p", "720p", "480p", "360p"]
     AUDIO_Q = ["320k", "256k", "192k", "128k"]
-    VMAP = {"Best": None, "4K": 2160, "2K": 1440, "1080p": 1080,
+    VMAP = {"Best": None, "4K": 2160, "1440p": 1440, "1080p": 1080,
             "720p": 720, "480p": 480, "360p": 360}
 
     def build(self):
@@ -747,22 +870,47 @@ class DownloadPage(Page):
         cookies = None if browser == "off" else browser
         self.term.run(f"download --{fmt} -q {qsel} \"{url}\"")
 
+        # worker → queue → UI timer (no after() straight from the yt-dlp thread)
+        self._queue = queue.Queue()
+        self._dl_active = True
+        self.later(120, self._drain)
+
         def on_line(tag, text):
-            self.after(0, lambda: getattr(self.term, {"progress": "info", "ok": "ok",
-                       "info": "info", "err": "err"}.get(tag, "out"))(text))
+            self._queue.put((tag, text))
 
         def work():
             try:
                 title = media.download(url, fmt, quality, folder, on_line, cookies, bitrate)
-                self.after(0, lambda: self.term.ok(f"saved: {title}"))
+                self._queue.put(("ok", t("dl_saved", title)))
             except media.BotCheck:
-                self.after(0, lambda: self.term.err(t("bot_check")))
+                self._queue.put(("err", t("bot_check")))
             except media.NeedFfmpeg:
-                self.after(0, lambda: self.term.err(t("need_ffmpeg")))
+                self._queue.put(("err", t("need_ffmpeg")))
             except Exception as e:
-                self.after(0, lambda e=e: self.term.err(str(e)))
+                self._queue.put(("err", str(e) or type(e).__name__))
+            finally:
+                self._queue.put(("__done__", ""))
 
         self.bg(work, lambda _: None, self.btn)
+
+    def _drain(self):
+        if not self.winfo_exists():
+            return
+        while True:
+            try:
+                tag, text = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            if tag == "__done__":
+                self._dl_active = False
+                continue
+            if tag == "progress":
+                self.term.progress(text)       # one live line, not thousands
+            else:
+                getattr(self.term, {"ok": "ok", "info": "info", "err": "err",
+                                    "warn": "warn"}.get(tag, "out"))(text)
+        if self._dl_active:
+            self.later(120, self._drain)
 
 
 class ConvertPage(Page):
@@ -806,8 +954,11 @@ class ConvertPage(Page):
             return self.pick()
         if not media.find_ffmpeg():
             return messagebox.showerror("l53s", t("no_ffmpeg"))
-        out = Path(self.folder.get()).expanduser()
-        out = out if out.is_dir() else None
+        # empty folder field = save next to each file (not the current working dir)
+        raw = self.folder.get().strip().strip('"')
+        out = Path(raw).expanduser() if raw else None
+        if out is not None and not out.is_dir():
+            return messagebox.showerror("l53s", t("nofolder", out))
         bitrate = self.bitrate.get()
         files = list(self.files)
 
@@ -885,9 +1036,16 @@ class BackupPage(Page):
         def done(res):
             tag, count = res
             if tag == "bad":
-                self.term.err(t("bk_bad"))
+                return self.term.err(t("bk_bad"))
+            self.term.ok(t("bk_restored", count))
+            # reload the restored data into memory and rebuild the UI, so settings,
+            # language and notes can't be overwritten by the still-open old state
+            brand.load()
+            i18n.load()
+            app = self.winfo_toplevel()
+            if hasattr(app, "_reload"):
+                app._reload()
             else:
-                self.term.ok(t("bk_restored", count))
                 messagebox.showinfo("l53s", t("bk_restart"))
 
         self.bg(work, done, self.load_btn)
@@ -980,9 +1138,17 @@ class ProxyCheckPage(Page):
             return messagebox.showwarning("l53s", t("p_none"))
         self.term.run("proxycheck")
         self.term.info(t("p_found", len(proxies)))
-        self.term.info(t("p_checking", len(proxies)))
+        if any((px.get("scheme") or "").startswith("socks") for px in proxies):
+            self.term.warn(t("p_socks"))      # SOCKS are parsed but not tested
+        self._pq = queue.Queue()
+        self._p_active = True
+        self.later(150, self._p_poll)
+
+        def on_result(done, total, r):
+            self._pq.put((done, total))
 
         def done(res):
+            self._p_active = False
             alive = sorted((r for r in res if r["ok"]), key=lambda r: r["ms"])
             dead = [r for r in res if not r["ok"]]
             if alive:
@@ -995,7 +1161,22 @@ class ProxyCheckPage(Page):
                     self.term.out(f"  x {r['proxy']:<30} {r.get('err', '')}", "dim")
             self.term.out("")
             self.term.ok(t("p_summary", len(alive), len(dead), len(res)))
-        self.bg(lambda: core.check_proxies(proxies), done, self.check_btn, self.load_btn)
+        self.bg(lambda: core.check_proxies(proxies, on_result=on_result), done,
+                self.check_btn, self.load_btn)
+
+    def _p_poll(self):
+        if not self.winfo_exists():
+            return
+        last = None
+        while True:
+            try:
+                last = self._pq.get_nowait()
+            except queue.Empty:
+                break
+        if last:
+            self.term.progress(t("p_progress", last[0], last[1]))   # live "12/80 checked"
+        if self._p_active:
+            self.later(200, self._p_poll)
 
 
 class LinkScanPage(Page):
@@ -1030,6 +1211,7 @@ class LinkScanPage(Page):
 
         def done(d):
             if d.get("fetched"):
+                self.term.out(f"  {t('sc_fetched')}", "dim")
                 self.term.out(f"  {t('sc_final')}: {d['final']}", "dim")
                 if len(d["chain"]) > 1:
                     for i, u in enumerate(d["chain"]):
@@ -1045,8 +1227,8 @@ class LinkScanPage(Page):
                      self.term.warn if f["sev"] == "med" else self.term.out)(line)
             self.term.out("")
             v = d["verdict"]
-            verdict_fn = {"high": self.term.err, "med": self.term.warn,
-                          "low": self.term.info, "clean": self.term.ok}[v]
+            verdict_fn = {"high": self.term.err, "med": self.term.warn, "low": self.term.info,
+                          "clean": self.term.ok, "invalid": self.term.err}[v]
             verdict_fn(f"==> {t('v_' + v)}")
         self.bg(lambda: core.scan_link(url, fetch=fetch), done, self.scan_btn)
 

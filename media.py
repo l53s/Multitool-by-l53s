@@ -10,6 +10,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from l53s_ui.i18n import t
+
 HOME = Path.home()
 DOWNLOADS = HOME / "Downloads"
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -62,7 +64,7 @@ def _hook_factory(on_line):
             eta = (d.get("_eta_str") or "").strip()
             on_line("progress", f"{pct:>6}  {speed:>11}  ETA {eta}")
         elif status == "finished":
-            on_line("ok", "download finished, processing …")
+            on_line("ok", t("m_processing"))
     return hook
 
 
@@ -109,16 +111,20 @@ def download(url, fmt, quality, out_dir, on_line, cookies_browser=None, audio_bi
             # bv*+ba = best video + best audio, merged by ffmpeg; /b = any single-file
             # fallback. Never relies on a muxed 'best' alone (YouTube often has none).
             opts["merge_output_format"] = "mp4"
+            # prefer H.264 + AAC so the MP4 plays everywhere (VP9/AV1 in an mp4 fails
+            # on many players, phones and TVs)
+            opts["format_sort"] = ["vcodec:h264", "res", "acodec:m4a"]
             if quality:
                 q = int(quality)
                 opts["format"] = f"bv*[height<={q}]+ba/b[height<={q}]/bv*+ba/b"
             else:
                 opts["format"] = "bv*+ba/b"
         else:
-            # no ffmpeg → only a single already-combined file is possible
+            # no ffmpeg → only a single already-combined file is possible; prefer a
+            # real .mp4 so the result actually plays as one, and warn if none exists
             if quality:
                 q = int(quality)
-                opts["format"] = f"b[height<={q}]/b"
+                opts["format"] = f"b[ext=mp4][height<={q}]/b[ext=mp4]/b[height<={q}]/b"
             else:
                 opts["format"] = "b[ext=mp4]/b"
 
@@ -130,7 +136,7 @@ def download(url, fmt, quality, out_dir, on_line, cookies_browser=None, audio_bi
         with yt_dlp.YoutubeDL(o) as ydl:
             return ydl.extract_info(url, download=True)
 
-    on_line("info", f"fetching: {url}")
+    on_line("info", t("m_fetching", url))
     try:
         info = _run(opts)
     except Exception as e:
@@ -158,15 +164,20 @@ def download(url, fmt, quality, out_dir, on_line, cookies_browser=None, audio_bi
         else:
             raise
     title = info.get("title", "?") if isinstance(info, dict) else "?"
+    # without ffmpeg a true .mp4 may not exist — tell the user the result may be WebM
+    if fmt == "mp4" and not ffmpeg and isinstance(info, dict) and (info.get("ext") or "").lower() != "mp4":
+        on_line("warn", t("m_not_mp4"))
     return title
 
 
 def _extract_hint(err):
-    """Friendly message for 'can't get a format / can't extract' failures."""
+    """Friendly message for 'can't get a format / can't extract' failures, with the
+    real yt-dlp reason appended and advice that fits a built exe vs running from source."""
     ver = ytdlp_version() or "?"
-    return ("No downloadable format found. The video may be private, age- or "
-            "region-restricted, or yt-dlp (" + ver + ") is out of date. "
-            "Re-run build_exe.bat to update yt-dlp, or try LOGIN with your browser.")
+    tail = [ln for ln in str(err).strip().splitlines() if ln.strip()][-1:]
+    detail = ("  (" + tail[0].strip()[:200] + ")") if tail else ""
+    base = t("m_nofmt_frozen", ver) if getattr(sys, "frozen", False) else t("m_nofmt_src", ver)
+    return base + detail
 
 
 def to_mp3(input_path, out_dir, bitrate, on_line):
@@ -184,11 +195,25 @@ def to_mp3(input_path, out_dir, bitrate, on_line):
     while dest.exists():
         dest = out_dir / f"{src.stem} ({i}).mp3"
         i += 1
-    on_line("info", f"converting: {src.name}")
-    cmd = [ffmpeg, "-y", "-i", str(src), "-vn", "-ab", bitrate, "-ar", "44100", str(dest)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", creationflags=NO_WINDOW)
+    on_line("info", t("m_converting", src.name))
+    cmd = [ffmpeg, "-y", "-i", str(src), "-vn", "-b:a", bitrate, "-ar", "44100", str(dest)]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", creationflags=NO_WINDOW, timeout=1800)
+    except subprocess.TimeoutExpired:
+        _silent_unlink(dest)
+        raise RuntimeError("ffmpeg timed out")
     if proc.returncode != 0:
-        tail = (proc.stderr or "").strip().splitlines()[-1:] or ["ffmpeg failed"]
-        raise RuntimeError(tail[0])
+        _silent_unlink(dest)
+        # ffmpeg's last line is usually just "Conversion failed!"; show the last few
+        # meaningful lines so the real reason is visible
+        lines = [ln.strip() for ln in (proc.stderr or "").strip().splitlines() if ln.strip()]
+        raise RuntimeError(" | ".join(lines[-3:]) or "ffmpeg failed")
     return dest
+
+
+def _silent_unlink(path):
+    try:
+        Path(path).unlink()
+    except OSError:
+        pass

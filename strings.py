@@ -21,6 +21,23 @@ register({
     "converted":   ("{} file(s) converted.", "{} Datei(en) umgewandelt.", "{} archivo(s) convertido(s).", "{} fichier(s) convertis."),
     "no_ytdlp":    ("yt-dlp is not installed. Run build_exe.bat again, or: pip install yt-dlp", "yt-dlp ist nicht installiert. Starte build_exe.bat erneut, oder: pip install yt-dlp", "yt-dlp no está instalado. Ejecuta build_exe.bat de nuevo, o: pip install yt-dlp", "yt-dlp n'est pas installé. Relance build_exe.bat, ou : pip install yt-dlp"),
     "no_ffmpeg":   ("ffmpeg not found. MP3 and high-quality MP4 need it. Install it (winget install ffmpeg) or put ffmpeg.exe next to the tool.", "ffmpeg nicht gefunden. MP3 und hochwertige MP4 brauchen es. Installiere es (winget install ffmpeg) oder lege ffmpeg.exe neben das Tool.", "ffmpeg no encontrado. MP3 y MP4 de alta calidad lo necesitan. Instálalo (winget install ffmpeg) o pon ffmpeg.exe junto a la herramienta.", "ffmpeg introuvable. MP3 et MP4 haute qualité en ont besoin. Installe-le (winget install ffmpeg) ou place ffmpeg.exe à côté de l'outil."),
+    "dl_saved":    ("saved: {}", "gespeichert: {}", "guardado: {}", "enregistré : {}"),
+    "m_fetching":  ("fetching: {}", "lade: {}", "obteniendo: {}", "récupération : {}"),
+    "m_processing": ("download finished, processing …", "Download fertig, verarbeite …",
+                     "descarga terminada, procesando …", "téléchargement terminé, traitement …"),
+    "m_converting": ("converting: {}", "konvertiere: {}", "convirtiendo: {}", "conversion : {}"),
+    "m_not_mp4":   ("No MP4 was available without ffmpeg — saved as-is (may be WebM). Build with ffmpeg for a real MP4.",
+                    "Ohne ffmpeg war kein MP4 verfügbar — so gespeichert (evtl. WebM). Für echtes MP4 mit ffmpeg bauen.",
+                    "Sin ffmpeg no había MP4 — guardado tal cual (puede ser WebM). Compila con ffmpeg para un MP4 real.",
+                    "Pas de MP4 sans ffmpeg — enregistré tel quel (peut être WebM). Compile avec ffmpeg pour un vrai MP4."),
+    "m_nofmt_frozen": ("No downloadable format found. The video may be private, age- or region-restricted, or yt-dlp ({}) is out of date — update to the newest Multitool version, or try LOGIN with your browser.",
+                    "Kein ladbares Format gefunden. Das Video ist evtl. privat, alters- oder regionsbeschränkt, oder yt-dlp ({}) ist veraltet — auf die neueste Multitool-Version aktualisieren oder LOGIN mit deinem Browser versuchen.",
+                    "No se encontró formato descargable. El vídeo puede ser privado, con restricción de edad/región, o yt-dlp ({}) está desactualizado — actualiza a la última versión del Multitool o prueba LOGIN con tu navegador.",
+                    "Aucun format téléchargeable. La vidéo est peut-être privée, limitée par âge/région, ou yt-dlp ({}) est obsolète — mets à jour vers la dernière version du Multitool, ou essaie LOGIN avec ton navigateur."),
+    "m_nofmt_src": ("No downloadable format found. The video may be private, age- or region-restricted, or yt-dlp ({}) is out of date — run build_exe.bat update, or try LOGIN with your browser.",
+                    "Kein ladbares Format gefunden. Das Video ist evtl. privat, alters- oder regionsbeschränkt, oder yt-dlp ({}) ist veraltet — build_exe.bat update ausführen oder LOGIN mit deinem Browser versuchen.",
+                    "No se encontró formato descargable. El vídeo puede ser privado, con restricción de edad/región, o yt-dlp ({}) está desactualizado — ejecuta build_exe.bat update o prueba LOGIN con tu navegador.",
+                    "Aucun format téléchargeable. La vidéo est peut-être privée, limitée par âge/région, ou yt-dlp ({}) est obsolète — lance build_exe.bat update, ou essaie LOGIN avec ton navigateur."),
     # pages
     "sysinfo":   ("System info", "Systeminfo", "Info del sistema", "Infos système"),
     "d_sysinfo": ("cpu, gpu, usage, temperatures, drives – live", "CPU, GPU, Auslastung, Temperaturen, Laufwerke – live", "cpu, gpu, uso, temperaturas, unidades – en vivo", "cpu, gpu, charge, températures, lecteurs – en direct"),
@@ -48,8 +65,11 @@ register({
     "save":      ("Save", "Speichern", "Guardar", "Enregistrer"),
     "open":      ("Open", "Öffnen", "Abrir", "Ouvrir"),
     "edit":      ("Edit", "Bearbeiten", "Editar", "Modifier"),
-    "delete":    ("Delete", "Löschen", "Borrar", "Supprimer"),
     "search":    ("search …", "suchen …", "buscar …", "rechercher …"),
+    "n_exists":  ("An entry named \"{}\" already exists. Overwrite it?",
+                  "Ein Eintrag namens \"{}\" existiert bereits. Überschreiben?",
+                  "Ya existe una entrada llamada \"{}\". ¿Sobrescribir?",
+                  "Une entrée nommée « {} » existe déjà. L'écraser ?"),
     "n_need":    ("Please enter a name and a path.", "Bitte Name und Pfad eingeben.", "Introduce un nombre y una ruta.", "Entrez un nom et un chemin."),
     "n_missing": ("path not found", "Pfad nicht gefunden", "ruta no encontrada", "chemin introuvable"),
     "n_gone":    ("This path no longer exists:\n{}", "Dieser Pfad existiert nicht mehr:\n{}", "Esta ruta ya no existe:\n{}", "Ce chemin n'existe plus :\n{}"),
@@ -59,6 +79,12 @@ register({
     # general
     "nofile":    ("File not found.", "Datei nicht gefunden.", "Archivo no encontrado.", "Fichier introuvable."),
     "invalid":   ("Invalid input.", "Ungültige Eingabe.", "Entrada no válida.", "Saisie invalide."),
+    "pick_folder": ("Please choose a folder first.", "Bitte zuerst einen Ordner wählen.",
+                    "Elige primero una carpeta.", "Choisis d'abord un dossier."),
+    "rel_path":  ("Please enter a full folder path (e.g. C:\\Users\\you\\Downloads).",
+                  "Bitte einen vollständigen Ordnerpfad angeben (z. B. C:\\Users\\du\\Downloads).",
+                  "Introduce una ruta de carpeta completa (p. ej. C:\\Users\\tú\\Downloads).",
+                  "Entre un chemin de dossier complet (p. ex. C:\\Users\\toi\\Downloads)."),
     "scan":      ("Scan", "Scannen", "Escanear", "Analyser"),
     "preview":   ("Preview", "Vorschau", "Vista previa", "Aperçu"),
     # system
@@ -70,13 +96,6 @@ register({
     "drives":    ("Drives", "Laufwerke", "Unidades", "Lecteurs"),
     "used_of":   ("{} / {}", "{} / {}", "{} / {}", "{} / {}"),
     "driver":    ("Driver", "Treiber", "Controlador", "Pilote"),
-    "drv_ok":    ("up to date", "aktuell", "actualizado", "à jour"),
-    "drv_old":   ("maybe outdated", "evtl. veraltet", "quizá antiguo", "peut-être ancien"),
-    "drv_unknown": ("date unknown", "Datum unbekannt", "fecha desconocida", "date inconnue"),
-    "drv_note":  ("Driver status is estimated from the driver date — the exact newest version is shown by your GPU app (NVIDIA / AMD / Intel).",
-                  "Treiberstatus geschätzt aus dem Treiberdatum — die genaue neueste Version zeigt die App deiner Grafikkarte (NVIDIA / AMD / Intel).",
-                  "El estado del controlador se estima por la fecha — la versión exacta la muestra la app de tu GPU (NVIDIA / AMD / Intel).",
-                  "L'état du pilote est estimé d'après la date — la version exacte est indiquée par l'app de ta carte (NVIDIA / AMD / Intel)."),
     # backup
     "backup":    ("Backup", "Backup", "Copia de seguridad", "Sauvegarde"),
     "d_backup":  ("save and restore your notes and settings",
@@ -114,7 +133,7 @@ register({
     "usage":     ("Usage", "Auslastung", "Uso", "Utilisation"),
     "temps":     ("Temperatures", "Temperaturen", "Temperaturas", "Températures"),
     "temp_na":   ("n/a", "n/v", "n/d", "n/d"),
-    "temp_note": ("Windows exposes only some temperatures without admin rights; parts shown as n/a can't be read here.",
+    "temps_note": ("Windows exposes only some temperatures without admin rights; parts shown as n/a can't be read here.",
                   "Windows gibt ohne Adminrechte nur manche Temperaturen frei; mit n/v markierte Teile lassen sich hier nicht auslesen.",
                   "Windows solo expone algunas temperaturas sin permisos de admin; las partes con n/d no se pueden leer aquí.",
                   "Windows n'expose que certaines températures sans droits admin ; les parties en n/d ne sont pas lisibles ici."),
@@ -130,6 +149,8 @@ register({
     # settings: autostart, updates, uninstall
     "autostart": ("Start with Windows", "Mit Windows starten", "Iniciar con Windows", "Démarrer avec Windows"),
     "check_updates": ("Check for updates", "Nach Updates suchen", "Buscar actualizaciones", "Chercher des mises à jour"),
+    "startup_update": ("Check for updates on start", "Beim Start nach Updates suchen",
+                       "Buscar actualizaciones al iniciar", "Vérifier les mises à jour au démarrage"),
     "update_now": ("Update now", "Jetzt aktualisieren", "Actualizar ahora", "Mettre à jour"),
     "checking":  ("checking …", "prüfe …", "comprobando …", "vérification …"),
     "update_available": ("update available: {}", "Update verfügbar: {}", "actualización disponible: {}", "mise à jour disponible : {}"),
@@ -146,10 +167,18 @@ register({
                    "page de release ouverte pour télécharger la mise à jour"),
     "update_banner": ("Update available: {}", "Update verfügbar: {}", "Actualización disponible: {}", "Mise à jour disponible : {}"),
     "uninstall": ("Uninstall", "Deinstallieren", "Desinstalar", "Désinstaller"),
-    "uninstall_q": ("Delete the entire Multitool folder and ALL its data (settings, notes)? Backups you saved elsewhere are kept. This closes the app and cannot be undone.",
-                  "Den kompletten Multitool-Ordner und ALLE Daten (Einstellungen, Notizen) löschen? Woanders gespeicherte Backups bleiben. Das schließt die App und lässt sich nicht rückgängig machen.",
-                  "¿Eliminar toda la carpeta del Multitool y TODOS sus datos (ajustes, notas)? Las copias guardadas en otro lugar se conservan. Cierra la app y no se puede deshacer.",
-                  "Supprimer tout le dossier du Multitool et TOUTES ses données (réglages, notes) ? Les sauvegardes ailleurs sont conservées. Ferme l'app, irréversible."),
+    "uninstall_q": ("Remove the Multitool's autostart entry and its own data (notes, Multitool settings)? Shared l53s settings and backups you saved elsewhere are kept. This closes the app.",
+                  "Autostart-Eintrag und die eigenen Daten des Multitools (Notizen, Multitool-Einstellungen) entfernen? Geteilte l53s-Einstellungen und woanders gespeicherte Backups bleiben. Das schließt die App.",
+                  "¿Quitar el inicio automático y los datos propios del Multitool (notas, ajustes del Multitool)? Los ajustes l53s compartidos y las copias guardadas en otro lugar se conservan. Cierra la app.",
+                  "Retirer l'entrée de démarrage auto et les données propres du Multitool (notes, réglages du Multitool) ? Les réglages l53s partagés et les sauvegardes ailleurs sont conservés. Ferme l'app."),
+    "uninstall_path_q": ("This will delete:\n{}\n\nand the Multitool's own data (notes, Multitool settings). Shared l53s settings and backups elsewhere are kept. This closes the app and cannot be undone.",
+                  "Gelöscht wird:\n{}\n\nsowie die eigenen Daten des Multitools (Notizen, Multitool-Einstellungen). Geteilte l53s-Einstellungen und Backups anderswo bleiben. Das schließt die App und lässt sich nicht rückgängig machen.",
+                  "Se eliminará:\n{}\n\ny los datos propios del Multitool (notas, ajustes del Multitool). Los ajustes l53s compartidos y las copias en otro lugar se conservan. Cierra la app y no se puede deshacer.",
+                  "Sera supprimé :\n{}\n\nainsi que les données propres du Multitool (notes, réglages du Multitool). Les réglages l53s partagés et les sauvegardes ailleurs sont conservés. Ferme l'app, irréversible."),
+    "uninstall_src_q": ("Running from source — no program files will be deleted. Only the autostart entry and the Multitool's own data (notes, Multitool settings) are removed. This closes the app.",
+                  "Im Entwicklermodus (aus dem Quellcode) — es werden keine Programmdateien gelöscht. Nur der Autostart-Eintrag und die eigenen Daten des Multitools (Notizen, Multitool-Einstellungen) werden entfernt. Das schließt die App.",
+                  "Ejecutando desde el código — no se borran archivos del programa. Solo se quitan el inicio automático y los datos propios del Multitool (notas, ajustes). Cierra la app.",
+                  "Exécuté depuis les sources — aucun fichier du programme n'est supprimé. Seuls l'entrée de démarrage auto et les données propres du Multitool (notes, réglages) sont retirés. Ferme l'app."),
     "danger_zone": ("Danger zone", "Gefahrenzone", "Zona de peligro", "Zone de danger"),
     "lightmode": ("Light mode (white)", "Heller Modus (Weiß)", "Modo claro (blanco)", "Mode clair (blanc)"),
     "d_settings": ("colors, language, updates and more", "Farben, Sprache, Updates und mehr", "colores, idioma, updates y más", "couleurs, langue, mises à jour et plus"),
@@ -159,37 +188,18 @@ register({
                   "Oben alles einstellen, dann Übernehmen drücken — vorher ändert sich nichts.",
                   "Elige los ajustes arriba y pulsa Aplicar — nada cambia hasta entonces.",
                   "Choisis tes réglages ci-dessus puis appuie sur Appliquer — rien ne change avant."),
+    "reset_q":   ("Reset the appearance (colors, font, size, mode, boot animation) to defaults? Your favorites and shortcuts are kept.",
+                  "Darstellung (Farben, Schrift, Größe, Modus, Boot-Animation) auf Standard zurücksetzen? Favoriten und Kurzbefehle bleiben erhalten.",
+                  "¿Restablecer la apariencia (colores, fuente, tamaño, modo, animación) a los valores por defecto? Tus favoritos y atajos se conservan.",
+                  "Réinitialiser l'apparence (couleurs, police, taille, mode, animation) par défaut ? Tes favoris et raccourcis sont conservés."),
     # what's new (bell)
     "whatsnew":     ("What's new", "Neuheiten", "Novedades", "Nouveautés"),
-    "whatsnew_sub": ("everything new in v{}", "alles Neue in v{}", "todo lo nuevo en v{}", "tout le nouveau en v{}"),
-    "whatsnew_body": (
-        "IP lookup: enter any IP or host and pull its location, ISP, org, AS, rDNS and proxy/hosting flags\n"
-        "Proxy checker: paste a list or load a file and test every proxy — alive/dead with latency\n"
-        "Link scanner: check a suspicious link's redirects and phishing/scam traits before you open it\n"
-        "Module search: a search box in the sidebar to filter the modules\n"
-        "Favorites: star modules in their header and reach them from a Favorites group at the top\n"
-        "Terminal: a full PowerShell/CMD terminal inside the app — type commands and see output live",
-        "IP-Lookup: IP oder Host eingeben und Standort, ISP, Organisation, AS, rDNS und Proxy-/Hosting-Merkmale abrufen\n"
-        "Proxy-Checker: Liste einfügen oder Datei laden und jeden Proxy testen — aktiv/tot mit Latenz\n"
-        "Link-Scanner: verdächtige Links auf Weiterleitungen und Phishing-/Scam-Merkmale prüfen, bevor du sie öffnest\n"
-        "Modul-Suche: Suchfeld in der Sidebar zum Filtern der Module\n"
-        "Favoriten: Module per Stern im Kopf markieren und über die Favoriten-Gruppe oben erreichen\n"
-        "Terminal: ein vollwertiges PowerShell/CMD-Terminal in der App — Befehle eingeben, Ausgabe live sehen",
-        "Búsqueda IP: introduce una IP o host y obtén ubicación, ISP, organización, AS, rDNS e indicadores proxy/hosting\n"
-        "Comprobador de proxies: pega una lista o carga un archivo y prueba cada proxy — activo/muerto con latencia\n"
-        "Escáner de enlaces: revisa redirecciones y rasgos de phishing/estafa de un enlace sospechoso antes de abrirlo\n"
-        "Búsqueda de módulos: un campo en la barra lateral para filtrar los módulos\n"
-        "Favoritos: marca módulos con una estrella en su cabecera y accede desde el grupo Favoritos arriba\n"
-        "Terminal: una terminal completa de PowerShell/CMD en la app — escribe comandos y ve la salida en vivo",
-        "Recherche IP : entre une IP ou un hôte et obtiens emplacement, FAI, organisation, AS, rDNS et indicateurs proxy/hébergement\n"
-        "Vérif. proxys : colle une liste ou charge un fichier et teste chaque proxy — actif/mort avec latence\n"
-        "Scanner de liens : vérifie les redirections et traits de phishing/arnaque d'un lien suspect avant de l'ouvrir\n"
-        "Recherche de modules : un champ dans la barre latérale pour filtrer les modules\n"
-        "Favoris : marque des modules d'une étoile dans leur en-tête et accède-y depuis le groupe Favoris en haut\n"
-        "Terminal : un terminal PowerShell/CMD complet dans l'app — tape des commandes et vois la sortie en direct",
-    ),
     # full changelog per version (shown in the bell, newest expanded)
     "wn_current": ("current", "aktuell", "actual", "actuelle"),
+    "cl_v141":  ("Stability & safety fixes\n- Uninstall never deletes your source code or other l53s tools' data; shows the exact path first\n- Sort/Cleanup skip hidden, system and in-progress files; empty field no longer means the current folder\n- Recycle Bin warns before a permanent delete (USB/network); follows links safely\n- Fewer link-scanner false positives; updates & downloads no longer freeze the window\n- System info much lighter (no constant PowerShell); terminal UTF-8 and colors fixed",
+                 "Stabilität & Sicherheit\n- Deinstallation löscht nie deinen Quellcode oder Daten anderer l53s-Tools; zeigt vorher den genauen Pfad\n- Sortieren/Aufräumen überspringen versteckte, System- und unfertige Dateien; leeres Feld meint nicht mehr den aktuellen Ordner\n- Papierkorb warnt vor endgültigem Löschen (USB/Netzwerk); folgt Links sicher\n- Weniger Fehlalarme im Link-Scanner; Updates & Downloads frieren das Fenster nicht mehr ein\n- Systeminfo viel leichter (kein Dauer-PowerShell); Terminal-UTF-8 und -Farben korrigiert",
+                 "Estabilidad y seguridad\n- La desinstalación nunca borra tu código ni datos de otras herramientas l53s; muestra antes la ruta exacta\n- Ordenar/Limpiar omiten archivos ocultos, de sistema y a medio descargar; un campo vacío ya no es la carpeta actual\n- La papelera avisa antes de un borrado permanente (USB/red); sigue enlaces de forma segura\n- Menos falsos positivos en el escáner; las actualizaciones y descargas ya no congelan la ventana\n- Info del sistema mucho más ligera (sin PowerShell constante); UTF-8 y colores del terminal corregidos",
+                 "Stabilité et sécurité\n- La désinstallation ne supprime jamais ton code source ni les données d'autres outils l53s ; affiche d'abord le chemin exact\n- Tri/Nettoyage ignorent les fichiers cachés, système et en cours ; un champ vide n'est plus le dossier courant\n- La corbeille avertit avant une suppression définitive (USB/réseau) ; suit les liens en sécurité\n- Moins de faux positifs du scanner ; mises à jour et téléchargements ne figent plus la fenêtre\n- Infos système bien plus légères (plus de PowerShell permanent) ; UTF-8 et couleurs du terminal corrigés"),
     "wn_sub2":  ("newest on top - click an older version to read it",
                  "neueste oben - ältere Version zum Lesen aufklappen",
                  "la más nueva arriba - abre una versión anterior para leerla",
@@ -252,6 +262,11 @@ register({
                    "{} activos / {} muertos de {}", "{} actifs / {} morts sur {}"),
     "p_alive_h":  ("alive ({})", "aktiv ({})", "activos ({})", "actifs ({})"),
     "p_dead_h":   ("dead ({})", "tot ({})", "muertos ({})", "morts ({})"),
+    "p_progress": ("{}/{} checked …", "{}/{} geprüft …", "{}/{} comprobados …", "{}/{} vérifiés …"),
+    "p_socks":    ("SOCKS proxies are read but not tested — only HTTP/HTTPS proxies are checked.",
+                   "SOCKS-Proxys werden eingelesen, aber nicht geprüft — nur HTTP/HTTPS-Proxys werden getestet.",
+                   "Los proxies SOCKS se leen pero no se prueban — solo se comprueban HTTP/HTTPS.",
+                   "Les proxys SOCKS sont lus mais pas testés — seuls les proxys HTTP/HTTPS sont vérifiés."),
     # terminal (v1.3)
     "terminal":   ("terminal", "Terminal", "terminal", "terminal"),
     "d_terminal": ("a full terminal inside the app — run PowerShell or CMD commands and see the output live",
@@ -309,6 +324,7 @@ register({
                    "comprobación solo URL — el enlace no se abrió", "analyse URL seule — le lien n'a pas été ouvert"),
     "sc_fetched": ("followed redirects — the link was opened", "Weiterleitungen gefolgt — der Link wurde geöffnet",
                    "redirecciones seguidas — el enlace se abrió", "redirections suivies — le lien a été ouvert"),
+    "sc_invalid": ("not a valid URL", "keine gültige URL", "URL no válida", "URL non valide"),
     "sc_final":   ("final URL", "Ziel-URL", "URL final", "URL finale"),
     "sc_at":      ("username/@ in the URL — can hide the real site",
                    "Nutzername/@ in der URL — kann die echte Seite verschleiern",
@@ -338,6 +354,7 @@ register({
     "v_low":      ("low risk", "geringes Risiko", "riesgo bajo", "risque faible"),
     "v_med":      ("be careful", "Vorsicht", "ten cuidado", "sois prudent"),
     "v_high":     ("likely dangerous", "wahrscheinlich gefährlich", "probablemente peligroso", "probablement dangereux"),
+    "v_invalid":  ("not a valid URL", "keine gültige URL", "URL no válida", "URL non valide"),
     # favorites + module search (v1.3)
     "favorites":  ("favorites", "Favoriten", "favoritos", "favoris"),
     "search_modules": ("search modules …", "Module suchen …", "buscar módulos …", "rechercher un module …"),
