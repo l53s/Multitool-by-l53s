@@ -139,7 +139,7 @@ The sidebar groups the 15 modules into **System · Files · Media · Network** �
 > **Only requirement:** [Python 3.9+](https://www.python.org/downloads/). Tick **"Add python.exe to PATH"** during setup.
 
 ```
-[1]  Download Multitool.zip from the latest release and extract it
+[1]  On the latest release, download the zip under Assets and extract it
 [2]  Double-click  build_exe.bat
 [3]  Press  Y
 [+]  Done. Multitool.exe opens in the dist folder
