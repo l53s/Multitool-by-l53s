@@ -148,6 +148,12 @@ echo.
 echo  [+] Done:  %~dp0dist\Multitool.exe
 echo      Everything - Python, ffmpeg, the tool - is inside that one file.
 echo.
+echo  [*] SHA256 (publish this with the release so updates can be verified):
+for /f "skip=1 tokens=* delims=" %%H in ('certutil -hashfile "dist\Multitool.exe" SHA256') do if not defined MTHASH set "MTHASH=%%H"
+echo      %MTHASH%  Multitool.exe
+>"dist\Multitool.exe.sha256" echo %MTHASH%  Multitool.exe
+echo      (also written to dist\Multitool.exe.sha256)
+echo.
 explorer /select,"%~dp0dist\Multitool.exe"
 pause
 exit /b 0

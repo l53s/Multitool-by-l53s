@@ -9,7 +9,7 @@ from pages import PAGES
 
 class Multitool(BrandApp):
     NAME = "MULTITOOL"
-    VERSION = "1.3"
+    VERSION = "1.4"
     ICON = str(Path(__file__).parent / "icon.ico")
     WEBSITE = "https://github.com/l53s/Multitool-by-l53s"
     PAGES = PAGES
@@ -38,13 +38,23 @@ class Multitool(BrandApp):
         return core.check_update(self.VERSION)
 
     def do_update_flow(self):
+        """Returns one of: 'updating' (app is quitting to swap the exe),
+        'mismatch' (download failed its checksum), or 'manual' (no verified exe
+        to auto-install → the release page is opened for a manual download)."""
         info = getattr(self, "_update_info", None) or core.check_update(self.VERSION)
+        page = info.get("url") or self.WEBSITE.rstrip("/") + "/releases/latest"
         if info.get("available") and info.get("exe_url"):
-            core.do_update(info["exe_url"])
-            self.quit()
-            return
+            try:
+                core.do_update(info["exe_url"], info.get("sha256"))
+                self.quit()
+                return "updating"
+            except RuntimeError as e:
+                # no checksum / mismatch / not frozen → never run an unverified exe
+                webbrowser.open(page)
+                return "mismatch" if str(e) == "checksum-mismatch" else "manual"
         # no ready-made .exe in the release → send the user to the download page
-        webbrowser.open(info.get("url") or self.WEBSITE.rstrip("/") + "/releases/latest")
+        webbrowser.open(page)
+        return "manual"
 
     def uninstall_app(self):
         core.uninstall()

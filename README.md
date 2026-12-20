@@ -20,7 +20,7 @@
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-b26bff?style=for-the-badge&logo=windows&logoColor=white)
 ![Python](https://img.shields.io/badge/python-3.9%2B-b26bff?style=for-the-badge&logo=python&logoColor=white)
-![Version](https://img.shields.io/badge/version-1.3-b26bff?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-1.4-b26bff?style=for-the-badge)
 ![License](https://img.shields.io/badge/license-MIT-b26bff?style=for-the-badge)
 
 [**⬇ Download**](../../releases/latest) · [Features](#-features) · [Get started](#-get-started) · [Safety](#-safe-by-design)
@@ -85,7 +85,7 @@ The sidebar groups the 15 modules into **System · Files · Media · Network** �
 | `12` | **Network** | Local and public IP, ping, port check and a download speed test |
 | `13` | **IP lookup** | Enter an IP or host and pull everything public about it — location, ISP, ASN, timezone, reverse DNS and proxy/hosting flags |
 | `14` | **Proxy checker** | Paste a list or load a file and test every proxy at once — handles `host:port` and `user:pass@host:port`, and shows which ones are **alive** (with latency) and which are **dead** |
-| `15` | **Link scanner** | Check a suspicious link for phishing/scam traits **before you open it** — follows the redirect chain and flags look-alike brand names, raw IPs, punycode, missing HTTPS, odd TLDs, shorteners and more, then gives a clear verdict |
+| `15` | **Link scanner** | Check a suspicious link for phishing/scam traits **before you open it**. **URL-only by default** — the link is never opened, so a targeted phishing sender can't tell you looked. Flags look-alike brand names, raw IPs, punycode, missing HTTPS, odd TLDs, shorteners and more, then gives a clear verdict. Following the redirect chain is **opt-in** (it does open the link, with a clear warning) |
 
 **Stay up to date:** the **Update** button checks GitHub for the newest release and, when one is ready, updates the app with **one click** — plus a small banner on start when an update is waiting.
 
@@ -168,13 +168,29 @@ For the Media module you also need `ffmpeg` on your PATH (or next to the script)
 | | |
 |---|---|
 | 🔒 **Local only** | No account, no telemetry, no ads, no background services. Updating is optional and only runs when you press the button |
-| 🌐 **Internet on click only** | The app goes online only when you press a button: **Network** (`api.ipify.org`, `speed.cloudflare.com`, fallbacks `proof.ovh.net` / `speedtest.tele2.net`), **IP lookup** (`ip-api.com`), **Proxy checker** (tests the proxies you paste), **Link scanner** (follows the link's redirects), **Media download** (yt-dlp fetches the link you paste) and **Update** (checks GitHub's latest release and, if you confirm, downloads the new version) |
+| 🌐 **Internet on click only** | The app goes online only when you press a button: **Network** (`api.ipify.org`, `speed.cloudflare.com`, fallbacks `proof.ovh.net` / `speedtest.tele2.net`), **IP lookup** (`ip-api.com`), **Proxy checker** (tests the proxies you paste), **Media download** (yt-dlp fetches the link you paste) and **Update** (checks GitHub's latest release and, if you confirm, downloads the verified new version) |
+| 🛡️ **Link scanner stays quiet** | By default it only analyses the URL and **never opens the link**, so a targeted phishing link can't confirm you looked. Following redirects (which does open the link) is opt-in and clearly warned |
+| ✅ **Verified updates** | The one-click update downloads the new `.exe` and checks its **SHA256** against the checksum published with the release. No match, no checksum → it won't install and sends you to the release page instead |
 | 🖥️ **Terminal is yours** | The in-app terminal runs only the commands **you** type; Administrator mode is off until you turn it on and confirm the Windows prompt |
 | ✋ **Asks first** | `build_exe.bat` shows exactly what it installs and downloads and waits for **Y**. Files are only moved or deleted after a confirmation |
 | ♻️ **Recycle Bin** | Duplicates go to the Recycle Bin, and you can't select every copy of a file |
 | 💾 **Backup** | Export your notes and settings to a `.zip` and restore them in a new version. Restore only reads the tool's own data files — manipulated archive paths are ignored |
 | ⚙️ **Optional autostart** | Off by default. Turn it on in Settings to launch with Windows; turn it back off any time |
 | 📁 **Your data** | Settings, notes, favorites and shortcuts live in `%APPDATA%\l53s\`. A backup zips that folder and an update keeps it untouched, so everything carries over. Delete the folder (or use **Uninstall** in Settings) to reset everything |
+
+---
+
+## ▌ Virus scanners & SmartScreen
+
+`Multitool.exe` is an **unsigned PyInstaller build**, and it bundles a proxy checker, an admin-capable terminal, a self-updater and an optional autostart entry. That mix is exactly what triggers **false positives** in some antivirus tools and a **Windows SmartScreen "unknown publisher"** prompt on first launch. It does not mean the file is malicious — it means it isn't code-signed (a signing certificate costs money a hobby project doesn't have).
+
+What you can do:
+- **Build it yourself** from source with `build_exe.bat` — then the `.exe` is one you made on your own machine.
+- **Verify the download**: every release publishes the `.exe`'s **SHA256**. `build_exe.bat` prints it and also writes `dist\Multitool.exe.sha256`; compare it with the release, or let the one-click updater check it for you.
+- On the SmartScreen prompt, choose **More info → Run anyway** if you trust the source.
+- If your AV quarantines it, that's a false positive you can report to your AV vendor.
+
+> 🔐 **For the maintainer:** keep **2FA on the GitHub account** and publish a `SHA256SUMS` file (or put the hash in the notes) with every release — see [RELEASING.md](RELEASING.md). The updater refuses anything without a matching checksum.
 
 ---
 
@@ -189,6 +205,7 @@ media.py           media download (yt-dlp) and conversion (ffmpeg)
 strings.py         all texts in 4 languages
 l53s_ui/           the l53s design kit, reusable for other tools
 assets/            files copied next to the exe
+tests/             unit tests for the core logic (python -m unittest discover -s tests)
 ```
 
 Built with Python and [customtkinter](https://github.com/TomSchimansky/CustomTkinter), packed with [PyInstaller](https://pyinstaller.org). Media uses [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [ffmpeg](https://github.com/BtbN/FFmpeg-Builds) (GPL build, bundled into the exe).

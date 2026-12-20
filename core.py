@@ -572,9 +572,25 @@ def _ver_tuple(s):
     return tuple(parts) or (0,)
 
 
+def _sha256_for(text, exe_name):
+    """Pull a SHA256 (64 hex) for exe_name out of a checksums file or release body."""
+    if not text:
+        return None
+    exe_l = (exe_name or "").lower()
+    for line in text.lower().splitlines():
+        if exe_l and exe_l in line:
+            m = re.search(r"\b([a-f0-9]{64})\b", line)
+            if m:
+                return m.group(1)
+    # a bare .sha256 sidecar is often just the hash on its own
+    m = re.search(r"\b([a-f0-9]{64})\b", text.lower())
+    return m.group(1) if m else None
+
+
 def check_update(current):
     """Compare the installed version to the latest GitHub release.
-    Returns {available, current, latest, url, exe_url} or {error:...}."""
+    Returns {available, current, latest, url, exe_url, sha256} or {error:...}.
+    sha256 is the published checksum for the .exe asset, if the release ships one."""
     try:
         req = urllib.request.Request(
             f"https://api.github.com/repos/{_REPO}/releases/latest",
@@ -584,27 +600,58 @@ def check_update(current):
     except Exception as e:
         return {"error": str(e)}
     latest = data.get("tag_name", "") or ""
-    exe_url = None
-    for a in data.get("assets", []) or []:
+    assets = data.get("assets", []) or []
+    exe_url = exe_name = None
+    for a in assets:
         if (a.get("name", "") or "").lower().endswith(".exe"):
-            exe_url = a.get("browser_download_url")
+            exe_url, exe_name = a.get("browser_download_url"), a.get("name")
             break
+    # find a published SHA256: a checksums asset first, else the release notes
+    sha = None
+    if exe_url:
+        for a in assets:
+            n = (a.get("name", "") or "").lower()
+            if n.endswith(".sha256") or n in ("sha256sums", "sha256sums.txt", "checksums.txt"):
+                try:
+                    creq = urllib.request.Request(a.get("browser_download_url"),
+                                                  headers={"User-Agent": "l53s-multitool"})
+                    with urllib.request.urlopen(creq, timeout=10) as cr:
+                        sha = _sha256_for(cr.read().decode("utf-8", "replace"), exe_name)
+                except Exception:
+                    sha = None
+                if sha:
+                    break
+        if not sha:
+            sha = _sha256_for(data.get("body", "") or "", exe_name)
     return {"available": _ver_tuple(latest) > _ver_tuple(current),
             "current": current, "latest": latest,
             "url": data.get("html_url", f"https://github.com/{_REPO}/releases/latest"),
-            "exe_url": exe_url}
+            "exe_url": exe_url, "sha256": sha}
 
 
-def do_update(exe_url):
-    """Download a new .exe release asset and self-replace via a batch, then relaunch.
-    Only works on a frozen exe when the release ships an .exe asset."""
+def do_update(exe_url, sha256=None):
+    """Download a new .exe release asset, VERIFY its SHA256, then self-replace.
+    Refuses to install if no checksum is published (RuntimeError 'no-checksum')
+    or if the download does not match it ('checksum-mismatch'), so a tampered or
+    corrupted file is never run. Only works on a frozen exe."""
     if not (getattr(sys, "frozen", False) and exe_url):
         raise RuntimeError("no-exe")
+    if not sha256:
+        raise RuntimeError("no-checksum")
     exe = Path(sys.executable)
     new = exe.with_name(exe.stem + "_new.exe")
     req = urllib.request.Request(exe_url, headers={"User-Agent": "l53s-multitool"})
+    h = hashlib.sha256()
     with urllib.request.urlopen(req, timeout=180) as r, open(new, "wb") as f:
-        shutil.copyfileobj(r, f)
+        for chunk in iter(lambda: r.read(65536), b""):
+            h.update(chunk)
+            f.write(chunk)
+    if h.hexdigest().lower() != sha256.strip().lower():
+        try:
+            new.unlink()
+        except OSError:
+            pass
+        raise RuntimeError("checksum-mismatch")
     bat = Path(os.environ.get("TEMP", str(exe.parent))) / "l53s_update.bat"
     bat.write_text(
         "@echo off\r\n"
@@ -746,28 +793,35 @@ def _host_of(u):
         return ""
 
 
-def scan_link(url):
-    """Follow a link's redirects and flag common phishing/scam traits. No data is submitted anywhere except the request to the link itself."""
+def scan_link(url, fetch=False):
+    """Analyse a link for common phishing/scam traits.
+
+    By default this is URL-ONLY: the link is never opened, so nothing is sent to
+    the site and the sender of a targeted phishing link cannot learn that you
+    looked at it. Pass fetch=True to also follow the link's redirects — that
+    DOES open the link from your own IP — for a deeper check of where it lands."""
     url = (url or "").strip()
     if not url:
         raise ValueError("empty")
     if "://" not in url:
         url = "http://" + url
-    rec = _RedirectRecorder()
-    opener = urllib.request.build_opener(rec)
-    opener.addheaders = [("User-Agent", "Mozilla/5.0 (l53s-multitool link scan)")]
-    final, status, err = url, None, None
-    try:
-        resp = opener.open(url, timeout=10)
-        final, status = resp.geturl(), resp.getcode()
-        resp.close()
-    except urllib.error.HTTPError as e:
-        final, status = getattr(e, "url", url) or url, e.code
-    except Exception as e:
-        err = type(e).__name__
-    chain = [url] + list(rec.hops)
-    if final and final not in chain:
-        chain.append(final)
+    final, status, err, chain, fetched = url, None, None, [url], False
+    if fetch:
+        rec = _RedirectRecorder()
+        opener = urllib.request.build_opener(rec)
+        opener.addheaders = [("User-Agent", "Mozilla/5.0 (l53s-multitool link scan)")]
+        try:
+            resp = opener.open(url, timeout=10)
+            final, status = resp.geturl(), resp.getcode()
+            resp.close()
+        except urllib.error.HTTPError as e:
+            final, status = getattr(e, "url", url) or url, e.code
+        except Exception as e:
+            err = type(e).__name__
+        chain = [url] + list(rec.hops)
+        if final and final not in chain:
+            chain.append(final)
+        fetched = True
     flags = _scan_flags(url, final or url, chain)
     weight = {"high": 3, "med": 2, "low": 1}
     score = sum(weight.get(f["sev"], 0) for f in flags)
@@ -779,7 +833,7 @@ def scan_link(url):
         verdict = "low"
     else:
         verdict = "clean"
-    return {"input": url, "final": final or url, "chain": chain,
+    return {"input": url, "final": final or url, "chain": chain, "fetched": fetched,
             "status": status, "err": err, "flags": flags, "verdict": verdict}
 
 

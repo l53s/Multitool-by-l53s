@@ -373,7 +373,7 @@ class BrandApp(ctk.CTk):
         label(head, f"// {t('wn_sub2')}", muted=True, size=12).pack(anchor="w", pady=(2, 0))
         box = ScrollFrame(container, fg_color="transparent")
         box.pack(fill="both", expand=True)
-        versions = [("v1.3", "cl_v13"), ("v1.2", "cl_v12"), ("v1.1", "cl_v11"), ("v1.0", "cl_v10")]
+        versions = [("v1.4", "cl_v14"), ("v1.3", "cl_v13"), ("v1.2", "cl_v12"), ("v1.1", "cl_v11"), ("v1.0", "cl_v10")]
         if not hasattr(self, "_wn_open"):
             self._wn_open = {"v" + self.VERSION}      # only current version expanded by default
         self._wn_sections = {}
@@ -581,8 +581,14 @@ class BrandApp(ctk.CTk):
         self._upd_status.configure(text=t("update_page"))
         self.update_idletasks()
         try:
-            self.do_update_flow()
+            res = self.do_update_flow()
         except Exception:
+            res = None
+        if res == "mismatch":
+            self._upd_status.configure(text=t("upd_mismatch"))
+        elif res == "manual":
+            self._upd_status.configure(text=t("upd_manual"))
+        elif res is None:
             self._upd_status.configure(text=t("update_fail"))
 
     def _uninstall(self):

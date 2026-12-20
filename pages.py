@@ -494,6 +494,7 @@ class CleanupPage(Page):
         p = self.panel()
         section(p, t("tempf")).pack(anchor="w", padx=16, pady=(12, 0))
         label(p, str(core.temp_dir()), muted=True).pack(anchor="w", padx=16, pady=(4, 0))
+        label(p, t("temp_note"), color=C.warn, size=12).pack(anchor="w", padx=16, pady=(2, 0))
         r = self.row(p, (10, 14))
         self.tscan_btn = button(r, t("scan"), self.scan_temp, kind="ghost", width=140)
         self.tscan_btn.pack(side="left")
@@ -526,6 +527,11 @@ class CleanupPage(Page):
 
         def done(res):
             self.temp = res
+            limit = 40
+            for p, s in res[:limit]:
+                self.term.out(f"    {human(s):>9}  {p}")
+            if len(res) > limit:
+                self.term.out(f"    {t('temp_more', len(res) - limit)}", "dim")
             self.term.ok(t("tempinfo", len(res), human(sum(s for _, s in res))))
         self.bg(core.old_temp_files, done, self.tscan_btn)
 
@@ -998,27 +1004,38 @@ class LinkScanPage(Page):
 
     def build(self):
         p = self.panel()
-        r = self.row(p, (14, 14))
+        r = self.row(p, (14, 6))
         label(r, "URL>", color=C.accent, bold=True, width=60, anchor="w").pack(side="left")
         self.url_entry = ctk.CTkEntry(r, height=36, width=380)
         self.url_entry.pack(side="left", padx=(0, 10))
         self.url_entry.bind("<Return>", lambda e: self.scan())
         self.scan_btn = button(r, t("scan"), self.scan, width=130)
         self.scan_btn.pack(side="left")
+        # URL-only by default; following redirects actually opens the link (opt-in)
+        r2 = self.row(p, (0, 2))
+        self.follow_sw = ctk.CTkSwitch(r2, text=t("ls_follow"), font=font(13), progress_color=C.accent)
+        self.follow_sw.pack(side="left")
+        label(p, t("ls_note"), muted=True).pack(anchor="w", padx=16, pady=(0, 10))
         self.term = self.terminal()
 
     def scan(self):
         url = self.url_entry.get().strip()
         if not url:
             return messagebox.showerror("l53s", t("invalid"))
+        fetch = bool(self.follow_sw.get())
+        if fetch and not self.confirm(t("ls_warn") + "\n\n" + url):
+            return
         self.term.run(f"linkscan {url}")
         self.term.info(t("working"))
 
         def done(d):
-            self.term.out(f"  {t('sc_final')}: {d['final']}", "dim")
-            if len(d["chain"]) > 1:
-                for i, u in enumerate(d["chain"]):
-                    self.term.out(f"    {i}. {u}", "dim")
+            if d.get("fetched"):
+                self.term.out(f"  {t('sc_final')}: {d['final']}", "dim")
+                if len(d["chain"]) > 1:
+                    for i, u in enumerate(d["chain"]):
+                        self.term.out(f"    {i}. {u}", "dim")
+            else:
+                self.term.out(f"  {t('sc_urlonly')}", "dim")
             if d["flags"]:
                 self.term.out("")
                 for f in d["flags"]:
@@ -1031,7 +1048,7 @@ class LinkScanPage(Page):
             verdict_fn = {"high": self.term.err, "med": self.term.warn,
                           "low": self.term.info, "clean": self.term.ok}[v]
             verdict_fn(f"==> {t('v_' + v)}")
-        self.bg(lambda: core.scan_link(url), done, self.scan_btn)
+        self.bg(lambda: core.scan_link(url, fetch=fetch), done, self.scan_btn)
 
 
 class TerminalPage(Page):
