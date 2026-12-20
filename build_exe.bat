@@ -6,15 +6,20 @@ cd /d "%~dp0"
 rem -----------------------------------------------------------------
 rem  Builds dist\Multitool.exe with the l53s icon and ffmpeg built in
 rem  so the Media module download / convert works out of the box.
-rem  Shows what will happen and asks before doing anything.
+rem  Fast rebuilds: packages and ffmpeg are reused, PyInstaller keeps
+rem  its cache. Run  build_exe.bat update  to refresh yt-dlp.
 rem -----------------------------------------------------------------
 
 where python >nul 2>nul
 if errorlevel 1 goto nopython
 
+set "DOUPD="
+if /i "%~1"=="update" set "DOUPD=1"
+
 set "MISSING="
 set "S_CTK=installed"
 set "S_PYI=installed"
+set "S_YTD=installed"
 
 python -c "import customtkinter" >nul 2>nul
 if not errorlevel 1 goto chk_pyi
@@ -22,10 +27,16 @@ set "MISSING=%MISSING% customtkinter"
 set "S_CTK=MISSING - will be installed"
 :chk_pyi
 python -c "import PyInstaller" >nul 2>nul
-if not errorlevel 1 goto chk_ffm
+if not errorlevel 1 goto chk_ytd
 set "MISSING=%MISSING% pyinstaller"
 set "S_PYI=MISSING - will be installed"
+:chk_ytd
+python -c "import yt_dlp" >nul 2>nul
+if not errorlevel 1 goto chk_ffm
+set "MISSING=%MISSING% yt-dlp"
+set "S_YTD=MISSING - will be installed"
 :chk_ffm
+if defined DOUPD set "S_YTD=installed - will be UPDATED to newest now"
 set "FFCACHE=%LOCALAPPDATA%\l53s\ffmpeg"
 set "S_FFM=will be downloaded once, then cached - later builds skip it"
 if exist "%FFCACHE%\ffmpeg.exe" if exist "%FFCACHE%\ffprobe.exe" set "S_FFM=cached - no download needed"
@@ -37,8 +48,9 @@ echo    l53s // MULTITOOL  -  build Multitool.exe
 echo  ================================================================
 echo.
 echo   What this script does:
-echo     1. installs needed Python packages and updates yt-dlp
-echo     2. downloads ffmpeg once if needed and builds it into the exe
+echo     1. installs any MISSING Python packages (nothing is re-downloaded
+echo        if it is already there - fast rebuilds)
+echo     2. reuses ffmpeg from the cache and builds it into the exe
 echo     3. packs Python and the tool into one file:  dist\Multitool.exe
 echo     4. copies a short help text next to it and opens the folder
 echo   Your source files are not changed. Nothing else on this PC is changed.
@@ -46,31 +58,24 @@ echo.
 echo   Python packages:
 echo.
 echo     customtkinter : draws the window and buttons
-echo                     https://pypi.org/project/customtkinter/
 echo                     status: %S_CTK%
 echo.
 echo     yt-dlp        : downloads media for the Media module
-echo                     https://pypi.org/project/yt-dlp/
-echo                     status: always updated to the newest version
-echo                     YouTube changes often, so the newest yt-dlp is needed.
+echo                     status: %S_YTD%
+echo                     Tip: run  build_exe.bat update  now and then to get
+echo                     the newest yt-dlp (YouTube changes often).
 echo.
 echo     pyinstaller   : packs Python and the tool into one .exe file
-echo                     https://pypi.org/project/pyinstaller/
 echo                     status: %S_PYI%
 echo.
 echo   ffmpeg          : merges video and audio for MP4 and makes MP3
-echo                     https://github.com/BtbN/FFmpeg-Builds  GPL build
 echo                     status: %S_FFM%
-echo                     It is built INTO Multitool.exe, so the single file
-echo                     just works - no separate install, nothing on PATH.
-echo                     Downloaded once and kept in %%LOCALAPPDATA%%\l53s,
-echo                     so rebuilding from a fresh unzip never downloads it again.
+echo                     Built INTO Multitool.exe - no separate install.
 echo.
-echo   Commands that will run after you confirm:
-if defined MISSING echo     python -m pip install --user%MISSING%
-echo     python -m pip install --user --upgrade yt-dlp
+echo   For a QUICK test without building, just run:  pythonw main.py
 echo.
-echo   "--user" = only for your Windows user, no admin rights needed.
+if defined MISSING echo   Will run:  python -m pip install --user%MISSING%
+if defined DOUPD echo   Will run:  python -m pip install --user --upgrade yt-dlp
 echo.
 
 :ask
@@ -79,11 +84,12 @@ if errorlevel 2 goto cancel
 
 if not defined MISSING goto ytdlp
 echo.
-echo  [*] Installing:%MISSING%
+echo  [*] Installing missing packages:%MISSING%
 python -m pip install --user --disable-pip-version-check%MISSING%
 if errorlevel 1 goto failed
 
 :ytdlp
+if not defined DOUPD goto ffmpeg
 echo.
 echo  [*] Updating yt-dlp to the newest version ...
 python -m pip install --user --disable-pip-version-check --upgrade yt-dlp
@@ -91,7 +97,6 @@ if errorlevel 1 echo  [!] yt-dlp update failed - no internet? Continuing with wh
 
 :ffmpeg
 if exist "ffmpeg.exe" if exist "ffprobe.exe" goto build
-rem 1) reuse a cached copy so a fresh unzip never has to download ffmpeg again
 if not exist "%FFCACHE%\ffmpeg.exe" goto ffdownload
 if not exist "%FFCACHE%\ffprobe.exe" goto ffdownload
 echo.
@@ -120,7 +125,6 @@ for /r "%FFDIR%" %%F in (ffprobe.exe) do copy /y "%%F" "ffprobe.exe" >nul
 del "%FFZIP%" 2>nul
 rmdir /s /q "%FFDIR%" 2>nul
 if not exist "ffmpeg.exe" goto fffail
-rem 2) save into the cache so later builds skip the download entirely
 if not exist "%FFCACHE%" mkdir "%FFCACHE%" >nul 2>nul
 copy /y "ffmpeg.exe"  "%FFCACHE%\ffmpeg.exe"  >nul 2>nul
 copy /y "ffprobe.exe" "%FFCACHE%\ffprobe.exe" >nul 2>nul
@@ -133,9 +137,9 @@ echo  [!] ffmpeg extract failed; building without it.
 set "FFARG="
 if exist "ffmpeg.exe" if exist "ffprobe.exe" set "FFARG=--add-binary ffmpeg.exe;. --add-binary ffprobe.exe;."
 echo.
-echo  [*] Building, this takes a minute or two ...
+echo  [*] Building ... (PyInstaller reuses its cache, so this is faster than before)
 echo.
-python -m PyInstaller --noconfirm --clean --onefile --windowed --name Multitool --icon icon.ico ^
+python -m PyInstaller --noconfirm --onefile --windowed --name Multitool --icon icon.ico ^
   --add-data "icon.ico;." --add-data "l53s_ui\blank.ico;l53s_ui" ^
   --collect-data customtkinter --collect-all yt_dlp %FFARG% main.py
 if errorlevel 1 goto failed
@@ -143,7 +147,6 @@ copy /y "assets\Pin to Start for quick access.txt" "dist\" >nul
 echo.
 echo  [+] Done:  %~dp0dist\Multitool.exe
 echo      Everything - Python, ffmpeg, the tool - is inside that one file.
-echo      The folder "build" and the file "Multitool.spec" are only build leftovers.
 echo.
 explorer /select,"%~dp0dist\Multitool.exe"
 pause

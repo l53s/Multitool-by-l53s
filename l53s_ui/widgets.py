@@ -1,4 +1,5 @@
 """Branded building blocks for l53s tool pages."""
+import re
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -45,13 +46,60 @@ class Terminal(ctk.CTkTextbox):
         for tag, color in (("prompt", C.muted), ("ok", C.accent), ("warn", C.warn), ("err", C.danger),
                            ("hl", C.accent), ("dim", C.muted)):
             self.tag_config(tag, foreground=color)
+        self._ansi_colors = {
+            "30": C.muted, "90": C.muted, "31": C.danger, "91": C.danger,
+            "32": C.accent, "92": C.accent, "33": C.warn, "93": C.warn,
+            "34": "#5aa9ff", "94": "#5aa9ff", "35": C.accent, "95": C.accent,
+            "36": "#3fd0c9", "96": "#3fd0c9", "37": C.text, "97": C.text,
+        }
+        for code, color in self._ansi_colors.items():
+            self.tag_config("ansi_" + code, foreground=color)
+        self._ansi_tag = None
+        self._ansi_buf = ""
         self.configure(state="disabled")
 
     def _put(self, text, tag=None):
+        if getattr(self, "_interactive", False):
+            # insert output just before the user's current input line, then move
+            # the input boundary past it, so whatever they are typing stays at the bottom
+            self.insert("input", text, tag)
+            self.mark_set("input", "input + %dc" % len(text))
+            self.see("end")
+            return
         self.configure(state="normal")
         self.insert("end", text, tag)
         self.see("end")
         self.configure(state="disabled")
+
+    def enable_input(self, on_submit):
+        """Turn this terminal into an interactive input area: the user can click
+        in and type/paste directly; Enter submits the current line(s) via
+        on_submit(text). Already-printed output stays read-only."""
+        self._on_submit = on_submit
+        self._interactive = True
+        self.configure(state="normal")
+        self.mark_set("input", "end-1c")
+        self.mark_gravity("input", "left")
+        self.bind("<Return>", self._in_return)
+        self.bind("<KeyPress>", self._in_guard)
+        self.bind("<BackSpace>", self._in_backspace)
+
+    def _in_return(self, _):
+        text = self.get("input", "end-1c")
+        self.insert("end", "\n")               # keep the typed command visible
+        self.mark_set("input", "end-1c")
+        self.see("end")
+        if getattr(self, "_on_submit", None):
+            self._on_submit(text)
+        return "break"
+
+    def _in_guard(self, _):
+        if self.compare("insert", "<", "input"):
+            self.mark_set("insert", "end")      # don't let typing edit old output
+
+    def _in_backspace(self, _):
+        if self.compare("insert", "<=", "input"):
+            return "break"                      # nothing to delete in the output region
 
     def run(self, command):
         """Clear and show a prompt line with the command."""
@@ -63,6 +111,74 @@ class Terminal(ctk.CTkTextbox):
 
     def out(self, text="", tag=None):
         self._put(text + "\n", tag)
+
+    def write(self, text, tag=None):
+        """Append raw text with no added newline — for streaming a live shell."""
+        self._put(text, tag)
+
+    def clear(self):
+        self.configure(state="normal")
+        self.delete("1.0", "end")
+        if getattr(self, "_interactive", False):
+            self.mark_set("input", "end-1c")
+        else:
+            self.configure(state="disabled")
+
+    def write_ansi(self, text):
+        """Append text that may contain ANSI escape codes: SGR colors become tags,
+        cursor/title/clear sequences are handled or dropped, partial escapes buffered."""
+        data = self._ansi_buf + text
+        self._ansi_buf = ""
+        i, n = 0, len(data)
+        while i < n:
+            j = data.find("\x1b", i)
+            if j == -1:
+                self._emit(data[i:])
+                break
+            if j > i:
+                self._emit(data[i:j])
+            rest = data[j:]
+            if len(rest) < 2:
+                self._ansi_buf = rest
+                return
+            if rest[1] == "[":                       # CSI
+                m = re.match(r"\x1b\[([0-9;?]*)([ -/]*[@-~])", rest)
+                if not m:
+                    if len(rest) < 32:
+                        self._ansi_buf = rest
+                        return
+                    i = j + 1
+                    continue
+                final = m.group(2)[-1]
+                if final == "m":
+                    self._apply_sgr(m.group(1))
+                elif final == "J":
+                    self.clear()
+                i = j + m.end()
+            elif rest[1] == "]":                     # OSC (window title etc.) -> drop
+                k = data.find("\x07", j)
+                if k == -1:
+                    if n - j < 256:
+                        self._ansi_buf = rest
+                        return
+                    i = j + 2
+                else:
+                    i = k + 1
+            else:
+                i = j + 2                            # other short escapes -> drop
+
+    def _emit(self, text):
+        if text:
+            self._put(text, self._ansi_tag)
+
+    def _apply_sgr(self, params):
+        for c in (params.split(";") if params else ["0"]):
+            if c in ("", "0"):
+                self._ansi_tag = None
+            elif c == "2":
+                self._ansi_tag = "dim"
+            elif c in self._ansi_colors:
+                self._ansi_tag = "ansi_" + c
 
     def ok(self, text):
         self.out(f"[+] {text}", "ok")
@@ -130,10 +246,24 @@ class Page(ctk.CTkFrame):
         head = ctk.CTkFrame(self, fg_color="transparent")
         head.pack(fill="x", pady=(0, 16))
         title = t(self.key).upper().replace(" ", "_")
-        ctk.CTkLabel(head, text=f"> {title}", text_color=C.accent, font=font(26, "bold")).pack(anchor="w")
+        trow = ctk.CTkFrame(head, fg_color="transparent")
+        trow.pack(fill="x")
+        ctk.CTkLabel(trow, text=f"> {title}", text_color=C.accent, font=font(26, "bold")).pack(side="left")
+        app = self.winfo_toplevel()
+        fav = self.key in getattr(app, "favorites", set())
+        self._fav_star = ctk.CTkButton(
+            trow, text=("★" if fav else "☆"), width=36, height=36, corner_radius=2,
+            fg_color="transparent", hover_color=C.tint, font=font(18),
+            text_color=(C.accent if fav else C.muted), command=self._toggle_fav)
+        self._fav_star.pack(side="right")
         ctk.CTkLabel(head, text=f"// {t('d_' + self.key)}", text_color=C.muted, font=font(13)).pack(anchor="w")
         ctk.CTkFrame(head, height=1, fg_color=C.line, corner_radius=0).pack(fill="x", pady=(10, 0))
         self.build()
+
+    def _toggle_fav(self):
+        app = self.winfo_toplevel()
+        if hasattr(app, "toggle_favorite"):
+            app.toggle_favorite(self.key)
 
     def build(self):
         pass

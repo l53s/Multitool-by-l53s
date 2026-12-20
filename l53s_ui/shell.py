@@ -119,6 +119,12 @@ class BrandApp(ctk.CTk):
         label(head, f"v{self.VERSION}  //  {len(self.PAGES)} modules", muted=True, size=11).pack(anchor="w", pady=(2, 0))
         ctk.CTkFrame(side, height=1, corner_radius=0, fg_color=C.line).pack(fill="x", padx=16, pady=(18, 8))
 
+        self.search_entry = ctk.CTkEntry(side, height=30, corner_radius=2, border_width=1,
+                                         border_color=C.line, fg_color=C.term, font=font(12),
+                                         placeholder_text=t("search_modules"))
+        self.search_entry.pack(fill="x", padx=16, pady=(0, 8))
+        self.search_entry.bind("<KeyRelease>", self._filter_nav)
+
         self.settings_btn = ctk.CTkButton(side, text=f"[ {t('settings').upper()} ]", command=self.show_settings,
                                           font=font(13, "bold"), height=34, corner_radius=2, border_width=1,
                                           fg_color=C.panel2, hover_color=C.tint, border_color=C.muted, text_color=C.text)
@@ -128,9 +134,13 @@ class BrandApp(ctk.CTk):
         nav.pack(fill="both", expand=True, padx=(6, 0))
         if not hasattr(self, "_collapsed"):
             self._collapsed = {}
+        self.favorites = set(brand.settings.get("favorites", []))
         self.buttons = [None] * len(self.PAGES)
         self._group_boxes = {}
         self._group_headers = {}
+        self._cat_members = {}
+        self._fav_buttons = {}
+        self._fav_header = self._fav_box = None
 
         # Grouped, collapsible nav when pages declare a `category`; flat list otherwise.
         grouped = any(getattr(pc, "category", None) for pc in self.PAGES)
@@ -142,6 +152,24 @@ class BrandApp(ctk.CTk):
                     members[cat] = []
                     order.append(cat)
                 members[cat].append(i)
+            self._cat_members = members
+
+            fav_indices = [i for i, pc in enumerate(self.PAGES) if pc.key in self.favorites]
+            if fav_indices:
+                fh = label(nav, f"★ {t('favorites').upper()}", color=C.accent, size=11, bold=True)
+                fh.pack(fill="x", padx=(12, 8), pady=(10, 2), anchor="w")
+                fbox = ctk.CTkFrame(nav, fg_color="transparent")
+                fbox.pack(fill="x", after=fh)
+                self._fav_header, self._fav_box = fh, fbox
+                for i in fav_indices:
+                    fb = ctk.CTkButton(fbox, text="", anchor="w", height=34, corner_radius=0, border_width=0,
+                                       fg_color="transparent", hover_color=C.tint, text_color=C.muted, font=font(13),
+                                       command=lambda i=i: self.show(i))
+                    fb.pack(fill="x", padx=(18, 8), pady=1)
+                    fb.name = t(self.PAGES[i].key).lower().replace(" ", "_")
+                    fb.configure(text=f"  {fb.name}")
+                    self._fav_buttons[i] = fb
+
             for cat in order:
                 header = ctk.CTkButton(nav, text="", anchor="w", height=26, corner_radius=0, border_width=0,
                                        fg_color="transparent", hover_color=C.tint, text_color=C.accent,
@@ -214,6 +242,47 @@ class BrandApp(ctk.CTk):
         self._collapsed[cat] = not self._collapsed.get(cat, False)
         self._set_group(cat)
 
+    def toggle_favorite(self, key):
+        """Star / unstar a module (called from the star in a page header); persists and rebuilds the nav."""
+        favs = set(brand.settings.get("favorites", []))
+        favs.discard(key) if key in favs else favs.add(key)
+        brand.settings["favorites"] = sorted(favs)
+        brand.save()
+        self.build(self.current)
+
+    def _filter_nav(self, *_):
+        """Filter the module list by the sidebar search box."""
+        q = self.search_entry.get().lower().strip() if hasattr(self, "search_entry") else ""
+        if not self._group_boxes:
+            for b in self.buttons:
+                if b is not None:
+                    b.pack_forget()
+            for b in self.buttons:
+                if b is not None and (not q or q in b.name):
+                    b.pack(fill="x", padx=(4, 8), pady=1)
+            return
+        for cat, box in self._group_boxes.items():
+            header, members = self._group_headers[cat], self._cat_members.get(cat, [])
+            if not q:
+                header.pack(fill="x", padx=(6, 8), pady=(10, 2))
+                for i in members:
+                    self.buttons[i].pack_forget()
+                for i in members:
+                    self.buttons[i].pack(fill="x", padx=(18, 8), pady=1)
+                self._set_group(cat)
+                continue
+            matches = [i for i in members if q in self.buttons[i].name]
+            if matches:
+                header.pack(fill="x", padx=(6, 8), pady=(10, 2))
+                box.pack(fill="x", after=header)
+                for i in members:
+                    self.buttons[i].pack_forget()
+                for i in matches:
+                    self.buttons[i].pack(fill="x", padx=(18, 8), pady=1)
+            else:
+                box.pack_forget()
+                header.pack_forget()
+
     def _deselect_current(self):
         """Un-highlight whatever is shown (a module page, settings or what's-new)."""
         if self.current == "settings":
@@ -228,6 +297,9 @@ class BrandApp(ctk.CTk):
             self.pages[self.current].place_forget()
             b = self.buttons[self.current]
             b.configure(fg_color="transparent", text_color=C.muted, text=f"  {b.name}")
+            fb = self._fav_buttons.get(self.current)
+            if fb is not None and fb.winfo_exists():
+                fb.configure(fg_color="transparent", text_color=C.muted, text=f"  {fb.name}")
 
     def show(self, i):
         cat = getattr(self.PAGES[i], "category", None)
@@ -243,6 +315,12 @@ class BrandApp(ctk.CTk):
         for j, other in enumerate(self.buttons):
             if j != i:
                 other.configure(text=f"  {other.name}")
+        fb = self._fav_buttons.get(i)
+        if fb is not None and fb.winfo_exists():
+            fb.configure(fg_color=C.tint, text_color=C.accent, text=f"▌ {fb.name}")
+        for j, ofb in self._fav_buttons.items():
+            if j != i and ofb.winfo_exists():
+                ofb.configure(fg_color="transparent", text_color=C.muted, text=f"  {ofb.name}")
         self.current = i
         self._animate_nav(b)
 
@@ -290,21 +368,57 @@ class BrandApp(ctk.CTk):
     def _render_whatsnew(self, parent):
         container = ctk.CTkFrame(parent, fg_color="transparent")
         head = ctk.CTkFrame(container, fg_color="transparent")
-        head.pack(fill="x", pady=(0, 16))
+        head.pack(fill="x", pady=(0, 14))
         label(head, f"> {t('whatsnew').upper()}", color=C.accent, size=22, bold=True).pack(anchor="w")
-        label(head, f"// {t('whatsnew_sub', self.VERSION)}", muted=True, size=12).pack(anchor="w", pady=(2, 0))
+        label(head, f"// {t('wn_sub2')}", muted=True, size=12).pack(anchor="w", pady=(2, 0))
         box = ScrollFrame(container, fg_color="transparent")
         box.pack(fill="both", expand=True)
-        card = ctk.CTkFrame(box, fg_color=C.panel, corner_radius=4, border_width=1, border_color=C.line)
-        card.pack(fill="x", pady=(0, 10))
-        for ln in t("whatsnew_body").split("\n"):
-            if not ln.strip():
-                continue
-            row = ctk.CTkFrame(card, fg_color="transparent")
-            row.pack(fill="x", padx=16, pady=5)
-            label(row, "▸", color=C.accent, size=14, bold=True).pack(side="left", anchor="n", padx=(0, 10))
-            label(row, ln, size=14, wraplength=760, justify="left", anchor="w").pack(side="left", anchor="w")
+        versions = [("v1.3", "cl_v13"), ("v1.2", "cl_v12"), ("v1.1", "cl_v11"), ("v1.0", "cl_v10")]
+        if not hasattr(self, "_wn_open"):
+            self._wn_open = {"v" + self.VERSION}      # only current version expanded by default
+        self._wn_sections = {}
+        for ver, key in versions:
+            cur = (ver == "v" + self.VERSION)
+            sec = ctk.CTkFrame(box, fg_color=C.panel, corner_radius=4, border_width=1, border_color=C.line)
+            sec.pack(fill="x", pady=(0, 8))
+            hdr = ctk.CTkButton(sec, text="", anchor="w", height=42, corner_radius=0, border_width=0,
+                                fg_color="transparent", hover_color=C.tint,
+                                text_color=C.accent if cur else C.text, font=font(15, "bold"),
+                                command=lambda v=ver: self._wn_toggle(v))
+            hdr.pack(fill="x")
+            body = ctk.CTkFrame(sec, fg_color="transparent")
+            for ln in t(key).split("\n"):
+                if not ln.strip():
+                    continue
+                row = ctk.CTkFrame(body, fg_color="transparent")
+                row.pack(fill="x", padx=18, pady=3)
+                if ln.lstrip().startswith("-"):
+                    label(row, "▸", color=C.accent, size=12, bold=True).pack(side="left", anchor="n", padx=(0, 8))
+                    label(row, ln.lstrip()[1:].strip(), size=13, color=C.muted,
+                          wraplength=720, justify="left", anchor="w").pack(side="left", anchor="w")
+                else:
+                    label(row, ln.strip(), size=14, color=C.text, bold=True,
+                          wraplength=740, justify="left", anchor="w").pack(side="left", anchor="w")
+            self._wn_sections[ver] = (hdr, body, cur)
+            self._wn_set(ver)
         return container
+
+    def _wn_set(self, ver):
+        hdr, body, cur = self._wn_sections[ver]
+        open_ = (ver in self._wn_open)
+        marker = f"  ({t('wn_current')})" if cur else ""
+        hdr.configure(text=f"  {'▾' if open_ else '▸'}  {ver}{marker}")
+        if open_:
+            body.pack(fill="x", pady=(0, 10))
+        else:
+            body.pack_forget()
+
+    def _wn_toggle(self, ver):
+        if ver in self._wn_open:
+            self._wn_open.discard(ver)
+        else:
+            self._wn_open.add(ver)
+        self._wn_set(ver)
 
     # ── settings view (in the content area, no separate window) ──
     def show_settings(self):

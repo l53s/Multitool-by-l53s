@@ -614,3 +614,333 @@ def do_update(exe_url):
         'del /f /q "%~f0"\r\n', encoding="utf-8")
     subprocess.Popen(["cmd", "/c", str(bat)], creationflags=0x08000000)
     return True
+
+
+# ── web lookups (v1.3) ──
+import urllib.parse  # noqa: E402
+import re  # noqa: E402
+from concurrent.futures import ThreadPoolExecutor, as_completed  # noqa: E402
+
+
+def ip_lookup(target):
+    """Look up public info for an IP or hostname via ip-api.com (no key, http)."""
+    target = (target or "").strip()
+    if not target:
+        raise ValueError("empty")
+    fields = ("status,message,query,country,regionName,city,zip,lat,lon,"
+              "timezone,isp,org,as,reverse,mobile,proxy,hosting")
+    url = "http://ip-api.com/json/" + urllib.parse.quote(target) + "?fields=" + fields
+    req = urllib.request.Request(url, headers={"User-Agent": "l53s-multitool"})
+    data = json.loads(urllib.request.urlopen(req, timeout=8).read().decode())
+    if data.get("status") != "success":
+        raise ValueError(data.get("message") or "lookup failed")
+    return data
+
+
+import base64  # noqa: E402
+
+_HOST_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def parse_proxies(text):
+    """Parse proxies out of pasted text or a file. Handles host:port, IP:port,
+    host:port:user:pass and user:pass@host:port, with an optional scheme prefix."""
+    out, seen = [], set()
+    for raw in re.split(r"[\s,;]+", (text or "").strip()):
+        if not raw:
+            continue
+        scheme = "http"
+        m = re.match(r"^(https?|socks5h?|socks4a?)://(.*)$", raw, re.I)
+        if m:
+            scheme, raw = m.group(1).lower(), m.group(2)
+        user = pw = None
+        if "@" in raw:
+            creds, _, raw = raw.rpartition("@")
+            if ":" in creds:
+                user, _, pw = creds.partition(":")
+            elif creds:
+                user = creds
+        parts = raw.split(":")
+        if len(parts) == 4 and user is None:           # host:port:user:pass
+            host, port, user, pw = parts
+        elif len(parts) >= 2:                           # host:port (extra parts ignored)
+            host, port = parts[0], parts[1]
+        else:
+            continue
+        if not host or not _HOST_RE.match(host) or not port.isdigit():
+            continue
+        p = int(port)
+        if not (0 < p < 65536):
+            continue
+        key = (host.lower(), p, user)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"host": host, "port": p, "user": user, "pass": pw, "scheme": scheme})
+    return out
+
+
+def check_proxy(px, timeout=6):
+    """Test one proxy by fetching our IP through it. Returns a result dict.
+    HTTP/HTTPS proxies (with or without auth) are supported; SOCKS is not."""
+    host, port = px["host"], px["port"]
+    scheme = (px.get("scheme") or "http").lower()
+    label = f"{host}:{port}"
+    if scheme.startswith("socks"):
+        return {"proxy": label, "ok": False, "err": "socks_unsupported"}
+    proxy_url = f"http://{host}:{port}"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+    opener.addheaders = [("User-Agent", "l53s-multitool")]
+    if px.get("user"):
+        tok = base64.b64encode(f"{px['user']}:{px.get('pass') or ''}".encode()).decode()
+        opener.addheaders.append(("Proxy-Authorization", "Basic " + tok))
+    t0 = time.time()
+    try:
+        ip = opener.open("http://api.ipify.org", timeout=timeout).read().decode().strip()
+        return {"proxy": label, "ok": True, "ms": int((time.time() - t0) * 1000), "ip": ip}
+    except Exception as e:
+        return {"proxy": label, "ok": False, "err": type(e).__name__}
+
+
+def check_proxies(proxies, timeout=6, workers=25, on_result=None):
+    """Check many proxies in parallel. Calls on_result(done, total, result) per proxy."""
+    results, total = [], len(proxies)
+    if not total:
+        return results
+    with ThreadPoolExecutor(max_workers=min(workers, total)) as ex:
+        futs = [ex.submit(check_proxy, px, timeout) for px in proxies]
+        for i, fut in enumerate(as_completed(futs), 1):
+            r = fut.result()
+            results.append(r)
+            if on_result:
+                on_result(i, total, r)
+    return results
+
+
+# ── phishing / scam link scanner (v1.3) ──
+import urllib.error  # noqa: E402
+
+_SHORTENERS = {"bit.ly", "tinyurl.com", "t.co", "goo.gl", "is.gd", "ow.ly", "buff.ly",
+               "rebrand.ly", "cutt.ly", "rb.gy", "shorturl.at", "tiny.cc"}
+_BRANDS = ("paypal", "amazon", "apple", "microsoft", "google", "netflix", "facebook",
+           "instagram", "whatsapp", "sparkasse", "dkb", "steam", "discord", "coinbase",
+           "binance", "ebay", "dhl", "telekom", "outlook", "office365")
+_BAD_TLDS = {"zip", "mov", "tk", "ml", "ga", "cf", "gq", "top", "xyz", "click", "work",
+             "country", "kim", "loan", "men", "gdn", "rest", "fit"}
+
+
+class _RedirectRecorder(urllib.request.HTTPRedirectHandler):
+    def __init__(self):
+        super().__init__()
+        self.hops = []
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self.hops.append(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _host_of(u):
+    try:
+        return (urllib.parse.urlsplit(u).hostname or "").lower()
+    except Exception:
+        return ""
+
+
+def scan_link(url):
+    """Follow a link's redirects and flag common phishing/scam traits. No data is submitted anywhere except the request to the link itself."""
+    url = (url or "").strip()
+    if not url:
+        raise ValueError("empty")
+    if "://" not in url:
+        url = "http://" + url
+    rec = _RedirectRecorder()
+    opener = urllib.request.build_opener(rec)
+    opener.addheaders = [("User-Agent", "Mozilla/5.0 (l53s-multitool link scan)")]
+    final, status, err = url, None, None
+    try:
+        resp = opener.open(url, timeout=10)
+        final, status = resp.geturl(), resp.getcode()
+        resp.close()
+    except urllib.error.HTTPError as e:
+        final, status = getattr(e, "url", url) or url, e.code
+    except Exception as e:
+        err = type(e).__name__
+    chain = [url] + list(rec.hops)
+    if final and final not in chain:
+        chain.append(final)
+    flags = _scan_flags(url, final or url, chain)
+    weight = {"high": 3, "med": 2, "low": 1}
+    score = sum(weight.get(f["sev"], 0) for f in flags)
+    if any(f["sev"] == "high" for f in flags):
+        verdict = "high"
+    elif score >= 3:
+        verdict = "med"
+    elif score >= 1:
+        verdict = "low"
+    else:
+        verdict = "clean"
+    return {"input": url, "final": final or url, "chain": chain,
+            "status": status, "err": err, "flags": flags, "verdict": verdict}
+
+
+def _scan_flags(url, final, chain):
+    flags = []
+
+    def add(sev, code, info=""):
+        flags.append({"sev": sev, "code": code, "info": info})
+
+    host = _host_of(final) or _host_of(url)
+    netloc = urllib.parse.urlsplit(url).netloc
+    if "@" in netloc:
+        add("high", "at")
+    if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", host):
+        add("high", "ip", host)
+    if "xn--" in host:
+        add("high", "puny", host)
+    if (final or "").startswith("http://"):
+        add("med", "http")
+    labels = host.split(".") if host else []
+    if len(labels) >= 5:
+        add("med", "subs", host)
+    if len(host) > 35:
+        add("low", "long", str(len(host)))
+    tld = labels[-1] if labels else ""
+    if tld in _BAD_TLDS:
+        add("med", "tld", "." + tld)
+    reg = ".".join(labels[-2:]) if len(labels) >= 2 else host
+    if reg in _SHORTENERS:
+        add("low", "short", reg)
+    sld = labels[-2] if len(labels) >= 2 else ""
+    for b in _BRANDS:
+        if b in host and b != sld:
+            add("med", "brand", b)
+            break
+    if len(chain) >= 5:
+        add("low", "redir", str(len(chain) - 1))
+    try:
+        port = urllib.parse.urlsplit(final).port
+        if port and port not in (80, 443):
+            add("low", "port", str(port))
+    except ValueError:
+        pass
+    return flags
+
+
+# ── simple terminal (v1.3) ──
+CREATE_NO_WINDOW = 0x08000000
+CREATE_NEW_CONSOLE = 0x00000010
+
+
+def run_shell(shell, command, timeout=60):
+    """Run a command in PowerShell or CMD and capture its output (no window). Non-elevated."""
+    if shell == "powershell":
+        args = ["powershell", "-NoProfile", "-NonInteractive", "-Command", command]
+    else:
+        args = ["cmd", "/c", command]
+    p = subprocess.run(args, capture_output=True, text=True, timeout=timeout,
+                       creationflags=CREATE_NO_WINDOW, encoding="utf-8", errors="replace")
+    return p.returncode, (p.stdout or "") + (p.stderr or "")
+
+
+def open_shell(shell, admin=False, command=None):
+    """Open an interactive PowerShell/CMD window, optionally elevated (UAC prompt)."""
+    if shell == "powershell":
+        exe = "powershell.exe"
+        params = "-NoExit"
+        if command:
+            params += " -Command " + command
+    else:
+        exe = "cmd.exe"
+        params = ("/k " + command) if command else ""
+    if admin:
+        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params or None, None, 1)
+        if int(rc) <= 32:
+            raise OSError("elevation was cancelled or failed")
+    else:
+        subprocess.Popen(exe + ((" " + params) if params else ""), creationflags=CREATE_NEW_CONSOLE)
+
+
+# ── interactive embedded terminal session (v1.3) ──
+import threading as _threading  # noqa: E402
+
+
+class ShellSession:
+    """A persistent PowerShell/CMD process with piped I/O. Output streams back
+    through on_output(text) (called from a reader thread). State (cwd, env,
+    variables) persists across commands within the session."""
+
+    def __init__(self, shell="cmd", on_output=None):
+        self.on_output = on_output
+        self.alive = True
+        if shell == "powershell":
+            args = ["powershell", "-NoLogo", "-NoProfile", "-NoExit", "-Command", "-"]
+            init = ("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+                    "try{$PSStyle.OutputRendering='PlainText'}catch{}\r\n")
+        else:
+            args = ["cmd.exe"]
+            init = "chcp 65001>nul\r\n"
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"            # Python children emit UTF-8 instead of cp1252
+        env["PYTHONIOENCODING"] = "utf-8"  # so tools printing box-drawing/emoji don't crash
+        self.proc = subprocess.Popen(
+            args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            bufsize=0, creationflags=CREATE_NO_WINDOW, env=env)
+        self._reader = _threading.Thread(target=self._read_loop, daemon=True)
+        self._reader.start()
+        if init:
+            self.send_raw(init)
+
+    def _read_loop(self):
+        try:
+            while True:
+                data = self.proc.stdout.read(4096)
+                if not data:
+                    break
+                if self.on_output:
+                    self.on_output(data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", ""))
+        except Exception:
+            pass
+        finally:
+            self.alive = False
+
+    def send(self, command):
+        self.send_raw(command + "\r\n")
+
+    def send_raw(self, text):
+        try:
+            self.proc.stdin.write(text.encode("utf-8", "replace"))
+            self.proc.stdin.flush()
+        except Exception:
+            pass
+
+    def close(self):
+        self.alive = False
+        for step in (lambda: self.proc.stdin.close(), self.proc.terminate, self.proc.kill):
+            try:
+                step()
+            except Exception:
+                pass
+
+
+# ── admin / elevation (v1.3) ──
+def is_admin():
+    """True if this process is running with Administrator rights."""
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def relaunch_as_admin():
+    """Relaunch the whole app elevated (UAC). Raises if the user cancels.
+    The caller should close the current instance afterwards."""
+    import sys
+    if getattr(sys, "frozen", False):
+        exe, params = sys.executable, ""
+    else:
+        exe = sys.executable
+        params = '"' + os.path.abspath(sys.argv[0]) + '"'
+    rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params or None,
+                                             os.path.dirname(os.path.abspath(sys.argv[0])) or None, 1)
+    if int(rc) <= 32:
+        raise OSError("elevation was cancelled or failed")

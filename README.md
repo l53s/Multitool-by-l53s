@@ -15,12 +15,12 @@
      ╚═╝     ╚═╝ ╚═════╝ ╚══════╝╚═╝   ╚═╝   ╚═╝    ╚═════╝  ╚═════╝ ╚══════╝
 ```
 
-**11 tools. 1 window. Zero bloat.**
+**15 tools. 1 window. Zero bloat.**
 *An easy-to-use toolbox for Windows.*
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-b26bff?style=for-the-badge&logo=windows&logoColor=white)
 ![Python](https://img.shields.io/badge/python-3.9%2B-b26bff?style=for-the-badge&logo=python&logoColor=white)
-![Version](https://img.shields.io/badge/version-1.2-b26bff?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-1.3-b26bff?style=for-the-badge)
 ![License](https://img.shields.io/badge/license-MIT-b26bff?style=for-the-badge)
 
 [**⬇ Download**](../../releases/latest) · [Features](#-features) · [Get started](#-get-started) · [Safety](#-safe-by-design)
@@ -41,15 +41,16 @@
 l53s@multitool:~$ ./multitool --help
 [*] one window for the small things you do on your PC every day
 [*] find duplicates, sort downloads, check hashes, test your network
+[*] a real terminal, an IP lookup, a proxy checker and a phishing-link scanner
 [*] download music & video, convert files, save folders you use often
 [*] back up your notes and settings and carry them to the next version
-[*] update yourself with one click — right from the app
+[*] pin favorites, search modules, update yourself — right from the app
 [+] runs fully local · no account · no telemetry · no ads
 ```
 
 ## ▌ Features
 
-The sidebar groups the 11 modules into **System · Files · Media · Network** — each group collapses with a click.
+The sidebar groups the 15 modules into **System · Files · Media · Network** — each group collapses with a click. **Pin any module to a Favorites bar** at the top, and **search modules** by name to jump straight to one.
 
 **System**
 
@@ -58,35 +59,39 @@ The sidebar groups the 11 modules into **System · Files · Media · Network** �
 | `01` | **System info** | Live **CPU + RAM usage**, **GPU + driver status**, **temperatures**, drives and uptime, with bars that turn yellow and red when it gets full |
 | `02` | **Cleanup** | Removes empty folders and temp files older than 24 h |
 | `03` | **Backup** | Saves your notes and settings to a `.zip` and restores them later — so everything carries over to the next version |
+| `04` | **Terminal** | A **real terminal inside the app** — pick **PowerShell** or **CMD**, run commands and see the output live (ANSI colors, full UTF-8). Save multi-command **shortcuts** you can edit, type or paste **directly** in the terminal, and optionally run **as Administrator** |
 
 **Files**
 
 | | Module | What it does |
 |:---:|---|---|
-| `04` | **Notes** | Save folders and files with a name and a note, open them in Explorer with one click |
-| `05` | **Sort folder** | Sorts your messy Downloads into Images, Videos, Documents … with a preview first |
-| `06` | **Duplicates** | Finds identical files by content and moves the copies you pick to the Recycle Bin |
-| `07` | **Largest files** | Shows what eats your disk space, top 10 to 100 |
-| `08` | **Checksum** | MD5 / SHA1 / SHA256, paste an expected hash and see instantly if it matches |
+| `05` | **Notes** | Save folders and files with a name and a note, open them in Explorer with one click |
+| `06` | **Sort folder** | Sorts your messy Downloads into Images, Videos, Documents … with a preview first |
+| `07` | **Duplicates** | Finds identical files by content and moves the copies you pick to the Recycle Bin |
+| `08` | **Largest files** | Shows what eats your disk space, top 10 to 100 |
+| `09` | **Checksum** | MD5 / SHA1 / SHA256, paste an expected hash and see instantly if it matches |
 
 **Media**
 
 | | Module | What it does |
 |:---:|---|---|
-| `09` | **Download** | Paste a YouTube (and more) link → **MP3** (128–320 kbps) or **MP4** (up to **4K**), with optional browser login for age-restricted videos |
-| `10` | **Convert** | Turns local video/audio files into MP3 at the bitrate you choose |
+| `10` | **Download** | Paste a YouTube (and more) link → **MP3** (128–320 kbps) or **MP4** (up to **4K**), with optional browser login for age-restricted videos |
+| `11` | **Convert** | Turns local video/audio files into MP3 at the bitrate you choose |
 
 **Network**
 
 | | Module | What it does |
 |:---:|---|---|
-| `11` | **Network** | Local and public IP, ping, port check and a download speed test |
+| `12` | **Network** | Local and public IP, ping, port check and a download speed test |
+| `13` | **IP lookup** | Enter an IP or host and pull everything public about it — location, ISP, ASN, timezone, reverse DNS and proxy/hosting flags |
+| `14` | **Proxy checker** | Paste a list or load a file and test every proxy at once — handles `host:port` and `user:pass@host:port`, and shows which ones are **alive** (with latency) and which are **dead** |
+| `15` | **Link scanner** | Check a suspicious link for phishing/scam traits **before you open it** — follows the redirect chain and flags look-alike brand names, raw IPs, punycode, missing HTTPS, odd TLDs, shorteners and more, then gives a clear verdict |
 
 **Stay up to date:** the **Update** button checks GitHub for the newest release and, when one is ready, updates the app with **one click** — plus a small banner on start when an update is waiting.
 
-**What's new, in-app:** the 🔔 bell next to the title opens a clean list of everything that changed **in the version you're running**.
+**What's new, in-app:** the 🔔 bell next to the title opens the full version history as **collapsible tabs** — the version you're running is open by default, and you can expand any older version to read what changed.
 
-**Make it yours:** 4 languages (English · Deutsch · Español · Français) · **13 color schemes** · **light & dark mode** · monospace fonts · size 85–120 % · matrix boot animation · smooth menu animations · settings right in the menu · optional **start with Windows**.
+**Make it yours:** 4 languages (English · Deutsch · Español · Français) · **13 color schemes** · **light & dark mode** · monospace fonts · size 85–120 % · **favorites bar** · **module search** · matrix boot animation · smooth menu animations · settings right in the menu · optional **start with Windows**.
 
 ---
 
@@ -94,12 +99,20 @@ The sidebar groups the 11 modules into **System · Files · Media · Network** �
 
 <table>
   <tr>
+    <td align="center"><img src="screenshots/terminal.png" alt="Terminal"><br><sub><b>Terminal</b> — real PowerShell/CMD, shortcuts, admin</sub></td>
+    <td align="center"><img src="screenshots/linkscan.png" alt="Link scanner"><br><sub><b>Link scanner</b> — phishing check with a verdict</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="screenshots/proxychecker.png" alt="Proxy checker"><br><sub><b>Proxy checker</b> — alive vs dead, with latency</sub></td>
+    <td align="center"><img src="screenshots/iplookup.png" alt="IP lookup"><br><sub><b>IP lookup</b> — location, ISP, ASN, flags</sub></td>
+  </tr>
+  <tr>
     <td align="center"><img src="screenshots/system.png" alt="System info"><br><sub><b>System info</b> — CPU/RAM usage, GPU + driver, temps</sub></td>
     <td align="center"><img src="screenshots/download.png" alt="Media download"><br><sub><b>Download</b> — MP3 / MP4 up to 4K</sub></td>
   </tr>
   <tr>
     <td align="center"><img src="screenshots/settings.png" alt="Settings"><br><sub><b>Settings</b> — in the menu, 13 schemes & light mode</sub></td>
-    <td align="center"><img src="screenshots/whatsnew.png" alt="What's new"><br><sub><b>What's new</b> — the 🔔 bell shows this version's changes</sub></td>
+    <td align="center"><img src="screenshots/whatsnew.png" alt="What's new"><br><sub><b>What's new</b> — the 🔔 bell, all versions in tabs</sub></td>
   </tr>
   <tr>
     <td align="center"><img src="screenshots/convert.png" alt="Convert to MP3"><br><sub><b>Convert</b> — video/audio → MP3</sub></td>
@@ -132,8 +145,10 @@ The sidebar groups the 11 modules into **System · Files · Media · Network** �
 [+]  Done. Multitool.exe opens in the dist folder
 ```
 
-`build_exe.bat` sets everything up for you: it installs what the tool needs, updates **yt-dlp** to the newest version, downloads **ffmpeg** once (and caches it for next time) and builds it straight into `Multitool.exe`, then opens the folder. The Media module works out of the box — nothing is installed system-wide and nothing is added to your PATH.
+`build_exe.bat` sets everything up for you: it installs what the tool needs, grabs **yt-dlp** and downloads **ffmpeg** once (and caches both for next time) and builds it straight into `Multitool.exe`, then opens the folder. The Media module works out of the box — nothing is installed system-wide and nothing is added to your PATH.
 After that just double-click `Multitool.exe`, or right-click it → **Pin to Start** so you never have to open the folder again. From then on the app can update itself with one click.
+
+> 💡 **Tip:** just testing changes? Run `pythonw main.py` for an instant start — no build needed. And `build_exe.bat update` forces the newest yt-dlp/ffmpeg when you actually want to refresh them.
 
 <details>
 <summary><b>Run from source without building</b></summary>
@@ -153,12 +168,13 @@ For the Media module you also need `ffmpeg` on your PATH (or next to the script)
 | | |
 |---|---|
 | 🔒 **Local only** | No account, no telemetry, no ads, no background services. Updating is optional and only runs when you press the button |
-| 🌐 **Internet on click only** | The app goes online only when you press a button: **Network** (`api.ipify.org`, `speed.cloudflare.com`, fallbacks `proof.ovh.net` / `speedtest.tele2.net`), **Media download** (yt-dlp fetches the link you paste) and **Update** (checks GitHub's latest release and, if you confirm, downloads the new version) |
+| 🌐 **Internet on click only** | The app goes online only when you press a button: **Network** (`api.ipify.org`, `speed.cloudflare.com`, fallbacks `proof.ovh.net` / `speedtest.tele2.net`), **IP lookup** (`ip-api.com`), **Proxy checker** (tests the proxies you paste), **Link scanner** (follows the link's redirects), **Media download** (yt-dlp fetches the link you paste) and **Update** (checks GitHub's latest release and, if you confirm, downloads the new version) |
+| 🖥️ **Terminal is yours** | The in-app terminal runs only the commands **you** type; Administrator mode is off until you turn it on and confirm the Windows prompt |
 | ✋ **Asks first** | `build_exe.bat` shows exactly what it installs and downloads and waits for **Y**. Files are only moved or deleted after a confirmation |
 | ♻️ **Recycle Bin** | Duplicates go to the Recycle Bin, and you can't select every copy of a file |
 | 💾 **Backup** | Export your notes and settings to a `.zip` and restore them in a new version. Restore only reads the tool's own data files — manipulated archive paths are ignored |
 | ⚙️ **Optional autostart** | Off by default. Turn it on in Settings to launch with Windows; turn it back off any time |
-| 📁 **Your data** | Settings, notes and everything else live in `%APPDATA%\l53s\`. Delete the folder (or use **Uninstall** in Settings) to reset everything |
+| 📁 **Your data** | Settings, notes, favorites and shortcuts live in `%APPDATA%\l53s\`. A backup zips that folder and an update keeps it untouched, so everything carries over. Delete the folder (or use **Uninstall** in Settings) to reset everything |
 
 ---
 
@@ -167,7 +183,7 @@ For the Media module you also need `ffmpeg` on your PATH (or next to the script)
 ```
 build_exe.bat      one-click setup and build (asks before doing anything)
 main.py            starts the app
-pages.py           the 11 modules
+pages.py           the 15 modules
 core.py            the actual work: files, network, system, backup, updates
 media.py           media download (yt-dlp) and conversion (ffmpeg)
 strings.py         all texts in 4 languages

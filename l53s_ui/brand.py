@@ -36,7 +36,8 @@ SCHEMES = {
 }
 FONTS = ["Consolas", "Cascadia Mono", "Cascadia Code", "Lucida Console", "Courier New", "DejaVu Sans Mono"]
 SCALE_MIN, SCALE_MAX = 85, 120
-DEFAULTS = {"scheme": "purple", "font": "Consolas", "scale": 100, "boot": True, "mode": "dark"}
+DEFAULTS = {"scheme": "purple", "font": "Consolas", "scale": 100, "boot": True, "mode": "dark",
+            "favorites": [], "shortcuts": []}
 
 settings = dict(DEFAULTS)
 
@@ -118,6 +119,16 @@ def load():
         settings["boot"] = data["boot"]
     if data.get("mode") in ("dark", "light"):
         settings["mode"] = data["mode"]
+    if isinstance(data.get("favorites"), list):
+        settings["favorites"] = [k for k in data["favorites"] if isinstance(k, str)]
+    if isinstance(data.get("shortcuts"), list):
+        clean = []
+        for sc in data["shortcuts"]:
+            if isinstance(sc, dict) and isinstance(sc.get("name"), str) and isinstance(sc.get("commands"), list):
+                cmds = [c for c in sc["commands"] if isinstance(c, str)]
+                if sc["name"].strip() and cmds:
+                    clean.append({"name": sc["name"], "commands": cmds})
+        settings["shortcuts"] = clean
 
 
 def save():

@@ -9,6 +9,7 @@ import core
 import media
 from core import human
 from l53s_ui import Page, Meter, ScrollFrame, button, label, section, font, t
+from l53s_ui import brand
 from l53s_ui.brand import C
 
 
@@ -886,5 +887,365 @@ class BackupPage(Page):
         self.bg(work, done, self.load_btn)
 
 
-PAGES = [SystemPage, CleanupPage, BackupPage, NotesPage, SortPage, DuplicatesPage,
-         BiggestPage, HashPage, DownloadPage, ConvertPage, NetworkPage]
+class IPLookupPage(Page):
+    key = "iplookup"
+    category = "network"
+
+    def build(self):
+        p = self.panel()
+        r = self.row(p, (14, 14))
+        label(r, "IP>", color=C.accent, bold=True, width=60, anchor="w").pack(side="left")
+        self.ip_entry = ctk.CTkEntry(r, height=36, width=280)
+        self.ip_entry.pack(side="left", padx=(0, 10))
+        self.ip_entry.bind("<Return>", lambda e: self.lookup())
+        self.look_btn = button(r, t("lookup"), self.lookup, width=150)
+        self.look_btn.pack(side="left")
+        self.term = self.terminal()
+
+    def lookup(self):
+        target = self.ip_entry.get().strip()
+        if not target:
+            return messagebox.showerror("l53s", t("invalid"))
+        self.term.run(f"iplookup {target}")
+        self.term.info(t("working"))
+
+        def done(d):
+            self.term.ok(d.get("query", target))
+            loc = ", ".join(x for x in (d.get("city"), d.get("regionName"), d.get("country")) if x)
+            if d.get("zip"):
+                loc = f"{loc}  {d['zip']}"
+            rows = [
+                (t("f_loc"), loc),
+                (t("f_coords"), f"{d.get('lat')}, {d.get('lon')}" if d.get("lat") is not None else ""),
+                (t("f_tz"), d.get("timezone", "")),
+                (t("f_isp"), d.get("isp", "")),
+                (t("f_org"), d.get("org", "")),
+                (t("f_asn"), d.get("as", "")),
+                (t("f_rdns"), d.get("reverse", "")),
+            ]
+            for name, val in rows:
+                if val:
+                    self.term.out(f"  {name:<10} {val}", "dim")
+            flags = []
+            if d.get("proxy"):
+                flags.append(t("flag_proxy"))
+            if d.get("hosting"):
+                flags.append(t("flag_host"))
+            if d.get("mobile"):
+                flags.append(t("flag_mobile"))
+            if flags:
+                self.term.warn(f"  {t('f_flags')}: " + ", ".join(flags))
+        self.bg(lambda: core.ip_lookup(target), done, self.look_btn)
+
+
+class ProxyCheckPage(Page):
+    key = "proxychk"
+    category = "network"
+
+    def build(self):
+        p = self.panel()
+        r = self.row(p, (12, 6))
+        self.load_btn = button(r, t("p_loadfile"), self.load_file, kind="ghost", width=150)
+        self.load_btn.pack(side="left")
+        self.check_btn = button(r, t("p_check"), self.check, width=130)
+        self.check_btn.pack(side="left", padx=10)
+        box = self.row(p, (0, 4))
+        self.text = ctk.CTkTextbox(box, height=150, font=font(13), fg_color=C.term,
+                                   border_width=1, border_color=C.line)
+        self.text.pack(fill="x")
+        label(self.row(p, (0, 12)), f"// {t('p_paste')}", muted=True, size=12).pack(side="left")
+        self.term = self.terminal()
+
+    def load_file(self):
+        path = filedialog.askopenfilename(
+            filetypes=[("Text", "*.txt *.csv *.log"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            content = Path(path).read_text(encoding="utf-8", errors="ignore")
+        except Exception as e:
+            return messagebox.showerror("l53s", t("error", e))
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", content)
+
+    def check(self):
+        proxies = core.parse_proxies(self.text.get("1.0", "end"))
+        if not proxies:
+            return messagebox.showwarning("l53s", t("p_none"))
+        self.term.run("proxycheck")
+        self.term.info(t("p_found", len(proxies)))
+        self.term.info(t("p_checking", len(proxies)))
+
+        def done(res):
+            alive = sorted((r for r in res if r["ok"]), key=lambda r: r["ms"])
+            dead = [r for r in res if not r["ok"]]
+            if alive:
+                self.term.info(t("p_alive_h", len(alive)))
+                for r in alive:
+                    self.term.ok(f"  + {r['proxy']:<30} {r['ms']} ms  {r.get('ip', '')}")
+            if dead:
+                self.term.info(t("p_dead_h", len(dead)))
+                for r in dead:
+                    self.term.out(f"  x {r['proxy']:<30} {r.get('err', '')}", "dim")
+            self.term.out("")
+            self.term.ok(t("p_summary", len(alive), len(dead), len(res)))
+        self.bg(lambda: core.check_proxies(proxies), done, self.check_btn, self.load_btn)
+
+
+class LinkScanPage(Page):
+    key = "linkscan"
+    category = "network"
+
+    def build(self):
+        p = self.panel()
+        r = self.row(p, (14, 14))
+        label(r, "URL>", color=C.accent, bold=True, width=60, anchor="w").pack(side="left")
+        self.url_entry = ctk.CTkEntry(r, height=36, width=380)
+        self.url_entry.pack(side="left", padx=(0, 10))
+        self.url_entry.bind("<Return>", lambda e: self.scan())
+        self.scan_btn = button(r, t("scan"), self.scan, width=130)
+        self.scan_btn.pack(side="left")
+        self.term = self.terminal()
+
+    def scan(self):
+        url = self.url_entry.get().strip()
+        if not url:
+            return messagebox.showerror("l53s", t("invalid"))
+        self.term.run(f"linkscan {url}")
+        self.term.info(t("working"))
+
+        def done(d):
+            self.term.out(f"  {t('sc_final')}: {d['final']}", "dim")
+            if len(d["chain"]) > 1:
+                for i, u in enumerate(d["chain"]):
+                    self.term.out(f"    {i}. {u}", "dim")
+            if d["flags"]:
+                self.term.out("")
+                for f in d["flags"]:
+                    msg = t("sc_" + f["code"], f["info"]) if f["info"] else t("sc_" + f["code"])
+                    line = f"  [{f['sev']}] {msg}"
+                    (self.term.err if f["sev"] == "high" else
+                     self.term.warn if f["sev"] == "med" else self.term.out)(line)
+            self.term.out("")
+            v = d["verdict"]
+            verdict_fn = {"high": self.term.err, "med": self.term.warn,
+                          "low": self.term.info, "clean": self.term.ok}[v]
+            verdict_fn(f"==> {t('v_' + v)}")
+        self.bg(lambda: core.scan_link(url), done, self.scan_btn)
+
+
+class TerminalPage(Page):
+    key = "terminal"
+    category = "system"
+
+    def build(self):
+        self.session = None
+        self._hist, self._hix = [], 0
+        top = self.panel()
+        r = self.row(top, (12, 10))
+        self.shell_sel = ctk.CTkSegmentedButton(r, values=[t("trm_ps"), t("trm_cmd")],
+                                                command=lambda *_: self._restart())
+        self.shell_sel.set(t("trm_cmd"))
+        self.shell_sel.pack(side="left")
+        self.admin_sw = ctk.CTkSwitch(r, text=t("trm_admin"), command=self._toggle_admin,
+                                      font=font(13), progress_color=C.accent)
+        self.admin_sw.pack(side="left", padx=16)
+        if core.is_admin():
+            self.admin_sw.select()
+            self.admin_sw.configure(state="disabled")
+        button(r, t("trm_restart"), self._restart, kind="ghost", width=130).pack(side="left", padx=10)
+        button(r, t("trm_clear"), lambda: self.term.clear(), kind="ghost", width=110).pack(side="left")
+        # shortcuts bar: saved multi-command macros, one click runs them all in order
+        self._shortcuts = [dict(name=sc["name"], commands=list(sc["commands"]))
+                           for sc in brand.settings.get("shortcuts", [])]
+        self._sc_bar = ctk.CTkScrollableFrame(self, orientation="horizontal", height=52, fg_color="transparent")
+        self._sc_bar.pack(fill="x", pady=(0, 6))
+        self._render_shortcuts()
+        # input row pinned to the bottom, terminal fills the space above it
+        inp = ctk.CTkFrame(self, fg_color="transparent")
+        inp.pack(side="bottom", fill="x", pady=(10, 0))
+        label(inp, ">", color=C.accent, bold=True, width=22, anchor="w").pack(side="left")
+        self.cmd = ctk.CTkEntry(inp, height=38, placeholder_text=t("trm_cmd_ph"))
+        self.cmd.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        self.cmd.bind("<Return>", lambda e: self._send())
+        self.cmd.bind("<Up>", self._hist_up)
+        self.cmd.bind("<Down>", self._hist_down)
+        button(inp, t("trm_send"), self._send, width=120).pack(side="left")
+        self.term = self.terminal()
+        self.term.enable_input(self._submit_from_terminal)
+        self._restart()
+        self.cmd.focus_set()
+
+    def _shell(self):
+        return "powershell" if self.shell_sel.get() == t("trm_ps") else "cmd"
+
+    def _toggle_admin(self):
+        if core.is_admin():
+            self.admin_sw.select()
+            return
+        if not self.admin_sw.get():
+            return
+        if messagebox.askyesno("l53s", t("trm_admin_q")):
+            try:
+                core.relaunch_as_admin()
+                top = self.winfo_toplevel()
+                top.after(200, top.destroy)
+            except Exception as e:
+                self.admin_sw.deselect()
+                self.term.err(t("error", e))
+        else:
+            self.admin_sw.deselect()
+
+    def _restart(self):
+        if getattr(self, "session", None):
+            try:
+                self.session.close()
+            except Exception:
+                pass
+        self.term.clear()
+        shell = self._shell()
+        adm = "  (Administrator)" if core.is_admin() else ""
+        self.term.write(f"[ {shell}{adm} ]\n", "dim")
+        try:
+            self.session = core.ShellSession(shell, on_output=self._on_output)
+        except Exception as e:
+            self.session = None
+            self.term.err(t("error", e))
+
+    def _on_output(self, text):
+        try:
+            self.after(0, lambda t=text: self.term.write_ansi(t) if self.term.winfo_exists() else None)
+        except Exception:
+            pass
+
+    def _run_command(self, command, echo=True):
+        if not self.session or not self.session.alive:
+            self._restart()
+        if command.strip():
+            self._hist.append(command)
+        self._hix = len(self._hist)
+        if echo:
+            self.term.write(command + "\n", "hl")   # show it after the prompt
+        if self.session:
+            for line in command.split("\n"):
+                self.session.send(line)
+
+    def _send(self):
+        self._run_command(self.cmd.get(), echo=True)
+        self.cmd.delete(0, "end")
+
+    def _submit_from_terminal(self, text):
+        # text is already visible in the terminal (typed/pasted there), so don't echo
+        self._run_command(text, echo=False)
+
+    def _hist_up(self, _):
+        if self._hist:
+            self._hix = max(0, self._hix - 1)
+            self.cmd.delete(0, "end")
+            self.cmd.insert(0, self._hist[self._hix])
+        return "break"
+
+    def _hist_down(self, _):
+        if not self._hist:
+            return "break"
+        self._hix = min(len(self._hist), self._hix + 1)
+        self.cmd.delete(0, "end")
+        if self._hix < len(self._hist):
+            self.cmd.insert(0, self._hist[self._hix])
+        return "break"
+
+    # ── shortcuts (saved multi-command macros) ──
+    def _render_shortcuts(self):
+        for w in self._sc_bar.winfo_children():
+            w.destroy()
+        label(self._sc_bar, f"{t('sk_label')}:", muted=True, size=12).pack(side="left", padx=(2, 8))
+        for idx, sc in enumerate(self._shortcuts):
+            b = button(self._sc_bar, f"▶ {sc['name']}", lambda i=idx: self._run_shortcut(i),
+                       kind="ghost", height=32)
+            b.pack(side="left", padx=4)
+            b.bind("<Button-3>", lambda e, i=idx: self._sc_menu(e, i))
+        button(self._sc_bar, "+", self._shortcut_dialog, height=32, width=42).pack(side="left", padx=(8, 2))
+        if self._shortcuts:
+            label(self._sc_bar, f"// {t('sk_hint')}", muted=True, size=11).pack(side="left", padx=(10, 2))
+
+    def _save_shortcuts(self):
+        brand.settings["shortcuts"] = [dict(name=sc["name"], commands=list(sc["commands"]))
+                                       for sc in self._shortcuts]
+        brand.save()
+
+    def _run_shortcut(self, i):
+        sc = self._shortcuts[i]
+        if not self.session or not self.session.alive:
+            self._restart()
+        self.term.write(f"\n[ {sc['name']} ]\n", "ok")
+        for n, cmd in enumerate(sc["commands"], 1):
+            self.term.write(f"{n}. {cmd}\n", "dim")
+            if self.session:
+                self.session.send(cmd)
+
+    def _delete_shortcut(self, i):
+        sc = self._shortcuts[i]
+        if messagebox.askyesno("l53s", t("sk_del_q", sc["name"])):
+            del self._shortcuts[i]
+            self._save_shortcuts()
+            self._render_shortcuts()
+
+    def _sc_menu(self, e, i):
+        m = tk.Menu(self, tearoff=0)
+        m.add_command(label=t("sk_edit"), command=lambda: self._shortcut_dialog(i))
+        m.add_command(label=t("sk_delete"), command=lambda: self._delete_shortcut(i))
+        try:
+            m.tk_popup(e.x_root, e.y_root)
+        finally:
+            m.grab_release()
+
+    def _shortcut_dialog(self, index=None):
+        editing = isinstance(index, int)
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("l53s")
+        dlg.geometry("560x440")
+        dlg.transient(self.winfo_toplevel())
+        dlg.after(20, dlg.grab_set)
+        label(dlg, t("sk_edit_title") if editing else t("sk_title"),
+              color=C.accent, size=18, bold=True).pack(anchor="w", padx=20, pady=(18, 10))
+        name = ctk.CTkEntry(dlg, height=36, placeholder_text=t("sk_name"))
+        name.pack(fill="x", padx=20)
+        label(dlg, f"// {t('sk_cmds')}", muted=True, size=12).pack(anchor="w", padx=20, pady=(12, 4))
+        box = ctk.CTkTextbox(dlg, height=200, font=font(13))
+        box.pack(fill="both", expand=True, padx=20)
+        if editing:
+            sc = self._shortcuts[index]
+            name.insert(0, sc["name"])
+            box.insert("1.0", "\n".join(sc["commands"]))
+        btns = ctk.CTkFrame(dlg, fg_color="transparent")
+        btns.pack(fill="x", padx=20, pady=16)
+        button(btns, t("sk_cancel"), dlg.destroy, kind="ghost", width=120).pack(side="right", padx=(8, 0))
+
+        def save():
+            nm = name.get().strip()
+            cmds = [ln for ln in box.get("1.0", "end").splitlines() if ln.strip()]
+            if not nm or not cmds:
+                return messagebox.showwarning("l53s", t("sk_req"), parent=dlg)
+            entry = {"name": nm, "commands": cmds}
+            if editing:
+                self._shortcuts[index] = entry
+            else:
+                self._shortcuts.append(entry)
+            self._save_shortcuts()
+            self._render_shortcuts()
+            dlg.destroy()
+        button(btns, t("sk_save"), save, width=150).pack(side="right")
+        name.focus_set()
+
+    def destroy(self):
+        if getattr(self, "session", None):
+            try:
+                self.session.close()
+            except Exception:
+                pass
+        super().destroy()
+
+
+PAGES = [SystemPage, CleanupPage, BackupPage, TerminalPage, NotesPage, SortPage, DuplicatesPage,
+         BiggestPage, HashPage, DownloadPage, ConvertPage, NetworkPage,
+         IPLookupPage, ProxyCheckPage, LinkScanPage]

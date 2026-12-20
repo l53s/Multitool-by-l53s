@@ -155,43 +155,167 @@ register({
     "whatsnew":     ("What's new", "Neuheiten", "Novedades", "Nouveautés"),
     "whatsnew_sub": ("everything new in v{}", "alles Neue in v{}", "todo lo nuevo en v{}", "tout le nouveau en v{}"),
     "whatsnew_body": (
-        "White mode (light theme) that works with all 13 color schemes\n"
-        "Expanded system info: GPU + driver, live CPU/RAM usage and temperatures\n"
-        "Settings now live inside the menu — no extra window\n"
-        "One-click updates: check and auto-update right here, plus a start-up notice\n"
-        "Apply button: changes only take effect once you press it\n"
-        "Smooth slide-in animation on every menu switch\n"
-        "Start with Windows (autostart) and a clean uninstall\n"
-        "Faster builds: ffmpeg is bundled into the app and cached\n"
-        "Fixes: driver status, white-mode background, hidden tabs, loading screen",
-        "Heller Modus (White-Mode) für alle 13 Farbschemata\n"
-        "Erweiterte System-Infos: GPU + Treiber, CPU-/RAM-Auslastung und Temperaturen\n"
-        "Einstellungen jetzt direkt im Menü — kein extra Fenster\n"
-        "Ein-Klick-Updates: hier prüfen und automatisch aktualisieren, plus Hinweis beim Start\n"
-        "Übernehmen-Button: Änderungen greifen erst auf Klick\n"
-        "Sanfte Slide-in-Animation bei jedem Menüwechsel\n"
-        "Mit Windows starten (Autostart) und sauberes Deinstallieren\n"
-        "Schnellere Builds: ffmpeg ist in die App eingebettet und gecacht\n"
-        "Fixes: Treiber-Status, White-Mode-Hintergrund, unsichtbare Reiter, Ladescreen",
-        "Modo claro (white mode) para los 13 esquemas de color\n"
-        "Info del sistema ampliada: GPU + driver, uso de CPU/RAM y temperaturas\n"
-        "Los ajustes ahora están dentro del menú — sin ventana extra\n"
-        "Actualización con un clic: comprobar y actualizar aquí, más aviso al iniciar\n"
-        "Botón Aplicar: los cambios solo se aplican al pulsarlo\n"
-        "Animación suave de entrada en cada cambio de menú\n"
-        "Iniciar con Windows (autoarranque) y desinstalación limpia\n"
-        "Compilaciones más rápidas: ffmpeg incluido en la app y en caché\n"
-        "Arreglos: estado del driver, fondo del modo claro, pestañas, pantalla de carga",
-        "Mode clair (white mode) pour les 13 palettes de couleurs\n"
-        "Infos système étendues : GPU + pilote, utilisation CPU/RAM et températures\n"
-        "Les réglages sont maintenant dans le menu — sans fenêtre séparée\n"
-        "Mise à jour en un clic : vérifier et mettre à jour ici, plus un avis au démarrage\n"
-        "Bouton Appliquer : les changements ne s'appliquent qu'après l'avoir pressé\n"
-        "Animation d'entrée fluide à chaque changement de menu\n"
-        "Démarrer avec Windows (autostart) et désinstallation propre\n"
-        "Builds plus rapides : ffmpeg intégré à l'app et mis en cache\n"
-        "Corrections : état du pilote, fond du mode clair, onglets, écran de chargement",
+        "IP lookup: enter any IP or host and pull its location, ISP, org, AS, rDNS and proxy/hosting flags\n"
+        "Proxy checker: paste a list or load a file and test every proxy — alive/dead with latency\n"
+        "Link scanner: check a suspicious link's redirects and phishing/scam traits before you open it\n"
+        "Module search: a search box in the sidebar to filter the modules\n"
+        "Favorites: star modules in their header and reach them from a Favorites group at the top\n"
+        "Terminal: a full PowerShell/CMD terminal inside the app — type commands and see output live",
+        "IP-Lookup: IP oder Host eingeben und Standort, ISP, Organisation, AS, rDNS und Proxy-/Hosting-Merkmale abrufen\n"
+        "Proxy-Checker: Liste einfügen oder Datei laden und jeden Proxy testen — aktiv/tot mit Latenz\n"
+        "Link-Scanner: verdächtige Links auf Weiterleitungen und Phishing-/Scam-Merkmale prüfen, bevor du sie öffnest\n"
+        "Modul-Suche: Suchfeld in der Sidebar zum Filtern der Module\n"
+        "Favoriten: Module per Stern im Kopf markieren und über die Favoriten-Gruppe oben erreichen\n"
+        "Terminal: ein vollwertiges PowerShell/CMD-Terminal in der App — Befehle eingeben, Ausgabe live sehen",
+        "Búsqueda IP: introduce una IP o host y obtén ubicación, ISP, organización, AS, rDNS e indicadores proxy/hosting\n"
+        "Comprobador de proxies: pega una lista o carga un archivo y prueba cada proxy — activo/muerto con latencia\n"
+        "Escáner de enlaces: revisa redirecciones y rasgos de phishing/estafa de un enlace sospechoso antes de abrirlo\n"
+        "Búsqueda de módulos: un campo en la barra lateral para filtrar los módulos\n"
+        "Favoritos: marca módulos con una estrella en su cabecera y accede desde el grupo Favoritos arriba\n"
+        "Terminal: una terminal completa de PowerShell/CMD en la app — escribe comandos y ve la salida en vivo",
+        "Recherche IP : entre une IP ou un hôte et obtiens emplacement, FAI, organisation, AS, rDNS et indicateurs proxy/hébergement\n"
+        "Vérif. proxys : colle une liste ou charge un fichier et teste chaque proxy — actif/mort avec latence\n"
+        "Scanner de liens : vérifie les redirections et traits de phishing/arnaque d'un lien suspect avant de l'ouvrir\n"
+        "Recherche de modules : un champ dans la barre latérale pour filtrer les modules\n"
+        "Favoris : marque des modules d'une étoile dans leur en-tête et accède-y depuis le groupe Favoris en haut\n"
+        "Terminal : un terminal PowerShell/CMD complet dans l'app — tape des commandes et vois la sortie en direct",
     ),
+    # full changelog per version (shown in the bell, newest expanded)
+    "wn_current": ("current", "aktuell", "actual", "actuelle"),
+    "wn_sub2":  ("newest on top - click an older version to read it",
+                 "neueste oben - ältere Version zum Lesen aufklappen",
+                 "la más nueva arriba - abre una versión anterior para leerla",
+                 "la plus récente en haut - ouvre une version plus ancienne pour la lire"),
+    "cl_v13":   ("New\n- IP lookup, proxy checker, link scanner\n- Module search, favorites\n- Terminal: embedded, ANSI colors, UTF-8\n- Terminal shortcuts, direct typing, admin mode\n- Faster builds",
+                 "Neu\n- IP-Lookup, Proxy-Checker, Link-Scanner\n- Modul-Suche, Favoriten\n- Terminal: eingebettet, ANSI-Farben, UTF-8\n- Terminal-Kurzbefehle, Direkteingabe, Admin-Modus\n- Schnellere Builds",
+                 "Nuevo\n- Búsqueda IP, comprobador de proxies, escáner de enlaces\n- Búsqueda de módulos, favoritos\n- Terminal: integrada, colores ANSI, UTF-8\n- Atajos de terminal, escritura directa, modo admin\n- Compilaciones más rápidas",
+                 "Nouveautés\n- Recherche IP, vérif. proxys, scanner de liens\n- Recherche de modules, favoris\n- Terminal : intégré, couleurs ANSI, UTF-8\n- Raccourcis terminal, saisie directe, mode admin\n- Builds plus rapides"),
+    "cl_v12":   ("Polish + new\n- White mode (light theme)\n- System info: GPU + driver, usage, temperatures\n- Settings in the menu, apply button, loading screen\n- Autostart + uninstall, update system, what's-new bell\n- ffmpeg bundled & cached; various fixes",
+                 "Politur + Neues\n- White-Mode (heller Modus)\n- System-Info: GPU + Treiber, Auslastung, Temperaturen\n- Einstellungen ins Menü, Apply-Button, Ladescreen\n- Autostart + Uninstall, Update-System, Neuheiten-Glocke\n- ffmpeg eingebettet & gecacht; diverse Fixes",
+                 "Pulido + nuevo\n- Modo claro\n- Info del sistema: GPU + driver, uso, temperaturas\n- Ajustes en el menú, botón aplicar, pantalla de carga\n- Autoarranque + desinstalación, sistema de actualización, campana de novedades\n- ffmpeg incluido y en caché; varios arreglos",
+                 "Peaufinage + nouveautés\n- Mode clair\n- Infos système : GPU + pilote, utilisation, températures\n- Réglages dans le menu, bouton appliquer, écran de chargement\n- Démarrage auto + désinstallation, mises à jour, cloche des nouveautés\n- ffmpeg intégré et mis en cache ; divers correctifs"),
+    "cl_v11":   ("Big rework\n- Brand-new design, grouped sidebar\n- 13 color schemes + settings (font, scaling, boot screen)\n- Multilingual: EN, DE, ES, FR\n- New: Download (YouTube to MP3/MP4), Convert, Backup",
+                 "Großer Umbau\n- Komplett neues Design, gruppierte Sidebar\n- 13 Farbschemata + Einstellungen (Schrift, Skalierung, Boot-Screen)\n- Mehrsprachig: EN, DE, ES, FR\n- Neu: Download (YouTube zu MP3/MP4), Convert, Backup",
+                 "Gran renovación\n- Diseño totalmente nuevo, barra lateral agrupada\n- 13 esquemas de color + ajustes (fuente, escala, pantalla de inicio)\n- Multilingüe: EN, DE, ES, FR\n- Nuevo: Descarga (YouTube a MP3/MP4), Convertir, Copia de seguridad",
+                 "Grande refonte\n- Design tout neuf, barre latérale groupée\n- 13 thèmes + réglages (police, échelle, écran de démarrage)\n- Multilingue : EN, DE, ES, FR\n- Nouveau : Téléchargement (YouTube vers MP3/MP4), Conversion, Sauvegarde"),
+    "cl_v10":   ("8 tools, first version - fully local, no account\n- System info, cleanup\n- Notes, sort folder, duplicates, largest files, checksum\n- Network (IP, ping, port, speed test)",
+                 "8 Tools, erste Version - komplett lokal, kein Konto\n- System-Info, Aufräumen\n- Notizen, Ordner sortieren, Duplikate, Größte Dateien, Prüfsumme\n- Netzwerk (IP, Ping, Port, Speedtest)",
+                 "8 herramientas, primera versión - totalmente local, sin cuenta\n- Info del sistema, limpieza\n- Notas, ordenar carpeta, duplicados, archivos más grandes, checksum\n- Red (IP, ping, puerto, test de velocidad)",
+                 "8 outils, première version - 100% local, sans compte\n- Infos système, nettoyage\n- Notes, tri de dossier, doublons, plus gros fichiers, somme de contrôle\n- Réseau (IP, ping, port, test de débit)"),
+    # ip lookup (v1.3)
+    "iplookup":   ("IP lookup", "IP-Lookup", "Búsqueda IP", "Recherche IP"),
+    "d_iplookup": ("enter an IP or host and pull everything public about it",
+                   "IP oder Host eingeben und alle öffentlichen Infos abrufen",
+                   "introduce una IP o host y obtén toda la info pública",
+                   "entre une IP ou un hôte et obtiens toutes les infos publiques"),
+    "lookup":     ("Look up", "Abfragen", "Buscar", "Rechercher"),
+    "f_loc":      ("location", "Standort", "ubicación", "emplacement"),
+    "f_isp":      ("ISP", "ISP", "ISP", "FAI"),
+    "f_org":      ("org", "Organisation", "organización", "organisation"),
+    "f_asn":      ("AS", "AS", "AS", "AS"),
+    "f_rdns":     ("rDNS", "rDNS", "rDNS", "rDNS"),
+    "f_coords":   ("coords", "Koordinaten", "coordenadas", "coordonnées"),
+    "f_tz":       ("timezone", "Zeitzone", "zona horaria", "fuseau"),
+    "f_flags":    ("flags", "Merkmale", "indicadores", "indicateurs"),
+    "flag_proxy": ("proxy/VPN", "Proxy/VPN", "proxy/VPN", "proxy/VPN"),
+    "flag_host":  ("hosting/datacenter", "Hosting/Rechenzentrum", "hosting/centro de datos", "hébergement/datacenter"),
+    "flag_mobile": ("mobile network", "Mobilfunk", "red móvil", "réseau mobile"),
+    # proxy checker (v1.3)
+    "proxychk":   ("Proxy checker", "Proxy-Checker", "Comprobador de proxies", "Vérif. proxys"),
+    "d_proxychk": ("paste a list or load a file and test every proxy",
+                   "Liste einfügen oder Datei laden und alle Proxys testen",
+                   "pega una lista o carga un archivo y prueba cada proxy",
+                   "colle une liste ou charge un fichier et teste chaque proxy"),
+    "p_paste":    ("Paste proxies here — host:port per line …",
+                   "Proxys hier einfügen — host:port pro Zeile …",
+                   "Pega proxies aquí — host:puerto por línea …",
+                   "Colle les proxys ici — hôte:port par ligne …"),
+    "p_loadfile": ("Load file", "Datei laden", "Cargar archivo", "Charger fichier"),
+    "p_check":    ("Check", "Prüfen", "Comprobar", "Vérifier"),
+    "p_found":    ("{} proxies found", "{} Proxys gefunden", "{} proxies encontrados", "{} proxys trouvés"),
+    "p_checking": ("checking {} proxies …", "prüfe {} Proxys …", "comprobando {} proxies …", "vérification de {} proxys …"),
+    "p_none":     ("No proxies found in the text.", "Keine Proxys im Text gefunden.",
+                   "No se encontraron proxies.", "Aucun proxy trouvé."),
+    "p_summary":  ("{} alive / {} dead of {}", "{} aktiv / {} tot von {}",
+                   "{} activos / {} muertos de {}", "{} actifs / {} morts sur {}"),
+    "p_alive_h":  ("alive ({})", "aktiv ({})", "activos ({})", "actifs ({})"),
+    "p_dead_h":   ("dead ({})", "tot ({})", "muertos ({})", "morts ({})"),
+    # terminal (v1.3)
+    "terminal":   ("terminal", "Terminal", "terminal", "terminal"),
+    "d_terminal": ("a full terminal inside the app — run PowerShell or CMD commands and see the output live",
+                   "ein vollwertiges Terminal in der App — PowerShell- oder CMD-Befehle ausführen und die Ausgabe live sehen",
+                   "una terminal completa en la app — ejecuta comandos de PowerShell o CMD y ve la salida en vivo",
+                   "un terminal complet dans l'app — exécute des commandes PowerShell ou CMD et vois la sortie en direct"),
+    "trm_ps":     ("PowerShell", "PowerShell", "PowerShell", "PowerShell"),
+    "trm_cmd":    ("Command Prompt", "Eingabeaufforderung", "Símbolo del sistema", "Invite de commandes"),
+    "trm_cmd_ph": ("type a command and press Enter …", "Befehl eingeben und Enter drücken …",
+                   "escribe un comando y pulsa Enter …", "tape une commande et appuie sur Entrée …"),
+    "trm_admin":  ("Administrator", "Administrator", "Administrador", "Administrateur"),
+    "trm_admin_q": ("For an admin terminal the Multitool restarts with administrator rights (UAC prompt). Restart now?",
+                    "Für ein Admin-Terminal startet das Multitool mit Administratorrechten neu (UAC-Abfrage). Jetzt neu starten?",
+                    "Para una terminal de administrador, Multitool se reinicia con permisos de administrador (aviso UAC). ¿Reiniciar ahora?",
+                    "Pour un terminal admin, Multitool redémarre avec les droits administrateur (invite UAC). Redémarrer maintenant ?"),
+    "trm_restart": ("Restart", "Neustart", "Reiniciar", "Redémarrer"),
+    "trm_clear":  ("Clear", "Leeren", "Limpiar", "Effacer"),
+    "trm_send":   ("Send", "Senden", "Enviar", "Envoyer"),
+    "sk_label":   ("Shortcuts", "Kurzbefehle", "Atajos", "Raccourcis"),
+    "sk_title":   ("New shortcut", "Neuer Kurzbefehl", "Nuevo atajo", "Nouveau raccourci"),
+    "sk_edit_title": ("Edit shortcut", "Kurzbefehl bearbeiten", "Editar atajo", "Modifier le raccourci"),
+    "sk_edit":    ("Edit", "Bearbeiten", "Editar", "Modifier"),
+    "sk_delete":  ("Delete", "Löschen", "Eliminar", "Supprimer"),
+    "sk_name":    ("Name (e.g. 'Open tool X')", "Name (z. B. 'Tool X öffnen')",
+                   "Nombre (p. ej. 'Abrir herramienta X')", "Nom (p. ex. 'Ouvrir l'outil X')"),
+    "sk_cmds":    ("commands — one per line, run in order", "Befehle — einer pro Zeile, der Reihe nach",
+                   "comandos — uno por línea, en orden", "commandes — une par ligne, dans l'ordre"),
+    "sk_save":    ("Save", "Speichern", "Guardar", "Enregistrer"),
+    "sk_cancel":  ("Cancel", "Abbrechen", "Cancelar", "Annuler"),
+    "sk_req":     ("Please enter a name and at least one command.",
+                   "Bitte einen Namen und mindestens einen Befehl eingeben.",
+                   "Introduce un nombre y al menos un comando.",
+                   "Entre un nom et au moins une commande."),
+    "sk_del_q":   ("Delete shortcut '{}'?", "Kurzbefehl '{}' löschen?",
+                   "¿Eliminar el atajo '{}'?", "Supprimer le raccourci '{}' ?"),
+    "sk_hint":    ("right-click a shortcut to edit or delete it", "Rechtsklick auf einen Kurzbefehl: bearbeiten oder löschen",
+                   "clic derecho en un atajo: editar o eliminar", "clic droit sur un raccourci : modifier ou supprimer"),
+    # link scanner (v1.3)
+    "linkscan":   ("Link scanner", "Link-Scanner", "Escáner de enlaces", "Scanner de liens"),
+    "d_linkscan": ("check a suspicious link for phishing/scam traits before you open it",
+                   "einen verdächtigen Link auf Phishing-/Scam-Merkmale prüfen, bevor du ihn öffnest",
+                   "comprueba un enlace sospechoso por rasgos de phishing/estafa antes de abrirlo",
+                   "vérifie un lien suspect (phishing/arnaque) avant de l'ouvrir"),
+    "scan":       ("Scan", "Prüfen", "Analizar", "Analyser"),
+    "sc_final":   ("final URL", "Ziel-URL", "URL final", "URL finale"),
+    "sc_at":      ("username/@ in the URL — can hide the real site",
+                   "Nutzername/@ in der URL — kann die echte Seite verschleiern",
+                   "usuario/@ en la URL — puede ocultar el sitio real",
+                   "utilisateur/@ dans l'URL — peut masquer le vrai site"),
+    "sc_ip":      ("host is a raw IP ({})", "Host ist eine nackte IP ({})",
+                   "el host es una IP directa ({})", "l'hôte est une IP brute ({})"),
+    "sc_puny":    ("punycode host ({}) — possible look-alike", "Punycode-Host ({}) — mögliche Täuschung",
+                   "host punycode ({}) — posible imitación", "hôte punycode ({}) — imitation possible"),
+    "sc_http":    ("no HTTPS", "kein HTTPS", "sin HTTPS", "pas de HTTPS"),
+    "sc_subs":    ("many subdomains ({})", "viele Subdomains ({})",
+                   "muchos subdominios ({})", "beaucoup de sous-domaines ({})"),
+    "sc_long":    ("very long host ({} chars)", "sehr langer Host ({} Zeichen)",
+                   "host muy largo ({} caract.)", "hôte très long ({} car.)"),
+    "sc_tld":     ("suspicious top-level domain ({})", "verdächtige Top-Level-Domain ({})",
+                   "dominio de nivel superior sospechoso ({})", "domaine de premier niveau suspect ({})"),
+    "sc_short":   ("URL shortener ({}) — real target hidden", "URL-Verkürzer ({}) — echtes Ziel verborgen",
+                   "acortador de URL ({}) — destino real oculto", "raccourcisseur ({}) — cible réelle masquée"),
+    "sc_brand":   ("brand name '{}' in host but not the real domain",
+                   "Markenname '{}' im Host, aber nicht die echte Domain",
+                   "marca '{}' en el host pero no el dominio real",
+                   "marque '{}' dans l'hôte mais pas le vrai domaine"),
+    "sc_redir":   ("{} redirects", "{} Weiterleitungen", "{} redirecciones", "{} redirections"),
+    "sc_port":    ("unusual port ({})", "ungewöhnlicher Port ({})", "puerto inusual ({})", "port inhabituel ({})"),
+    "v_clean":    ("no obvious red flags", "keine offensichtlichen Warnzeichen",
+                   "sin señales de alarma obvias", "aucun signe d'alerte évident"),
+    "v_low":      ("low risk", "geringes Risiko", "riesgo bajo", "risque faible"),
+    "v_med":      ("be careful", "Vorsicht", "ten cuidado", "sois prudent"),
+    "v_high":     ("likely dangerous", "wahrscheinlich gefährlich", "probablemente peligroso", "probablement dangereux"),
+    # favorites + module search (v1.3)
+    "favorites":  ("favorites", "Favoriten", "favoritos", "favoris"),
+    "search_modules": ("search modules …", "Module suchen …", "buscar módulos …", "rechercher un module …"),
     # sort
     "sort_now":  ("Sort now", "Jetzt sortieren", "Ordenar ahora", "Trier"),
     "nosort":    ("No files to sort.", "Keine Dateien zum Sortieren.", "No hay archivos para ordenar.", "Aucun fichier à trier."),
