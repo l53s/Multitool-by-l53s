@@ -1,16 +1,19 @@
+"""The modules of the Multitool. Each page: input panel(s), an action row, the output."""
+import threading
 import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import filedialog
 
 import customtkinter as ctk
 
 import core
 import media
 from core import human
-from l53s_ui import Page, Meter, ScrollFrame, button, label, section, font, t
-from l53s_ui import brand, i18n
+from l53s_ui import Page, Meter, ScrollFrame, button, i18n, label, section, font, t
+from l53s_ui import brand, motion, tokens, widgets
 from l53s_ui.brand import C
+from l53s_ui.widgets import animator, auto_wrap, copyable, smooth_set, tooltip
 
 
 class SystemPage(Page):
@@ -21,10 +24,9 @@ class SystemPage(Page):
         info = core.system_info()
         scroll = ScrollFrame(self, fg_color="transparent", corner_radius=0)
         scroll.pack(fill="both", expand=True)
-        p = self.panel(scroll)
-        section(p, t("host")).pack(anchor="w", padx=16, pady=(12, 4))
+        p = self._card(scroll, t("host"))
         grid = ctk.CTkFrame(p, fg_color="transparent")
-        grid.pack(fill="x", padx=16, pady=(0, 10))
+        grid.pack(fill="x", padx=tokens.SPACE_L, pady=(0, 10))
         rows = [("computer", t("computer"), info["node"]),
                 ("system",   t("cat_system"), info["os"]),
                 ("cpu",      "cpu",          "…"),
@@ -34,40 +36,35 @@ class SystemPage(Page):
         self.vals = {}
         for i, (code, lab, v) in enumerate(rows):
             label(grid, f"{lab.lower():<10}", muted=True).grid(row=i, column=0, sticky="nw", pady=2)
-            val = label(grid, v, anchor="w", wraplength=560, justify="left")
-            val.grid(row=i, column=1, sticky="w", padx=(12, 0), pady=2)
+            val = auto_wrap(label(grid, v, anchor="w"), 130)
+            val.grid(row=i, column=1, sticky="w", padx=(tokens.SPACE_M, 0), pady=2)
             self.vals[code] = val
         self.uptime = self.vals["uptime"]
         # we can't reliably know the newest driver offline → point to the vendor app
-        label(p, "// " + t("drv_check"), muted=True, size=11, wraplength=640,
-              justify="left").pack(anchor="w", padx=16, pady=(0, 10))
+        self.note_line(p, "// " + t("drv_check"), (0, 10))
 
         # live usage: CPU load + RAM
-        p = self.panel(scroll)
-        section(p, t("usage")).pack(anchor="w", padx=16, pady=(12, 6))
+        p = self._card(scroll, t("usage"))
         self.cpuload = Meter(p, "cpu")
-        self.cpuload.pack(fill="x", padx=16, pady=(0, 8))
+        self.cpuload.pack(fill="x", padx=tokens.SPACE_L, pady=(0, tokens.SPACE_S))
         self.ram = Meter(p, "mem")
-        self.ram.pack(fill="x", padx=16, pady=(0, 14))
+        self.ram.pack(fill="x", padx=tokens.SPACE_L, pady=(0, tokens.SPACE_L))
 
         # temperatures (best-effort)
-        p = self.panel(scroll)
-        section(p, t("temps")).pack(anchor="w", padx=16, pady=(12, 6))
+        p = self._card(scroll, t("temps"))
         self.temp_box = ctk.CTkFrame(p, fg_color="transparent")
-        self.temp_box.pack(fill="x", padx=16, pady=(0, 4))
-        label(self.temp_box, "…", muted=True).grid(row=0, column=0, sticky="w")
-        label(p, "// " + t("temps_note"), muted=True, size=11, wraplength=640,
-              justify="left").pack(anchor="w", padx=16, pady=(0, 12))
+        self.temp_box.pack(fill="x", padx=tokens.SPACE_L, pady=(0, tokens.SPACE_XS))
+        self.temps = {}                 # sensor -> (name label, value label)
+        self.temp_wait = label(self.temp_box, "…", muted=True)
+        self.temp_wait.grid(row=0, column=0, sticky="w")
+        self.note_line(p, "// " + t("temps_note"), (0, 12))
 
-        p = self.panel(scroll)
-        section(p, t("drives")).pack(anchor="w", padx=16, pady=(12, 6))
+        p = self._card(scroll, t("drives"))
         self.drive_box = ctk.CTkFrame(p, fg_color="transparent")
-        self.drive_box.pack(fill="x", padx=16, pady=(0, 4))
+        self.drive_box.pack(fill="x", padx=tokens.SPACE_L, pady=(0, tokens.SPACE_XS))
         self.drive_note = label(self.drive_box, "…", muted=True)
         self.drive_note.pack(anchor="w", pady=(0, 10))
         self.drives = {}
-        # CPU/GPU/driver come from a slow PowerShell query → load it off the UI thread
-        self.bg(core.hardware, self._fill_hw, failed=lambda e: self._fill_hw({}))
 
         # Live updates, each on its own cadence: CPU load every 1.5 s, RAM/uptime every 2 s,
         # drives every 5 s and temperatures every 20 s (both in a thread). They only run
@@ -80,11 +77,18 @@ class SystemPage(Page):
         tk.Misc.bind(self, "<Map>", lambda e: self._start_live(), add="+")
         tk.Misc.bind(self, "<Unmap>", lambda e: self._stop_live(), add="+")
 
+    def _card(self, parent, title):
+        p = self.panel(parent)
+        section(p, title).pack(anchor="w", padx=tokens.SPACE_L, pady=(tokens.SPACE_M, 6))
+        return p
+
     def _start_live(self):
         if self._live:
             return
         self._runs += 1
         run = self._live = self._runs
+        if run == 1:                    # CPU/GPU/driver never change: ask PowerShell only once
+            self.bg(core.hardware, self._fill_hw, failed=lambda e: self._fill_hw({}))
         # the time since the last sample was spent hidden: take a new baseline and drop
         # the value, or the first reading would be the average of that whole time
         core.cpu_load()
@@ -164,28 +168,29 @@ class SystemPage(Page):
 
     @staticmethod
     def _temp_color(c):
-        return C.danger if c >= 85 else (C.accent if c >= 70 else None)
+        return C.danger if c >= 85 else C.warn if c >= 70 else C.text
 
     def _fill_sensors(self, s):
-        for w in self.temp_box.winfo_children():
-            w.destroy()
-        rows = []
-        ct = s.get("cpu_temp")
-        rows.append(("cpu", ct if isinstance(ct, (int, float)) else None))
-        for g in s.get("gpus", []):
-            rows.append((g["name"][:30].lower(), g.get("temp")))
-        if not s.get("gpus"):
-            rows.append(("gpu", None))
-        for d in s.get("disks", []):
-            rows.append((d["name"][:30].lower(), d.get("temp")))
-        for i, (lab, c) in enumerate(rows):
-            label(self.temp_box, f"{lab:<18}", muted=True).grid(row=i, column=0, sticky="w", pady=1)
-            if isinstance(c, (int, float)):
-                label(self.temp_box, f"{c:.0f} °C", anchor="w",
-                      color=self._temp_color(c)).grid(row=i, column=1, sticky="w", padx=(12, 0), pady=1)
-            else:
-                label(self.temp_box, t("temp_na"), anchor="w", muted=True).grid(
-                    row=i, column=1, sticky="w", padx=(12, 0), pady=1)
+        """Update the values in place; rows are only added or removed with their sensor."""
+        rows = {"cpu": ("cpu", s.get("cpu_temp"))}
+        gpus = s.get("gpus") or [{"name": "gpu", "temp": None}]
+        for kind, items in (("gpu", gpus), ("disk", s.get("disks") or [])):
+            for i, item in enumerate(items):
+                rows[f"{kind}{i}"] = (item["name"][:30].lower(), item.get("temp"))
+        self.temp_wait.grid_forget()
+        for key in [k for k in self.temps if k not in rows]:
+            for w in self.temps.pop(key):
+                w.destroy()
+        for i, (key, (name, c)) in enumerate(rows.items()):
+            if key not in self.temps:
+                self.temps[key] = (label(self.temp_box, "", muted=True), label(self.temp_box, "", anchor="w"))
+            lab, val = self.temps[key]
+            lab.configure(text=f"{name:<18}")
+            known = isinstance(c, (int, float))
+            val.configure(text=f"{c:.0f} °C" if known else t("temp_na"),
+                          text_color=self._temp_color(c) if known else C.muted)
+            lab.grid(row=i, column=0, sticky="w", pady=1)
+            val.grid(row=i, column=1, sticky="w", padx=(tokens.SPACE_M, 0), pady=1)
 
 
 class SortPage(Page):
@@ -195,94 +200,122 @@ class SortPage(Page):
     def build(self):
         p = self.panel()
         self.folder = self.folder_row(p, core.DOWNLOADS)
-        r = self.row(p, (0, 14))
-        self.prev_btn = button(r, t("preview"), self.preview, kind="ghost", width=150)
-        self.prev_btn.pack(side="left")
-        self.sort_btn = button(r, t("sort_now"), self.sort, width=180)
-        self.sort_btn.pack(side="left", padx=10)
+        _, (self.sort_btn, self.prev_btn) = self.action_row(
+            (t("sort_now"), self.sort), [(t("preview"), self.preview)], parent=p)
         self.term = self.terminal()
+        self.empty_state(self.term, "e_sort")
+        self.on_enter(self.prev_btn, self.folder.entry)
 
-    def plan(self, cmd):
+    def _plan(self, cmd, b, other, then):
+        """Build the move plan in a thread (it looks at every file), then call then(plan)."""
         folder = self.get_folder(self.folder)
         if not folder:
-            return None
+            return
         self.term.run(f"sort {cmd} \"{folder}\"")
         # category folder names in every language, so an existing "Bilder" is reused
         # after a language switch instead of making a second "Images" next to it
         aliases = {cat: list(i18n.S.get(cat, ())) for cat in list(core.CATEGORIES) + ["c_other"]}
-        plan = core.sort_plan(folder, t, aliases)
-        if not plan:
-            self.term.warn(t("nosort"))
-        return plan
+
+        def done(plan):
+            then(plan) if plan else self.term.warn(t("nosort"))
+        self.bg(lambda: core.sort_plan(folder, t, aliases), done, other, busy=b)
 
     def preview(self):
-        plan = self.plan("--dry-run")
-        if plan:
+        def show(plan):
             counts = {}
             for _, target in plan:
                 counts[target.name] = counts.get(target.name, 0) + 1
             for name, n in sorted(counts.items(), key=lambda x: -x[1]):
                 self.term.out(f"    {name:<18} {t('nfiles', n)}")
+        self._plan("--dry-run", self.prev_btn, self.sort_btn, show)
 
     def sort(self):
-        plan = self.plan("--apply")
-        if not plan or not self.confirm(t("move_q", len(plan))):
-            return
-        self.term.info(t("working"))
+        def move(plan):
+            if self.settings["confirm_sort"] and not self.confirm(t("move_q", len(plan))):
+                return self.cancelled()
+            self.term.info(t("working"))
 
-        def done(res):
-            moved, errors = res
-            for e in errors:
-                self.term.err(e)
-            self.term.ok(t("sorted", moved))
-        self.bg(lambda: core.apply_sort(plan), done, self.prev_btn, self.sort_btn)
+            def done(res):
+                moved, errors = res
+                for e in errors:
+                    self.term.err(e)
+                self.term.ok(t("sorted", moved))
+            self.bg(lambda: core.apply_sort(plan), done, self.prev_btn, busy=self.sort_btn)
+        self._plan("--apply", self.sort_btn, self.prev_btn, move)
+
+
+class _Item:
+    """One file in the list of duplicates. The list on screen shows only a part of them."""
+    __slots__ = ("path", "size", "on", "box")
+
+    def __init__(self, path, size, on):
+        self.path, self.size, self.on, self.box = path, size, on, None
+
+    def set(self, on):
+        self.on = on
+        if self.box is not None:
+            self.box.select() if on else self.box.deselect()
 
 
 class DuplicatesPage(Page):
     key = "dupes"
     category = "files"
-    MAX_GROUPS = 200
+    PAGE_SIZE = 50             # groups per "show more"
+    MAX_ROWS = 30              # files shown per group
+    SLICE_ROWS = 4             # rows drawn before the window gets a turn
 
     def build(self):
         p = self.panel()
         self.folder = self.folder_row(p, core.DOWNLOADS)
-        r = self.row(p, (0, 14))
-        self.btn = button(r, t("scan"), self.scan, width=150)
-        self.btn.pack(side="left")
-        self.bar = ctk.CTkProgressBar(r, height=6)
+        _, (self.btn, _dupes, _none) = self.action_row(
+            (t("scan"), self.scan), [(t("sel_dupes"), self.select_dupes), (t("sel_none"), self.select_none)], parent=p)
+        self.bar = ctk.CTkProgressBar(p, height=6)
         self.bar.set(0)
-        self.bar.pack(side="left", fill="x", expand=True, padx=16)
+        self.bar.pack(fill="x", padx=tokens.SPACE_L, pady=(0, tokens.SPACE_M))
+        self.on_enter(self.btn, self.folder.entry)
 
-        r = self.row(self, (0, 10), padx=0)
-        button(r, t("sel_dupes"), self.select_dupes, kind="ghost").pack(side="left")
-        button(r, t("sel_none"), self.select_none, kind="ghost").pack(side="left", padx=8)
-        self.del_btn = button(r, t("del_sel"), self.delete, kind="danger")
-        self.del_btn.pack(side="right")
+        r = self.row(self, (0, tokens.SPACE_S), padx=0)
+        # the destructive action stands at the list it belongs to, next to what it would affect
+        self.del_btn = button(r, t("del_sel"), self.delete, kind="danger", height=tokens.H_SMALL)
+        self.del_btn.pack(side="right", padx=(tokens.SPACE_M, 0))
         self.summary = label(r, "", muted=True)
-        self.summary.pack(side="right", padx=14)
-
+        self.summary.pack(side="right")
+        self.shown = label(r, "", muted=True)
+        self.shown.pack(side="left")
         self.list = ScrollFrame(self, border_width=1, fg_color=C.term)
         self.list.pack(fill="both", expand=True)
-        self.groups = []
+        self.groups = []           # [[_Item, …], …], all of them
+        self._drawn = self._limit = 0
+        self._job_draw = self.more_btn = None
+        self.empty_state(self.list, "e_dupes")
 
     def scan(self):
         folder = self.get_folder(self.folder)
         if not folder:
             return
-        self.bar.set(0)
         self.clear(f"[*] {t('working')}")
+
+        def progress(f):
+            smooth_set(self.bar, f)
+            self.job_progress(self.btn, f)
         # throttled: a scan reports once per file, far too often to redraw the bar each time
-        self.bg(lambda: core.find_duplicates(folder, self.throttled(self.bar.set)), self.done,
-                self.btn, self.del_btn, always=lambda: self.bar.set(0), failed=self._scan_failed)
+        self.bg(lambda cancel: core.find_duplicates(folder, self.throttled(progress), cancel), self.done,
+                self.del_btn, busy=self.btn, cancel=threading.Event(), text=t("job_scan"),
+                always=lambda: smooth_set(self.bar, 0, animate=False), failed=self._scan_failed,
+                cancelled=lambda: self.clear(f"[!] {t('cancelled')}"))
 
     def _scan_failed(self, error):
         self.clear()                       # drop the "working" line as well
         self._job_failed(error)
 
     def clear(self, message=""):
+        if self._job_draw:
+            self.cancel_later(self._job_draw)
+        self._job_draw = self.more_btn = None
         for w in self.list.winfo_children():
             w.destroy()
-        self.groups = []
+        self.groups, self._drawn, self._limit = [], 0, 0
+        self.shown.configure(text="")
         if message:
             label(self.list, message, muted=True).pack(anchor="w", padx=10, pady=6)
         self.update_summary()
@@ -292,63 +325,118 @@ class DuplicatesPage(Page):
         self.clear()
         if not groups:
             return label(self.list, f"[+] {t('nodupes')}", color=C.accent).pack(anchor="w", padx=10, pady=6)
-        wasted = sum(size * (len(members) - 1) for size, members in groups)
-        info = f"[+] {t('wasted', len(groups), human(wasted))}"
-        if len(groups) > self.MAX_GROUPS:
-            info += f"   [!] {t('toomany', self.MAX_GROUPS)}"
-        label(self.list, info, color=C.accent, bold=True).pack(anchor="w", padx=10, pady=(6, 2))
-        # members already arrive oldest-first with their size/mtime from the worker,
-        # so there is no stat() here (a file deleted meanwhile can't crash the UI)
-        for n, (size, members) in enumerate(groups[:self.MAX_GROUPS], 1):
-            label(self.list, f"┌─ #{n:03d}  {human(size)}  ×{len(members)}", color=C.accent).pack(anchor="w", padx=10, pady=(12, 2))
-            items = []
-            for i, (p, _mtime) in enumerate(members):
-                var = tk.BooleanVar(value=i > 0)
-                text = f"{p}" + (f"   <{t('oldest')}>" if i == 0 else "")
-                ctk.CTkCheckBox(self.list, text=text, variable=var, command=self.update_summary,
-                                checkbox_width=18, checkbox_height=18, font=font(12)).pack(anchor="w", padx=26, pady=2)
-                items.append((p, size, var))
-            self.groups.append(items)
+        # members arrive oldest first; everything but the oldest is preselected
+        self.groups = [[_Item(p, size, i > 0) for i, (p, _mtime) in enumerate(members)] for size, members in groups]
+        wasted = sum(g[0].size * (len(g) - 1) for g in self.groups)
+        label(self.list, f"[+] {t('wasted', len(groups), human(wasted))}", color=C.accent,
+              bold=True).pack(anchor="w", padx=10, pady=(6, 2))
+        self.update_summary()
+        self.more()
+
+    # ── drawing: a few rows at a time, so the window never freezes ──
+    def more(self):
+        if self.more_btn is not None:
+            self.more_btn.destroy()
+            self.more_btn = None
+        self._limit = min(self._limit + self.PAGE_SIZE, len(self.groups))
+        self._draw_more()
+
+    def _draw_more(self):
+        self._job_draw = None
+        rows = 0
+        while self._drawn < self._limit and rows < self.SLICE_ROWS:
+            rows += self._draw_group(self._drawn)
+            self._drawn += 1
+        self.shown.configure(text=t("showing", self._drawn, len(self.groups)))
+        if self._drawn < self._limit:
+            self._job_draw = self.later(5, self._draw_more)
+        elif self._drawn < len(self.groups):
+            self.more_btn = button(self.list, t("show_more"), self.more, kind="ghost")
+            self.more_btn.pack(pady=tokens.SPACE_L)
+
+    def _draw_group(self, n):
+        items = self.groups[n]
+        label(self.list, f"┌─ #{n + 1:03d}  {human(items[0].size)}  ×{len(items)}",
+              color=C.accent).pack(anchor="w", padx=10, pady=(tokens.SPACE_M, 2))
+        box = ctk.CTkFrame(self.list, fg_color="transparent")
+        box.pack(fill="x", padx=(26, 10))
+        box.grid_columnconfigure(1, weight=1)
+        paths = []
+        small = widgets.raw_font(self, tokens.FONT_SMALL)
+        for i, item in enumerate(items[:self.MAX_ROWS]):
+            item.box = ctk.CTkCheckBox(box, text="", width=24, command=lambda it=item: self._toggled(it),
+                                       checkbox_width=18, checkbox_height=18)
+            item.box.grid(row=i, column=0, pady=2, sticky="nw")
+            if item.on:
+                item.box.select()
+            text = f"{item.path}" + (f"   <{t('oldest')}>" if i == 0 else "")
+            path = tk.Label(box, text=text, bg=C.term, fg=C.text, font=small, anchor="w", justify="left",
+                            cursor="hand2")
+            path.grid(row=i, column=1, sticky="ew", pady=2)
+            path.bind("<Button-1>", lambda e, it=item, w=path: self._copy(it, w))
+            paths.append(path)
+        if len(items) > self.MAX_ROWS:
+            label(box, t("group_more", len(items) - self.MAX_ROWS), muted=True).grid(
+                row=self.MAX_ROWS, column=1, sticky="w")
+
+        def fit(e):
+            for w in paths:
+                w.configure(wraplength=max(100, e.width - 60))
+        tk.Misc.bind(box, "<Configure>", fit, add="+")
+        return len(paths)
+
+    def _copy(self, item, w):
+        widgets.copy_text(self, str(item.path))
+        w.configure(fg=C.accent)
+        w.after(300, lambda: w.winfo_exists() and w.configure(fg=C.text))
+
+    # ── selection: always on the data, so files that aren't drawn yet count as well ──
+    def _toggled(self, item):
+        item.on = bool(item.box.get())
         self.update_summary()
 
     def selected(self):
-        return [(p, s) for g in self.groups for p, s, v in g if v.get()]
+        return [it for g in self.groups for it in g if it.on]
 
     def update_summary(self):
         sel = self.selected()
-        self.summary.configure(text=t("selected", len(sel), human(sum(s for _, s in sel))) if self.groups else "")
+        self.summary.configure(text=t("selected", len(sel), human(sum(it.size for it in sel))) if self.groups else "")
 
     def select_dupes(self):
         for g in self.groups:
-            for i, (_, _, v) in enumerate(g):
-                v.set(i > 0)
+            for i, it in enumerate(g):
+                it.set(i > 0)
         self.update_summary()
 
     def select_none(self):
         for g in self.groups:
-            for _, _, v in g:
-                v.set(False)
+            for it in g:
+                it.set(False)
         self.update_summary()
 
     def delete(self):
         sel = self.selected()
         if not sel:
             return
-        if any(all(v.get() for _, _, v in g) for g in self.groups):
-            return messagebox.showwarning("l53s", t("keepone"))
-        if not self.confirm(t("del_q", len(sel), human(sum(s for _, s in sel)))):
+        if any(all(it.on for it in g) for g in self.groups):
+            return self.toast(t("keepone"), "warn", 5000)
+        if self.settings["confirm_recycle"] and not self.confirm(
+                t("del_q", len(sel), human(sum(it.size for it in sel))), danger=True):
             return
-        paths = [p for p, _ in sel]
+        paths = [it.path for it in sel]
 
         def done(res):
             n, cancelled = res
-            messagebox.showinfo("l53s", t("del_partial" if cancelled else "deleted", n))
+            self.toast(t("del_partial" if cancelled else "deleted", n), "warn" if cancelled else "ok", 5000)
             self.scan()
 
         def failed(error):
             code = getattr(error, "code", None)
-            messagebox.showerror("l53s", t("recycle_fail", code) if code else self._error_text(error))
-        self.bg(lambda: core.to_recycle_bin(paths), done, self.del_btn, self.btn, failed=failed)
+            if code:
+                self.toast(t("recycle_fail", code), "err", 8000)
+            else:
+                self._job_failed(error)
+        self.bg(lambda: core.to_recycle_bin(paths), done, self.btn, busy=self.del_btn, failed=failed)
 
 
 class BiggestPage(Page):
@@ -358,14 +446,14 @@ class BiggestPage(Page):
     def build(self):
         p = self.panel()
         self.folder = self.folder_row(p, core.HOME)
-        r = self.row(p, (0, 14))
-        self.btn = button(r, t("scan"), self.scan, width=150)
-        self.btn.pack(side="left")
-        label(r, f"--{t('howmany').lower()}", muted=True).pack(side="left", padx=(20, 8))
-        self.count = ctk.CTkSegmentedButton(r, values=["10", "20", "50", "100"], height=36, font=font(13))
+        r, (self.btn,) = self.action_row((t("scan"), self.scan), parent=p)
+        label(r, f"--{t('howmany').lower()}", muted=True).pack(side="left", padx=(tokens.SPACE_XL, tokens.SPACE_S))
+        self.count = ctk.CTkSegmentedButton(r, values=["10", "20", "50", "100"], height=tokens.H_CONTROL, font=font())
         self.count.set("20")
         self.count.pack(side="left")
         self.term = self.terminal()
+        self.empty_state(self.term, "e_biggest")
+        self.on_enter(self.btn, self.folder.entry)
 
     def scan(self):
         folder = self.get_folder(self.folder)
@@ -377,8 +465,10 @@ class BiggestPage(Page):
 
         def done(res):
             for i, (s, p) in enumerate(res, 1):
-                self.term.out(f"  {i:>3}  {human(s):>10}   {p}")
-        self.bg(lambda: core.biggest(folder, top), done, self.btn)
+                self.term.out_copy(f"  {i:>3}  {human(s):>10}   ", p)
+            self.term.info(t("click_copy"))
+        self.bg(lambda cancel: core.biggest(folder, top, cancel), done, busy=self.btn, cancel=threading.Event(),
+                cancelled=self.cancelled, text=t("job_scan"))
 
 
 class HashPage(Page):
@@ -389,61 +479,83 @@ class HashPage(Page):
         p = self.panel()
         self.path = tk.StringVar()
         r = self.row(p)
-        label(r, "FILE>", color=C.accent, bold=True).pack(side="left", padx=(0, 8))
-        ctk.CTkEntry(r, textvariable=self.path, height=38).pack(side="left", fill="x", expand=True)
-
-        def pick():
-            if f := filedialog.askopenfilename():
-                self.path.set(f)
-                self.compute()
-        button(r, t("pickfile"), pick, kind="ghost", width=160).pack(side="left", padx=(10, 0))
-        r = self.row(p, (0, 14))
-        self.btn = button(r, t("compute"), self.compute, width=160)
-        self.btn.pack(side="left")
+        self.field(r, "FILE")
+        button(r, t("pickfile"), self.pick, kind="ghost", height=tokens.H_CONTROL).pack(
+            side="right", padx=(tokens.SPACE_S, 0))
+        self.file = ctk.CTkEntry(r, textvariable=self.path, height=tokens.H_CONTROL)
+        self.file.pack(side="left", fill="x", expand=True)
+        _, (self.btn,) = self.action_row((t("compute"), self.compute), parent=p)
+        self.on_enter(self.btn, self.file)
+        self.initial_focus = self.file
 
         p = self.panel()
-        section(p, "hash").pack(anchor="w", padx=16, pady=(12, 6))
+        section(p, "hash").pack(anchor="w", padx=tokens.SPACE_L, pady=(tokens.SPACE_M, 6))
         grid = ctk.CTkFrame(p, fg_color="transparent")
-        grid.pack(fill="x", padx=16, pady=(0, 14))
+        grid.pack(fill="x", padx=tokens.SPACE_L, pady=(0, tokens.SPACE_L))
         grid.grid_columnconfigure(1, weight=1)
-        self.vars = {}
+        self.vars, self.ready = {}, False
         for i, name in enumerate(("md5", "sha1", "sha256")):
-            label(grid, f"{name:<8}", muted=True).grid(row=i, column=0, sticky="w", pady=4)
-            var = tk.StringVar()
-            ctk.CTkEntry(grid, textvariable=var, height=34, state="readonly", text_color=C.accent).grid(
-                row=i, column=1, sticky="ew", padx=(10, 0), pady=4)
-            self.vars[name] = var
+            label(grid, f"{name:<8}", muted=True).grid(row=i, column=0, sticky="w", pady=tokens.SPACE_XS)
+            var = self.vars[name] = tk.StringVar()
+            entry = ctk.CTkEntry(grid, textvariable=var, height=tokens.H_CONTROL, state="readonly",
+                                 text_color=C.accent)
+            entry.grid(row=i, column=1, sticky="ew", padx=(10, 0), pady=tokens.SPACE_XS)
+            copyable(entry, lambda v=var: v.get() if self.ready else "")
         label(grid, f"{t('expected'):<8}", muted=True).grid(row=3, column=0, sticky="w", pady=(14, 4))
-        self.expected = ctk.CTkEntry(grid, height=34, placeholder_text=t("hash_ph"))
+        self.expected = ctk.CTkEntry(grid, height=tokens.H_CONTROL, placeholder_text=t("hash_ph"))
         self.expected.grid(row=3, column=1, sticky="ew", padx=(10, 0), pady=(14, 4))
         self.expected.bind("<KeyRelease>", lambda e: self.check())
         self.result = label(grid, " ", bold=True, size=15)
-        self.result.grid(row=4, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        self.result.grid(row=4, column=0, columnspan=2, sticky="w", pady=(10, 0), padx=(8, 0))
+        self.empty = self.empty_state(self, "e_checksum")
+
+    def pick(self):
+        if f := filedialog.askopenfilename():
+            self.path.set(f)
+            self.compute()
 
     def compute(self):
-        p = Path(self.path.get())
+        p = Path(self.path.get().strip().strip('"'))
         if not p.is_file():
-            return messagebox.showerror("l53s", t("nofile"))
+            return self.reject(t("nofile"), self.file)
+        self.empty.pack_forget()
+        self.ready = False
         for v in self.vars.values():
             v.set(t("working"))
 
         def reset():                       # also after an error, or the fields stay "working …"
             for v in self.vars.values():
                 v.set("")
-            self.result.configure(text=" ")
+            self.verdict("")
 
         def done(res):
             for name, h in res.items():
                 self.vars[name].set(h)
+            self.ready = True
             self.check()
-        self.bg(lambda: core.hashes(p), done, self.btn, always=reset)
+        self.bg(lambda cancel: core.hashes(p, cancel), done, busy=self.btn, cancel=threading.Event(),
+                cancelled=self.cancelled, always=reset)
 
     def check(self):
         exp = self.expected.get().strip().lower()
-        if not exp or self.vars["md5"].get() in ("", t("working")):
-            return self.result.configure(text=" ")
+        if not exp or not self.ready:
+            return self.verdict("")
         match = exp in (v.get() for v in self.vars.values())
-        self.result.configure(text=t("hmatch") if match else t("hnomatch"), text_color=C.accent if match else C.danger)
+        self.verdict(t("hmatch") if match else t("hnomatch"), match)
+
+    def verdict(self, text, good=False):
+        """Fade the result in; a mismatch also shakes its head."""
+        if text == self.result.cget("text"):
+            return
+        self.result.configure(text=text or " ")
+        color, anim = C.accent if good else C.danger, animator(self)
+        anim.animate("hash fade", 200, motion.ease_out_cubic,
+                     lambda p: self.result.configure(text_color=motion.lerp_color(C.panel, color, p)))
+        if text and not good and anim.enabled:
+            def shake(p):
+                step = 0 if p >= 1 else (4, -4)[int(p * 6) % 2]
+                self.result.grid_configure(padx=(8 + step, 0))
+            anim.animate("hash shake", 240, motion.lerp_time, shake)
 
 
 class NetworkPage(Page):
@@ -453,31 +565,30 @@ class NetworkPage(Page):
 
     def build(self):
         p = self.panel()
-        r = self.row(p, (14, 6))
-        self.ip_btn = button(r, t("myip"), self.my_ip, width=150)
-        self.ip_btn.pack(side="left")
-        self.speed_btn = button(r, t("speed"), self.speed, width=170)
-        self.speed_btn.pack(side="left", padx=10)
+        r = self.row(p, (tokens.SPACE_L, 6))
+        self.field(r, "HOST", 50)
+        self.ping_btn = button(r, "ping", self.ping, height=tokens.H_CONTROL, width=150)
+        self.ping_btn.pack(side="right", padx=(tokens.SPACE_S, 0))
+        self.ping_host = ctk.CTkEntry(r, height=tokens.H_CONTROL)
+        self.ping_host.insert(0, "google.com")
+        self.ping_host.pack(side="left", fill="x", expand=True)
 
         r = self.row(p, (6, 6))
-        label(r, "HOST>", color=C.accent, bold=True, width=60, anchor="w").pack(side="left")
-        self.ping_host = ctk.CTkEntry(r, height=36, width=260)
-        self.ping_host.insert(0, "google.com")
-        self.ping_host.pack(side="left", padx=(0, 10))
-        self.ping_btn = button(r, "ping", self.ping, width=120)
-        self.ping_btn.pack(side="left")
-
-        r = self.row(p, (6, 14))
-        label(r, "PORT>", color=C.accent, bold=True, width=60, anchor="w").pack(side="left")
-        self.port_host = ctk.CTkEntry(r, height=36, width=186)
-        self.port_host.insert(0, "localhost")
-        self.port_host.pack(side="left")
-        self.port = ctk.CTkEntry(r, height=36, width=68)
+        self.field(r, "PORT", 50)
+        self.port_btn = button(r, t("checkport"), self.check_port, height=tokens.H_CONTROL, width=150)
+        self.port_btn.pack(side="right", padx=(tokens.SPACE_S, 0))
+        self.port = ctk.CTkEntry(r, height=tokens.H_CONTROL, width=70)
         self.port.insert(0, "80")
-        self.port.pack(side="left", padx=(6, 10))
-        self.port_btn = button(r, t("checkport"), self.check_port, width=150)
-        self.port_btn.pack(side="left")
+        self.port.pack(side="right", padx=(6, 0))
+        self.port_host = ctk.CTkEntry(r, height=tokens.H_CONTROL)
+        self.port_host.insert(0, "localhost")
+        self.port_host.pack(side="left", fill="x", expand=True)
+        _, (self.ip_btn, self.speed_btn) = self.action_row((t("myip"), self.my_ip), [(t("speed"), self.speed)],
+                                                           parent=p)
+        self.on_enter(self.ping_btn, self.ping_host)
+        self.on_enter(self.port_btn, self.port_host, self.port)
         self.term = self.terminal()
+        self.empty_state(self.term, "e_network")
 
     def my_ip(self):
         self.term.run("ipconfig --short")
@@ -492,8 +603,11 @@ class NetworkPage(Page):
 
         def done(res):
             for name, ip in zip((t("local"), t("public")), res):
-                self.term.ok(f"{name:<12} {ip}") if ip else self.term.err(f"{name:<12} {t('na')}")
-        self.bg(work, done, self.ip_btn)
+                if ip:
+                    self.term.out_copy(f"[+] {name:<12} ", ip, tag="ok")
+                else:
+                    self.term.err(f"{name:<12} {t('na')}")
+        self.bg(work, done, busy=self.ip_btn)
 
     def speed(self):
         self.term.run("speedtest --download")
@@ -503,51 +617,50 @@ class NetworkPage(Page):
             mbps, total, secs = res
             self.term.ok(f"{mbps:.1f} Mbit/s")
             self.term.out(f"    {human(total)} / {secs:.1f} s", "dim")
-        self.bg(core.speedtest, done, self.speed_btn)
+        self.bg(core.speedtest, done, busy=self.speed_btn, cancel=threading.Event(), cancelled=self.cancelled)
 
     def ping(self):
         host = self.ping_host.get().strip()
+        if not core.valid_host(host):
+            return self.reject(t("invalid"), self.ping_host)
         self.term.run(f"ping -n 4 {host}")
         self.term.info(t("working"))
-        self.bg(lambda: core.ping(host), lambda text: self.term.out(text), self.ping_btn)
+        self.bg(lambda: core.ping(host), lambda text: self.term.out(text), busy=self.ping_btn)
 
     def check_port(self):
-        host = self.port_host.get().strip()
-        try:
-            port = int(self.port.get())
-        except ValueError:
-            return messagebox.showerror("l53s", t("invalid"))
+        host, port = self.port_host.get().strip(), core.parse_port(self.port.get())
+        if not core.valid_host(host):
+            return self.reject(t("invalid"), self.port_host)
+        if port is None:
+            return self.reject(t("bad_port"), self.port)
         self.term.run(f"portscan {host}:{port}")
 
         def done(is_open):
             self.term.ok(t("p_open", port, host)) if is_open else self.term.warn(t("closed", port, host))
-        self.bg(lambda: core.port_open(host, port), done, self.port_btn)
+        self.bg(lambda: core.port_open(host, port), done, busy=self.port_btn)
 
 
 class CleanupPage(Page):
     key = "cleanup"
     category = "system"
+    ALWAYS_ASK = 1 << 30           # deleting this much for good is confirmed whatever the settings say
 
     def build(self):
         p = self.panel()
-        section(p, t("emptyf")).pack(anchor="w", padx=16, pady=(12, 0))
+        section(p, t("emptyf")).pack(anchor="w", padx=tokens.SPACE_L, pady=(tokens.SPACE_M, 0))
         self.folder = self.folder_row(p)
-        r = self.row(p, (0, 14))
-        self.scan_btn = button(r, t("scan"), self.scan_empty, kind="ghost", width=140)
-        self.scan_btn.pack(side="left")
-        self.remove_btn = button(r, t("remove"), self.remove_empty, width=140)
-        self.remove_btn.pack(side="left", padx=10)
+        _, (self.scan_btn, self.remove_btn) = self.action_row(
+            (t("scan"), self.scan_empty), danger=[(t("remove"), self.remove_empty)], parent=p)
+        self.on_enter(self.scan_btn, self.folder.entry)
 
         p = self.panel()
-        section(p, t("tempf")).pack(anchor="w", padx=16, pady=(12, 0))
-        label(p, str(core.temp_dir()), muted=True).pack(anchor="w", padx=16, pady=(4, 0))
-        label(p, t("temp_note"), color=C.warn, size=12).pack(anchor="w", padx=16, pady=(2, 0))
-        r = self.row(p, (10, 14))
-        self.tscan_btn = button(r, t("scan"), self.scan_temp, kind="ghost", width=140)
-        self.tscan_btn.pack(side="left")
-        self.clean_btn = button(r, t("clean"), self.clean_temp, kind="danger", width=140)
-        self.clean_btn.pack(side="left", padx=10)
+        section(p, t("tempf")).pack(anchor="w", padx=tokens.SPACE_L, pady=(tokens.SPACE_M, 0))
+        self.note_line(p, str(core.temp_dir()), (tokens.SPACE_XS, 0))
+        self.note_line(p, t("temp_note"), (2, 0), color=C.warn)
+        _, (self.tscan_btn, self.clean_btn) = self.action_row(
+            (t("scan"), self.scan_temp), danger=[(t("clean"), self.clean_temp)], parent=p)
         self.term = self.terminal()
+        self.empty_state(self.term, "e_cleanup")
         self.empty, self.temp = [], []
 
     def scan_empty(self):
@@ -561,17 +674,16 @@ class CleanupPage(Page):
             for f in res:
                 self.term.out(f"    {f}")
             self.term.ok(f"{len(res)}") if res else self.term.ok(t("noempty"))
-        self.bg(lambda: core.empty_folders(folder), done, self.scan_btn)
+        self.bg(lambda: core.empty_folders(folder), done, self.remove_btn, busy=self.scan_btn)
 
     def remove_empty(self):
         if not self.empty:
             return self.scan_empty()
-        if not self.confirm(t("rm_q", len(self.empty))):
+        if not self.confirm(t("rm_q", len(self.empty)), danger=True):
             return
         folders, self.empty = self.empty, []
-        self.bg(lambda: core.remove_folders(folders),
-                lambda n: self.term.ok(t("removed", n)),
-                self.scan_btn, self.remove_btn)
+        self.bg(lambda: core.remove_folders(folders), lambda n: self.term.ok(t("removed", n)),
+                self.scan_btn, busy=self.remove_btn)
 
     def scan_temp(self):
         self.term.run("find %TEMP% --older-than 24h")
@@ -584,17 +696,19 @@ class CleanupPage(Page):
             if len(res) > limit:
                 self.term.out(f"    {t('temp_more', len(res) - limit)}", "dim")
             self.term.ok(t("tempinfo", len(res), human(sum(s for _, s in res))))
-        self.bg(core.old_temp_files, done, self.tscan_btn)
+        self.bg(core.old_temp_files, done, self.clean_btn, busy=self.tscan_btn)
 
     def clean_temp(self):
         if not self.temp:
             return self.scan_temp()
-        if self.confirm(t("temp_q", len(self.temp), human(sum(s for _, s in self.temp)))):
-            files, self.temp = self.temp, []
-            self.term.run("rm %TEMP% --older-than 24h")
-            self.bg(lambda: core.delete_files(files),
-                    lambda freed: self.term.ok(t("freed", human(freed))),
-                    self.tscan_btn, self.clean_btn)
+        size = sum(s for _, s in self.temp)
+        if self.settings["confirm_temp"] or size > self.ALWAYS_ASK:
+            if not self.confirm(t("temp_q", len(self.temp), human(size)), danger=True):
+                return
+        files, self.temp = self.temp, []
+        self.term.run("rm %TEMP% --older-than 24h")
+        self.bg(lambda: core.delete_files(files), lambda freed: self.term.ok(t("freed", human(freed))),
+                self.tscan_btn, busy=self.clean_btn)
 
 
 class NotesPage(Page):
@@ -605,51 +719,47 @@ class NotesPage(Page):
         self.notes = core.load_notes()
         self.editing = None
         self._exists = {}          # path -> bool, filled off-thread so the search never blocks
+        self._rows = {}            # id(note) -> (note, copy of its content, row frame, path label)
         self._search_job = None
         p = self.panel()
-        section(p, t("new")).pack(anchor="w", padx=16, pady=(12, 0))
+        section(p, t("new")).pack(anchor="w", padx=tokens.SPACE_L, pady=(tokens.SPACE_M, 0))
+        entries = []
+        for name, ph, pady in (("NAME", "n_name", (10, 4)), ("PATH", "n_path", (4, 4)), ("NOTE", "n_note", (4, 4))):
+            r = self.row(p, pady)
+            self.field(r, name, 50)
+            if name == "PATH":
+                for text, cmd in (("n_file", self.pick_file), ("n_folder", self.pick_folder)):
+                    button(r, t(text), cmd, kind="ghost", height=tokens.H_CONTROL).pack(
+                        side="right", padx=(tokens.SPACE_S, 0))
+            entry = ctk.CTkEntry(r, height=tokens.H_CONTROL, placeholder_text=t(ph))
+            entry.pack(side="left", fill="x", expand=True)
+            entry.bind("<Escape>", lambda e: self.stop_editing())
+            entries.append(entry)
+        self.name, self.path, self.note = entries
+        _, (self.save_btn, self.stop_btn) = self.action_row((t("save"), self.save), [(t("cancel"), self.stop_editing)],
+                                                            parent=p)
+        self.stop_btn.pack_forget()
+        self.on_enter(self.save_btn, *entries)
 
-        r = self.row(p, (10, 4))
-        label(r, "NAME>", color=C.accent, bold=True, width=60, anchor="w").pack(side="left")
-        self.name = ctk.CTkEntry(r, height=36, placeholder_text=t("n_name"))
-        self.name.pack(side="left", fill="x", expand=True)
-
-        r = self.row(p, (4, 4))
-        label(r, "PATH>", color=C.accent, bold=True, width=60, anchor="w").pack(side="left")
-        self.path = ctk.CTkEntry(r, height=36, placeholder_text=t("n_path"))
-        self.path.pack(side="left", fill="x", expand=True)
-        button(r, t("n_folder"), self.pick_folder, kind="ghost", width=120).pack(side="left", padx=(10, 0))
-        button(r, t("n_file"), self.pick_file, kind="ghost", width=110).pack(side="left", padx=(8, 0))
-
-        r = self.row(p, (4, 4))
-        label(r, "NOTE>", color=C.accent, bold=True, width=60, anchor="w").pack(side="left")
-        self.note = ctk.CTkEntry(r, height=36, placeholder_text=t("n_note"))
-        self.note.pack(side="left", fill="x", expand=True)
-
-        r = self.row(p, (8, 14))
-        self.save_btn = button(r, t("save"), self.save, width=150)
-        self.save_btn.pack(side="left")
-
-        r = self.row(self, (0, 8), padx=0)
-        label(r, "FIND>", color=C.accent, bold=True, width=60, anchor="w").pack(side="left")
-        self.search = ctk.CTkEntry(r, height=34, width=300, placeholder_text=t("search"))
-        self.search.pack(side="left")
-        self.search.bind("<KeyRelease>", lambda e: self._search_changed())
+        r = self.row(self, (0, tokens.SPACE_S), padx=0)
+        self.field(r, "FIND", 50)
         self.count = label(r, "", muted=True)
-        self.count.pack(side="right")
+        self.count.pack(side="right", padx=(tokens.SPACE_M, 0))
+        self.search = ctk.CTkEntry(r, height=tokens.H_CONTROL, placeholder_text=t("search"))
+        self.search.pack(side="left", fill="x", expand=True)
+        self.search.bind("<KeyRelease>", lambda e: self._search_changed())
+        self.initial_focus = self.search
 
         self.list = ScrollFrame(self, border_width=1, fg_color=C.term)
         self.list.pack(fill="both", expand=True)
+        self.nothing = label(self.list, f"[*] {t('n_empty')}", muted=True)
         self.render()
         self._recheck_paths()
 
     def _search_changed(self):
         if self._search_job:
-            try:
-                self.after_cancel(self._search_job)
-            except tk.TclError:
-                pass
-        self._search_job = self.after(200, self.render)   # debounce: don't re-render per keystroke
+            self.cancel_later(self._search_job)
+        self._search_job = self.later(200, self.render)   # debounce: don't re-render per keystroke
 
     def _recheck_paths(self):
         """Check each note's path once, off the UI thread, so a note on a slow network
@@ -667,7 +777,8 @@ class NotesPage(Page):
 
         def done(cache):
             self._exists = cache
-            self.render()
+            for note, _, _, path_label in self._rows.values():
+                self._show_path(note, path_label)
         self.bg(work, done, failed=lambda e: None)
 
     def pick_folder(self):
@@ -684,80 +795,108 @@ class NotesPage(Page):
         if not self.name.get().strip():
             self.name.insert(0, Path(path).name or str(path))
 
+    def _store(self, notes):
+        """Write the notes; the list in memory only changes if that worked."""
+        try:
+            core.save_notes(notes)
+        except OSError as e:
+            self._job_failed(e)
+            return False
+        self.notes = notes
+        self.render()
+        return True
+
     def save(self):
         name, path, note = self.name.get().strip(), self.path.get().strip().strip('"'), self.note.get().strip()
         if not name or not path:
-            return messagebox.showwarning("l53s", t("n_need"))
+            return self.reject(t("n_need"), *(e for e, v in ((self.name, name), (self.path, path)) if not v))
         if not Path(path).exists():
-            return messagebox.showerror("l53s", t("n_gone", path))
+            return self.reject(t("n_gone", path), self.path)
         lname = name.lower()
         # overwriting a different entry with the same name must be confirmed, not silent
         if any(n["name"].lower() == lname and n["name"] != self.editing for n in self.notes):
             if not self.confirm(t("n_exists", name)):
                 return
-        self.notes = [n for n in self.notes
-                      if n["name"].lower() != lname and n["name"] != self.editing]
-        self.notes.append({"name": name, "path": path, "note": note})
-        self.notes.sort(key=lambda n: n["name"].lower())
-        try:
-            core.save_notes(self.notes)
-        except OSError as e:
-            return messagebox.showerror("l53s", t("error", e))
+        notes = [n for n in self.notes if n["name"].lower() != lname and n["name"] != self.editing]
+        notes.append({"name": name, "path": path, "note": note})
+        notes.sort(key=lambda n: n["name"].lower())
+        if self._store(notes):
+            self.stop_editing()
+            self.toast(t("saved_ok"))
+            self._recheck_paths()
+
+    def stop_editing(self):
+        """Empty the form; also cancels editing an entry."""
         self.editing = None
         for entry in (self.name, self.path, self.note):
             entry.delete(0, "end")
-        self.save_btn.configure(text=f"[ {t('save').upper()} ]")
-        self.render()
-        self._recheck_paths()
+        self.save_btn.configure(text=widgets.bracket(t("save")))
+        self.stop_btn.pack_forget()
+        self.search.focus_set()
 
     def edit(self, n):
         self.editing = n["name"]
         for entry, key in ((self.name, "name"), (self.path, "path"), (self.note, "note")):
             entry.delete(0, "end")
             entry.insert(0, n.get(key, ""))
-        self.save_btn.configure(text=f"[ {t('save').upper()} * ]")
-        self.name.focus()
+        self.save_btn.configure(text=widgets.bracket(f"{t('save')} *"))
+        self.stop_btn.pack(side="left", padx=(tokens.SPACE_S, 0))
+        self.name.focus_set()
 
     def delete(self, n):
-        if self.confirm(t("n_del_q", n["name"])):
-            self.notes = [x for x in self.notes if x is not n]
-            try:
-                core.save_notes(self.notes)
-            except OSError as e:
-                return messagebox.showerror("l53s", t("error", e))
-            self.render()
+        if self.confirm(t("n_del_q", n["name"]), danger=True):
+            self._store([x for x in self.notes if x is not n])
 
     def open(self, n):
         if not Path(n["path"]).exists():
-            return messagebox.showerror("l53s", t("n_gone", n["path"]))
+            return self.toast(t("n_gone", n["path"]), "warn", 5000)
         core.open_in_explorer(n["path"])
 
+    # ── the list: one row per note, made once; searching only packs and unpacks them ──
     def render(self):
-        for w in self.list.winfo_children():
-            w.destroy()
+        known = {id(n) for n in self.notes}
+        for key in [k for k in self._rows if k not in known]:
+            self._rows.pop(key)[2].destroy()
         query = self.search.get().strip().lower()
-        shown = [n for n in self.notes if not query or query in (n["name"] + n["path"] + (n.get("note") or "")).lower()]
+        shown = [n for n in self.notes if query in (n["name"] + n["path"] + (n.get("note") or "")).lower()]
         self.count.configure(text=t("n_count", len(shown)))
+        self.nothing.pack_forget()
         if not self.notes:
-            label(self.list, f"[*] {t('n_empty')}", muted=True).pack(anchor="w", padx=10, pady=8)
+            self.nothing.pack(anchor="w", padx=10, pady=8)
+        for _, _, row, _ in self._rows.values():
+            row.pack_forget()
         for n in shown:
-            exists = self._exists.get(n["path"], True)   # from the cached check, never blocks here
-            item = ctk.CTkFrame(self.list, border_width=1, fg_color=C.panel2)
-            item.pack(fill="x", padx=6, pady=4)
-            buttons = ctk.CTkFrame(item, fg_color="transparent")
-            buttons.pack(side="right", padx=10, pady=8)
-            button(buttons, t("open"), lambda n=n: self.open(n), width=110, height=32).pack(side="left")
-            button(buttons, t("edit"), lambda n=n: self.edit(n), kind="ghost", width=110, height=32).pack(side="left", padx=6)
-            button(buttons, "x", lambda n=n: self.delete(n), kind="danger", width=44, height=32).pack(side="left")
-            info = ctk.CTkFrame(item, fg_color="transparent")
-            info.pack(side="left", fill="x", expand=True, padx=12, pady=8)
-            label(info, f"▸ {n['name']}", color=C.accent, bold=True, size=14, anchor="w").pack(anchor="w")
-            path_text = n["path"] if exists else f"[-] {t('n_missing')}:  {n['path']}"
-            label(info, path_text, color=None if exists else C.danger, muted=exists, size=12, anchor="w").pack(anchor="w")
-            if n.get("note"):
-                label(info, f"// {n['note']}", size=12, anchor="w", wraplength=520, justify="left").pack(anchor="w")
-            for w in (item, info, *info.winfo_children()):
-                w.bind("<Double-Button-1>", lambda e, n=n: self.open(n))
+            self._row_of(n).pack(fill="x", padx=6, pady=4)
+
+    def _row_of(self, n):
+        old = self._rows.get(id(n))
+        if old and old[1] == n:
+            return old[2]
+        if old:
+            old[2].destroy()
+        item = ctk.CTkFrame(self.list, border_width=1, fg_color=C.panel2)
+        buttons = ctk.CTkFrame(item, fg_color="transparent")
+        buttons.pack(side="right", padx=10, pady=8)
+        button(buttons, t("open"), lambda: self.open(n), height=tokens.H_SMALL).pack(side="left")
+        button(buttons, t("edit"), lambda: self.edit(n), kind="ghost", height=tokens.H_SMALL).pack(side="left", padx=6)
+        button(buttons, "x", lambda: self.delete(n), kind="danger", width=44, height=tokens.H_SMALL).pack(side="left")
+        info = ctk.CTkFrame(item, fg_color="transparent")
+        info.pack(side="left", fill="x", expand=True, padx=tokens.SPACE_M, pady=8)
+        label(info, f"▸ {n['name']}", color=C.accent, bold=True, size=14, anchor="w").pack(anchor="w")
+        path = auto_wrap(label(info, "", size=tokens.FONT_SMALL, anchor="w"), 8)
+        path.pack(anchor="w")
+        self._show_path(n, path)
+        if n.get("note"):
+            auto_wrap(label(info, f"// {n['note']}", size=tokens.FONT_SMALL, anchor="w"), 8).pack(anchor="w")
+        for w in (item, info, *info.winfo_children()):
+            w.bind("<Double-Button-1>", lambda e: self.open(n))
+        self._rows[id(n)] = (n, dict(n), item, path)
+        return item
+
+    def _show_path(self, n, lab):
+        exists = self._exists.get(n["path"], True)   # from the cached check, never blocks here
+        lab.configure(text=n["path"] if exists else f"[-] {t('n_missing')}:  {n['path']}",
+                      text_color=C.muted if exists else C.danger)
 
 
 class DownloadPage(Page):
@@ -772,63 +911,63 @@ class DownloadPage(Page):
 
     def build(self):
         p = self.panel()
-        r = self.row(p, (14, 6))
-        label(r, "URL>", color=C.accent, bold=True, width=50, anchor="w").pack(side="left")
-        self.url = ctk.CTkEntry(r, height=38, placeholder_text="https://youtube.com/watch?v=…")
+        r = self.row(p, (tokens.SPACE_L, 6))
+        self.field(r, "URL", 50)
+        self.url = ctk.CTkEntry(r, height=tokens.H_CONTROL, placeholder_text="https://youtube.com/watch?v=…")
         self.url.pack(side="left", fill="x", expand=True)
+        self.initial_focus = self.url
 
         r = self.row(p, (6, 6))
-        label(r, "FMT>", color=C.accent, bold=True, width=50, anchor="w").pack(side="left")
-        self.fmt = ctk.CTkSegmentedButton(r, values=["MP3", "MP4"], height=36, command=self.switch_fmt)
+        self.field(r, "FMT", 50)
+        self.fmt = ctk.CTkSegmentedButton(r, values=["MP3", "MP4"], height=tokens.H_CONTROL, command=self.switch_fmt)
         self.fmt.set("MP3")
         self.fmt.pack(side="left")
-        self.quality = ctk.CTkOptionMenu(r, values=self.VIDEO_Q, height=36, width=120)
-        self.quality.set("Best")
-
-        r = self.row(p, (6, 6))
-        label(r, "LOGIN>", color=C.accent, bold=True, width=50, anchor="w").pack(side="left")
+        self.quality = ctk.CTkOptionMenu(r, values=self.VIDEO_Q, height=tokens.H_CONTROL, width=120)
+        self.quality.pack(side="left", padx=(10, 0))
         self.cookies = ctk.CTkOptionMenu(r, values=["Off", "Chrome", "Edge", "Firefox", "Brave", "Opera"],
-                                         height=36, width=130)
+                                         height=tokens.H_CONTROL, width=130)
         self.cookies.set("Off")
-        self.cookies.pack(side="left")
-        label(r, "// " + t("login_hint"), muted=True, size=12).pack(side="left", padx=(12, 0))
+        self.cookies.pack(side="right")
+        self.field(r, "LOGIN").pack_configure(side="right")
+        self.note_line(p, "// " + t("login_hint"), (0, 0))
 
         self.folder = self.folder_row(p, core.DOWNLOADS)
-        r = self.row(p, (0, 10))
-        self.btn = button(r, t("download_now"), self.start, width=170)
-        self.btn.pack(side="left")
-        label(p, "// " + t("dl_retry"), muted=True, size=12, wraplength=620,
-              justify="left").pack(anchor="w", padx=16, pady=(0, 4))
-        self.note = label(p, "", muted=True, size=12, wraplength=620, justify="left")
-        self.note.pack(anchor="w", padx=16, pady=(0, 10))
+        _, (self.btn,) = self.action_row((t("download_now"), self.start), parent=p)
+        self.on_enter(self.btn, self.url, self.folder.entry)
+        self.note_line(p, "// " + t("dl_retry"), (0, tokens.SPACE_XS))
+        self.note = self.note_line(p, "", (0, 10))
         self.term = self.terminal()
+        self.empty_state(self.term, "e_download")
         self.switch_fmt("MP3")
-        self.check_env()
+        self._checked = False
+        tk.Misc.bind(self, "<Map>", lambda e: self.check_env(), add="+")
 
     def switch_fmt(self, value):
         # same dropdown serves both: resolutions for MP4, bitrates for MP3
-        if value == "MP4":
-            self.quality.configure(values=self.VIDEO_Q)
-            self.quality.set("Best")
-        else:
-            self.quality.configure(values=self.AUDIO_Q)
-            self.quality.set("192k")
-        self.quality.pack(side="left", padx=(10, 0))
+        video = value == "MP4"
+        self.quality.configure(values=self.VIDEO_Q if video else self.AUDIO_Q)
+        self.quality.set("Best" if video else "192k")
 
     def check_env(self):
-        if not media.ytdlp_version():
-            self.note.configure(text="[!] " + t("no_ytdlp"), text_color=C.danger)
-        elif not media.find_ffmpeg():
-            self.note.configure(text="[!] " + t("no_ffmpeg"), text_color=C.accent)
-        else:
-            self.note.configure(text="// yt-dlp " + media.ytdlp_version() + "  ·  " + t("ff_ok"), text_color=C.muted)
+        """Say what is missing. In a thread: loading yt-dlp takes a second the first time."""
+        if self._checked:
+            return
+        self._checked = True
+
+        def done(found):
+            version, ffmpeg = found
+            if not version:
+                self.note.configure(text="[!] " + t("no_ytdlp"), text_color=C.danger)
+            elif not ffmpeg:
+                self.note.configure(text="[!] " + t("no_ffmpeg"), text_color=C.warn)
+            else:
+                self.note.configure(text=f"// yt-dlp {version}  ·  {t('ff_ok')}", text_color=C.muted)
+        self.bg(lambda: (media.ytdlp_version(), media.find_ffmpeg()), done, failed=lambda e: None)
 
     def start(self):
         url = self.url.get().strip()
         if not url:
-            return
-        if not media.ytdlp_version():
-            return messagebox.showerror("l53s", t("no_ytdlp"))
+            return self.reject(t("need_url"), self.url)
         folder = self.get_folder(self.folder)
         if not folder:
             return
@@ -842,7 +981,13 @@ class DownloadPage(Page):
         cookies = None if browser == "off" else browser
         self.term.run(f"download --{fmt} -q {qsel} \"{url}\"")
 
-        progress = self.throttled(self.term.progress)      # one live line, not thousands
+        def show(text):                    # one live line, not thousands
+            self.term.progress(text)
+            try:
+                self.job_progress(self.btn, float(text.split("%")[0]) / 100)
+            except ValueError:
+                pass
+        progress = self.throttled(show)
         lines = {"ok": self.term.ok, "info": self.term.info, "warn": self.term.warn}
 
         def on_line(tag, text):            # called from the yt-dlp thread
@@ -851,15 +996,20 @@ class DownloadPage(Page):
             else:
                 self.post(lines.get(tag, self.term.out), text)
 
+        def work(cancel):
+            if not media.ytdlp_version():
+                raise RuntimeError(t("no_ytdlp"))
+            return media.download(url, fmt, quality, folder, on_line, cookies, bitrate, cancel)
+
         def failed(error):
             if isinstance(error, media.BotCheck):
                 self.term.err(t("bot_check"))
             elif isinstance(error, media.NeedFfmpeg):
                 self.term.err(t("need_ffmpeg"))
             else:
-                self.term.err(str(error) or type(error).__name__)
-        self.bg(lambda: media.download(url, fmt, quality, folder, on_line, cookies, bitrate),
-                lambda title: self.term.ok(t("dl_saved", title)), self.btn, failed=failed)
+                self.term.error(error)
+        self.bg(work, lambda title: self.term.ok(t("dl_saved", title)), busy=self.btn, cancel=threading.Event(),
+                cancelled=self.cancelled, failed=failed, text=t("job_download"))
 
 
 class ConvertPage(Page):
@@ -869,29 +1019,25 @@ class ConvertPage(Page):
     def build(self):
         p = self.panel()
         self.files = []
-        r = self.row(p, (14, 6))
-        self.pick_btn = button(r, t("pick_videos"), self.pick, kind="ghost", width=170)
-        self.pick_btn.pack(side="left")
-        label(r, "BITRATE>", color=C.accent, bold=True).pack(side="left", padx=(16, 8))
-        self.bitrate = ctk.CTkOptionMenu(r, values=["128k", "192k", "256k", "320k"], height=36, width=110)
+        self.folder = self.folder_row(p)
+        self.note_line(p, "// " + t("convert_hint"), (0, 6))
+        r = self.row(p, (0, 6))
+        self.field(r, "BITRATE")
+        self.bitrate = ctk.CTkOptionMenu(r, values=["128k", "192k", "256k", "320k"], height=tokens.H_CONTROL, width=110)
         self.bitrate.set("192k")
         self.bitrate.pack(side="left")
-
-        self.folder = self.folder_row(p)
-        label(p, "// " + t("convert_hint"), muted=True, size=12).pack(anchor="w", padx=16, pady=(0, 6))
-        r = self.row(p, (0, 14))
-        self.btn = button(r, t("convert_now"), self.start, width=170)
-        self.btn.pack(side="left")
-        self.note = label(p, "", muted=True, size=12)
-        self.note.pack(anchor="w", padx=16, pady=(0, 10))
+        _, (self.btn, self.pick_btn) = self.action_row(
+            (t("convert_now"), self.start), [(t("pick_videos"), self.pick)], parent=p)
+        self.note = self.note_line(p, "", (0, 10))
         self.term = self.terminal()
+        self.empty_state(self.term, "e_convert")
         if not media.find_ffmpeg():
-            self.note.configure(text="[!] " + t("no_ffmpeg"), text_color=C.danger)
+            self.note.configure(text="[!] " + t("no_ffmpeg"), text_color=C.warn)
 
     def pick(self):
         chosen = filedialog.askopenfilenames(
             filetypes=[("Video / audio", "*.mp4 *.mkv *.avi *.mov *.webm *.m4a *.wav *.flac *.aac"),
-                       ("All files", "*.*")])
+                       ("*.*", "*.*")])
         if chosen:
             self.files = list(chosen)
             self.term.run(f"queue {len(self.files)} file(s)")
@@ -902,33 +1048,35 @@ class ConvertPage(Page):
         if not self.files:
             return self.pick()
         if not media.find_ffmpeg():
-            return messagebox.showerror("l53s", t("no_ffmpeg"))
+            return self.toast(t("no_ffmpeg"), "warn", 6000)
         # empty folder field = save next to each file (not the current working dir)
-        raw = self.folder.get().strip().strip('"')
-        out = Path(raw).expanduser() if raw else None
-        if out is not None and not out.is_dir():
-            return messagebox.showerror("l53s", t("nofolder", out))
+        out = None
+        if self.folder.get().strip():
+            out = self.get_folder(self.folder)
+            if not out:
+                return
         bitrate = self.bitrate.get()
         files = list(self.files)
 
-        def on_line(tag, text):
-            self.post(self.term.info, text)
-
-        def work():
-            done = []
-            for f in files:
+        def work(cancel):
+            done = 0
+            for i, f in enumerate(files):
+                self.post(self.job_progress, self.btn, i / len(files))
                 try:
-                    dest = media.to_mp3(f, out, bitrate, on_line)
+                    dest = media.to_mp3(f, out, bitrate, lambda tag, text: self.post(self.term.info, text), cancel)
                     self.post(self.term.ok, f"→ {dest.name}")
-                    done.append(dest)
+                    done += 1
+                except media.Cancelled:
+                    raise
                 except Exception as e:
-                    self.post(self.term.err, f"{Path(f).name}: {e}")
+                    self.post(self.term.error, e, f"{Path(f).name}: ")
             return done
 
         def finished(done):
-            self.term.ok(t("converted", len(done)))
+            self.term.ok(t("converted", done))
             self.files = []
-        self.bg(work, finished, self.btn, self.pick_btn)
+        self.bg(work, finished, self.pick_btn, busy=self.btn, cancel=threading.Event(), cancelled=self.cancelled,
+                text=t("job_convert"))
 
 
 class BackupPage(Page):
@@ -937,68 +1085,52 @@ class BackupPage(Page):
 
     def build(self):
         p = self.panel()
-        section(p, t("bk_create")).pack(anchor="w", padx=16, pady=(12, 4))
-        label(p, "// " + t("bk_hint"), muted=True, size=12, wraplength=620,
-              justify="left").pack(anchor="w", padx=16, pady=(0, 6))
+        section(p, t("bk_create")).pack(anchor="w", padx=tokens.SPACE_L, pady=(tokens.SPACE_M, 4))
+        self.note_line(p, "// " + t("bk_hint"), (0, 6))
         self.folder = self.folder_row(p, core.DOWNLOADS)
-        r = self.row(p, (0, 14))
-        self.save_btn = button(r, t("bk_save"), self.save, width=200)
-        self.save_btn.pack(side="left")
+        _, (self.save_btn,) = self.action_row((t("bk_save"), self.save), parent=p)
+        self.on_enter(self.save_btn, self.folder.entry)
 
         p = self.panel()
-        section(p, t("bk_restore")).pack(anchor="w", padx=16, pady=(12, 4))
-        label(p, "// " + t("bk_restore_hint"), muted=True, size=12, wraplength=620,
-              justify="left").pack(anchor="w", padx=16, pady=(0, 6))
-        r = self.row(p, (0, 14))
-        self.load_btn = button(r, t("bk_pick"), self.restore, kind="ghost", width=200)
-        self.load_btn.pack(side="left")
+        section(p, t("bk_restore")).pack(anchor="w", padx=tokens.SPACE_L, pady=(tokens.SPACE_M, 4))
+        self.note_line(p, "// " + t("bk_restore_hint"), (0, 6))
+        _, (self.load_btn,) = self.action_row((t("bk_pick"), self.restore), parent=p)
 
         self.term = self.terminal()
+        self.empty_state(self.term, "e_backup")
 
     def save(self):
         folder = self.get_folder(self.folder)
         if not folder:
             return
+        self._root().save_now()            # what was changed a moment ago belongs in the backup too
         if not core.backup_targets():
             return self.term.err(t("bk_none"))
         self.term.run(f'backup --save "{folder}"')
         self.bg(lambda: core.make_backup(folder),
-                lambda path: self.term.ok(t("bk_done", path)), self.save_btn)
+                lambda path: self.term.ok(t("bk_done", path)), busy=self.save_btn)
 
     def restore(self):
         path = filedialog.askopenfilename(
             title="l53s backup",
             initialdir=str(core.DOWNLOADS),
-            filetypes=[("l53s backup", "*.zip"), ("All files", "*.*")])
-        if not path:
+            filetypes=[("l53s backup", "*.zip"), ("*.*", "*.*")])
+        if not path or not self.confirm(t("bk_confirm"), danger=True):
             return
-        if not self.confirm(t("bk_confirm")):
-            return
+        app = self._root()
+        app.save_now()                     # nothing may be written after the restore any more
         self.term.run(f'backup --restore "{path}"')
 
-        def work():
-            try:
-                return ("ok", core.restore_backup(path))
-            except Exception:
-                return ("bad", 0)
-
-        def done(res):
-            tag, count = res
-            if tag == "bad":
-                return self.term.err(t("bk_bad"))
+        def done(count):
             self.term.ok(t("bk_restored", count))
             # reload the restored data into memory and rebuild the UI, so settings,
             # language and notes can't be overwritten by the still-open old state
             brand.load()
             i18n.load()
-            app = self.winfo_toplevel()
-            if hasattr(app, "_reload"):
-                app.load_tool_settings()
-                app._reload()
-            else:
-                messagebox.showinfo("l53s", t("bk_restart"))
-
-        self.bg(work, done, self.load_btn)
+            app.load_tool_settings()
+            app._reload()
+        self.bg(lambda: core.restore_backup(path), done, busy=self.load_btn,
+                failed=lambda e: self.term.err(t("bk_bad")))
 
 
 class IPLookupPage(Page):
@@ -1007,24 +1139,26 @@ class IPLookupPage(Page):
 
     def build(self):
         p = self.panel()
-        r = self.row(p, (14, 14))
-        label(r, "IP>", color=C.accent, bold=True, width=60, anchor="w").pack(side="left")
-        self.ip_entry = ctk.CTkEntry(r, height=36, width=280)
-        self.ip_entry.pack(side="left", padx=(0, 10))
-        self.ip_entry.bind("<Return>", lambda e: self.lookup())
-        self.look_btn = button(r, t("lookup"), self.lookup, width=150)
-        self.look_btn.pack(side="left")
+        r = self.row(p, (tokens.SPACE_L, tokens.SPACE_L))
+        self.field(r, "IP", 50)
+        self.look_btn = button(r, t("lookup"), self.lookup, height=tokens.H_CONTROL, width=150)
+        self.look_btn.pack(side="right", padx=(tokens.SPACE_S, 0))
+        self.ip_entry = ctk.CTkEntry(r, height=tokens.H_CONTROL)
+        self.ip_entry.pack(side="left", fill="x", expand=True)
+        self.on_enter(self.look_btn, self.ip_entry)
+        self.initial_focus = self.ip_entry
         self.term = self.terminal()
+        self.empty_state(self.term, "e_iplookup")
 
     def lookup(self):
         target = self.ip_entry.get().strip()
-        if not target:
-            return messagebox.showerror("l53s", t("invalid"))
+        if not core.valid_host(target):
+            return self.reject(t("invalid"), self.ip_entry)
         self.term.run(f"iplookup {target}")
         self.term.info(t("working"))
 
         def done(d):
-            self.term.ok(d.get("query", target))
+            self.term.out_copy("[+] ", d.get("query", target), tag="ok")
             loc = ", ".join(x for x in (d.get("city"), d.get("regionName"), d.get("country")) if x)
             if d.get("zip"):
                 loc = f"{loc}  {d['zip']}"
@@ -1049,7 +1183,7 @@ class IPLookupPage(Page):
                 flags.append(t("flag_mobile"))
             if flags:
                 self.term.warn(f"  {t('f_flags')}: " + ", ".join(flags))
-        self.bg(lambda: core.ip_lookup(target), done, self.look_btn)
+        self.bg(lambda: core.ip_lookup(target), done, busy=self.look_btn)
 
 
 class ProxyCheckPage(Page):
@@ -1058,43 +1192,44 @@ class ProxyCheckPage(Page):
 
     def build(self):
         p = self.panel()
-        r = self.row(p, (12, 6))
-        self.load_btn = button(r, t("p_loadfile"), self.load_file, kind="ghost", width=150)
-        self.load_btn.pack(side="left")
-        self.check_btn = button(r, t("p_check"), self.check, width=130)
-        self.check_btn.pack(side="left", padx=10)
-        box = self.row(p, (0, 4))
-        self.text = ctk.CTkTextbox(box, height=150, font=font(13), fg_color=C.term,
+        box = self.row(p, (tokens.SPACE_M, 0))
+        self.text = ctk.CTkTextbox(box, height=130, font=font(), fg_color=C.term,
                                    border_width=1, border_color=C.line)
         self.text.pack(fill="x")
-        label(self.row(p, (0, 12)), f"// {t('p_paste')}", muted=True, size=12).pack(side="left")
+        self.note_line(p, f"// {t('p_paste')}", (tokens.SPACE_XS, 0))
+        r, (self.check_btn, self.load_btn) = self.action_row(
+            (t("p_check"), self.check), [(t("p_loadfile"), self.load_file)], parent=p)
+        self.bar = ctk.CTkProgressBar(r, height=6)
+        self.bar.set(0)
+        self.bar.pack(side="left", fill="x", expand=True, padx=(tokens.SPACE_L, 0))
+        self.on_enter(self.check_btn, self.text, seq="<Control-Return>")
         self.term = self.terminal()
+        self.empty_state(self.term, "e_proxychk")
 
     def load_file(self):
-        path = filedialog.askopenfilename(
-            filetypes=[("Text", "*.txt *.csv *.log"), ("All files", "*.*")])
+        path = filedialog.askopenfilename(filetypes=[("Text", "*.txt *.csv *.log"), ("*.*", "*.*")])
         if not path:
             return
-        try:
-            content = Path(path).read_text(encoding="utf-8", errors="ignore")
-        except Exception as e:
-            return messagebox.showerror("l53s", t("error", e))
-        self.text.delete("1.0", "end")
-        self.text.insert("1.0", content)
+
+        def done(content):
+            self.text.delete("1.0", "end")
+            self.text.insert("1.0", content)
+        self.bg(lambda: Path(path).read_text(encoding="utf-8", errors="ignore"), done, self.load_btn)
 
     def check(self):
         proxies = core.parse_proxies(self.text.get("1.0", "end"))
         if not proxies:
-            return messagebox.showwarning("l53s", t("p_none"))
+            return self.reject(t("p_none"), self.text)
         self.term.run("proxycheck")
         self.term.info(t("p_found", len(proxies)))
         if any((px.get("scheme") or "").startswith("socks") for px in proxies):
             self.term.warn(t("p_socks"))      # SOCKS are parsed but not tested
 
-        progress = self.throttled(self.term.progress)
-
-        def on_result(done, total, r):
-            progress(t("p_progress", done, total))         # live "12/80 checked"
+        def show(done, total):
+            self.term.progress(t("p_progress", done, total))          # live "12/80 checked"
+            smooth_set(self.bar, done / total)
+            self.job_progress(self.check_btn, done / total)
+        progress = self.throttled(show)
 
         def done(res):
             alive = sorted((r for r in res if r["ok"]), key=lambda r: r["ms"])
@@ -1109,8 +1244,10 @@ class ProxyCheckPage(Page):
                     self.term.out(f"  x {r['proxy']:<30} {r.get('err', '')}", "dim")
             self.term.out("")
             self.term.ok(t("p_summary", len(alive), len(dead), len(res)))
-        self.bg(lambda: core.check_proxies(proxies, on_result=on_result), done,
-                self.check_btn, self.load_btn)
+        self.bg(lambda cancel: core.check_proxies(proxies, on_result=lambda n, total, r: progress(n, total),
+                                                  cancel=cancel),
+                done, self.load_btn, busy=self.check_btn, cancel=threading.Event(), cancelled=self.cancelled,
+                always=lambda: smooth_set(self.bar, 0, animate=False), text=t("job_check"))
 
 
 class LinkScanPage(Page):
@@ -1119,24 +1256,26 @@ class LinkScanPage(Page):
 
     def build(self):
         p = self.panel()
-        r = self.row(p, (14, 6))
-        label(r, "URL>", color=C.accent, bold=True, width=60, anchor="w").pack(side="left")
-        self.url_entry = ctk.CTkEntry(r, height=36, width=380)
-        self.url_entry.pack(side="left", padx=(0, 10))
-        self.url_entry.bind("<Return>", lambda e: self.scan())
-        self.scan_btn = button(r, t("scan"), self.scan, width=130)
-        self.scan_btn.pack(side="left")
+        r = self.row(p, (tokens.SPACE_L, 6))
+        self.field(r, "URL", 50)
+        self.scan_btn = button(r, t("scan"), self.scan, height=tokens.H_CONTROL, width=150)
+        self.scan_btn.pack(side="right", padx=(tokens.SPACE_S, 0))
+        self.url_entry = ctk.CTkEntry(r, height=tokens.H_CONTROL)
+        self.url_entry.pack(side="left", fill="x", expand=True)
+        self.on_enter(self.scan_btn, self.url_entry)
+        self.initial_focus = self.url_entry
         # URL-only by default; following redirects actually opens the link (opt-in)
         r2 = self.row(p, (0, 2))
-        self.follow_sw = ctk.CTkSwitch(r2, text=t("ls_follow"), font=font(13), progress_color=C.accent)
+        self.follow_sw = ctk.CTkSwitch(r2, text=t("ls_follow"), font=font(), progress_color=C.accent)
         self.follow_sw.pack(side="left")
-        label(p, t("ls_note"), muted=True).pack(anchor="w", padx=16, pady=(0, 10))
+        self.note_line(p, t("ls_note"), (0, 10))
         self.term = self.terminal()
+        self.empty_state(self.term, "e_linkscan")
 
     def scan(self):
         url = self.url_entry.get().strip()
         if not url:
-            return messagebox.showerror("l53s", t("invalid"))
+            return self.reject(t("need_url"), self.url_entry)
         fetch = bool(self.follow_sw.get())
         if fetch and not self.confirm(t("ls_warn") + "\n\n" + url):
             return
@@ -1164,7 +1303,7 @@ class LinkScanPage(Page):
             verdict_fn = {"high": self.term.err, "med": self.term.warn, "low": self.term.info,
                           "clean": self.term.ok, "invalid": self.term.err}[v]
             verdict_fn(f"==> {t('v_' + v)}")
-        self.bg(lambda: core.scan_link(url, fetch=fetch), done, self.scan_btn)
+        self.bg(lambda: core.scan_link(url, fetch=fetch), done, busy=self.scan_btn)
 
 
 class TerminalPage(Page):
@@ -1174,25 +1313,24 @@ class TerminalPage(Page):
     def build(self):
         self.session = None
         self._session_id = 0
-        self._hist, self._hix = [], 0
+        self._hist = list(self.settings["term_history_items"]) if self.settings["term_history"] else []
+        self._hix = len(self._hist)
         top = self.panel()
-        r = self.row(top, (12, 10))
+        r = self.row(top, (tokens.SPACE_M, 10))
         self.shell_sel = ctk.CTkSegmentedButton(r, values=[t("trm_ps"), t("trm_cmd")],
                                                 command=lambda *_: self._restart())
-        self.shell_sel.set(t("trm_cmd"))
+        self.shell_sel.set(t("trm_ps" if self.settings["term_default_shell"] == "powershell" else "trm_cmd"))
         self.shell_sel.pack(side="left")
         self.admin_sw = ctk.CTkSwitch(r, text=t("trm_admin"), command=self._toggle_admin,
-                                      font=font(13), progress_color=C.accent)
-        self.admin_sw.pack(side="left", padx=16)
+                                      font=font(), progress_color=C.accent)
+        self.admin_sw.pack(side="left", padx=tokens.SPACE_L)
         if core.is_admin():
             self.admin_sw.select()
             self.admin_sw.configure(state="disabled")
-        button(r, t("trm_restart"), self._restart, kind="ghost", width=130).pack(side="left", padx=10)
-        button(r, t("trm_clear"), lambda: self.term.clear(), kind="ghost", width=110).pack(side="left")
+        button(r, t("trm_restart"), self._restart, kind="ghost").pack(side="right")
         # shortcuts bar: saved multi-command macros, one click runs them all in order
-        self._settings = self.winfo_toplevel().tool_settings
         self._shortcuts = [dict(name=sc["name"], commands=list(sc["commands"]))
-                           for sc in self._settings["shortcuts"]]
+                           for sc in self.settings["shortcuts"]]
         self._sc_bar = ctk.CTkScrollableFrame(self, orientation="horizontal", height=52, fg_color="transparent")
         self._sc_bar.pack(fill="x", pady=(0, 6))
         self._render_shortcuts()
@@ -1200,25 +1338,32 @@ class TerminalPage(Page):
         inp = ctk.CTkFrame(self, fg_color="transparent")
         inp.pack(side="bottom", fill="x", pady=(10, 0))
         label(inp, ">", color=C.accent, bold=True, width=22, anchor="w").pack(side="left")
-        self.cmd = ctk.CTkEntry(inp, height=38, placeholder_text=t("trm_cmd_ph"))
-        self.cmd.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        button(inp, t("trm_clear"), self.clear, kind="ghost", height=tokens.H_CONTROL).pack(
+            side="right", padx=(tokens.SPACE_S, 0))
+        button(inp, t("trm_send"), self._send, height=tokens.H_CONTROL).pack(side="right", padx=(10, 0))
+        self.cmd = ctk.CTkEntry(inp, height=tokens.H_CONTROL, placeholder_text=t("trm_cmd_ph"))
+        self.cmd.pack(side="left", fill="x", expand=True)
         self.cmd.bind("<Return>", lambda e: self._send())
         self.cmd.bind("<Up>", self._hist_up)
         self.cmd.bind("<Down>", self._hist_down)
-        button(inp, t("trm_send"), self._send, width=120).pack(side="left")
+        self.initial_focus = self.cmd
         self.term = self.terminal()
         self.term.enable_input(self._submit_from_terminal)
+        for w in (self.cmd, self.term):
+            w.bind("<Control-l>", self._clear_key)
+            w.bind("<Control-L>", self._clear_key)
+        self.term.hint(t("e_terminal"))
         # a session keeps the job queue open for as long as it lives: look for output less
         # often while it is silent, and even less while the page isn't shown
         self._ui_idle_ms = 250
         tk.Misc.bind(self, "<Map>", lambda e: self._shown(True), add="+")
         tk.Misc.bind(self, "<Unmap>", lambda e: self._shown(False), add="+")
-        self._restart()
-        self.cmd.focus_set()
 
     def _shown(self, visible):
         self._ui_idle_ms = 250 if visible else 500
-        if visible and self._ui_timer is not None:
+        if visible and self._session_id == 0:
+            self._restart()                # the shell starts when the page is opened for the first time
+        elif visible and self._ui_timer is not None:
             self.ui_wake()
 
     def _shell(self):
@@ -1230,17 +1375,18 @@ class TerminalPage(Page):
             return
         if not self.admin_sw.get():
             return
-        if messagebox.askyesno("l53s", t("trm_admin_q")):
+        if self.confirm(t("trm_admin_q")):
             try:
                 core.relaunch_as_admin()
                 top = self.winfo_toplevel()
                 top.after(200, top.destroy)
             except Exception as e:
                 self.admin_sw.deselect()
-                self.term.err(t("error", e))
+                self.term.error(e)
         else:
             self.admin_sw.deselect()
 
+    # ── the session ──
     def _close_session(self):
         if getattr(self, "session", None):
             self.session.close()
@@ -1260,35 +1406,51 @@ class TerminalPage(Page):
                 shell, on_output=lambda text: self.post(self._on_output, sid, text),
                 on_exit=lambda: self.post(self.ui_end))
         except Exception as e:
-            return self.term.err(t("error", e))
+            return self.term.error(e)
         self.ui_begin()                    # listen until on_exit
 
     def _on_output(self, sid, text):
-        if sid == self._session_id:
+        if sid != self._session_id or self.session is None:
+            return
+        if text:
             self.term.write_ansi(text)
+        # a prompt may be held back because an echo is expected behind it; if nothing
+        # follows, the line went to a program and the prompt is shown after all
+        if waiting := self.session.held_back():
+            self.later(150, self._release, sid, waiting)
+
+    def _release(self, sid, waiting):
+        if sid == self._session_id and self.session and self.session.held_back() == waiting:
+            self.term.write_ansi(self.session.release_held())
+
+    def clear(self):
+        """Empty the screen but keep the prompt."""
+        line = self.term.line_before()
+        self.term.clear()
+        if core.is_cmd_prompt(line):
+            self.term.write(line)
+
+    def _clear_key(self, _):
+        self.clear()
+        return "break"
 
     def _at_prompt(self, typed=0):
         """True if cmd's prompt stands right in front of the input (or in front of the
         last `typed` characters), i.e. no program is running that would read the line."""
-        return self._shell() == "cmd" and core.is_cmd_prompt(self.term.line_before(typed))
+        return core.is_cmd_prompt(self.term.line_before(typed))
 
     def _run_command(self, command, echo=True):
+        """One rule for every command, typed here or there, one line or a block: all of its
+        lines are shown at once by this page, and ShellSession leaves out what cmd repeats."""
         if not self.session or not self.session.alive:
             self._restart()
-        if command.strip():
-            self._hist.append(command)
-        self._hix = len(self._hist)
-        first, _, more = command.partition("\n")
-        # Behind cmd's prompt only the first line is shown here: cmd repeats each further
-        # line itself behind the prompt it belongs to. Input for a running program and
-        # everything in PowerShell is shown completely, nobody else would do it.
+        self._remember(command)
         at_prompt = self._at_prompt(0 if echo else len(command) + 1)
         if echo:
-            self.term.write((first if at_prompt else command) + "\n", "hl")
-        elif at_prompt and more:
-            self.term.erase_before_input(len(more) + 1)
+            self.term.write(command + "\n", "hl")
+        self.term.jump_to_end()
         if self.session:
-            self.session.send(command, shown=at_prompt)
+            self.session.send(command, shown=True, at_prompt=at_prompt)
             self.ui_wake()
 
     def _send(self):
@@ -1298,6 +1460,15 @@ class TerminalPage(Page):
     def _submit_from_terminal(self, text):
         # text is already visible in the terminal (typed/pasted there), so don't echo
         self._run_command(text, echo=False)
+
+    # ── history ──
+    def _remember(self, command):
+        if command.strip() and (not self._hist or self._hist[-1] != command):
+            self._hist = (self._hist + [command])[-200:]
+            if self.settings["term_history"]:
+                self.settings["term_history_items"] = self._hist
+                self._root().save_soon()
+        self._hix = len(self._hist)
 
     def _hist_up(self, _):
         if self._hist:
@@ -1319,21 +1490,21 @@ class TerminalPage(Page):
     def _render_shortcuts(self):
         for w in self._sc_bar.winfo_children():
             w.destroy()
-        label(self._sc_bar, f"{t('sk_label')}:", muted=True, size=12).pack(side="left", padx=(2, 8))
+        label(self._sc_bar, f"{t('sk_label')}:", muted=True, size=tokens.FONT_SMALL).pack(side="left", padx=(2, 8))
         for idx, sc in enumerate(self._shortcuts):
             b = button(self._sc_bar, f"▶ {sc['name']}", lambda i=idx: self._run_shortcut(i),
-                       kind="ghost", height=32)
+                       kind="ghost", height=tokens.H_SMALL)
             b.pack(side="left", padx=4)
             b.bind("<Button-3>", lambda e, i=idx: self._sc_menu(e, i))
-        button(self._sc_bar, "+", self._shortcut_dialog, height=32, width=42).pack(side="left", padx=(8, 2))
-        if self._shortcuts:
-            label(self._sc_bar, f"// {t('sk_hint')}", muted=True, size=11).pack(side="left", padx=(10, 2))
+            tooltip(b, "sk_hint")
+        add = button(self._sc_bar, "+", self._shortcut_dialog, height=tokens.H_SMALL, width=42)
+        add.pack(side="left", padx=(8, 2))
+        tooltip(add, "sk_title")
 
     def _save_shortcuts(self):
-        self._settings["shortcuts"] = [dict(name=sc["name"], commands=list(sc["commands"]))
-                                       for sc in self._shortcuts]
-        if not self._settings.save():
-            messagebox.showerror("l53s", t("save_fail"))
+        self.settings["shortcuts"] = [dict(name=sc["name"], commands=list(sc["commands"]))
+                                      for sc in self._shortcuts]
+        self._root().save_now()
 
     def _run_shortcut(self, i):
         sc = self._shortcuts[i]
@@ -1344,14 +1515,15 @@ class TerminalPage(Page):
         for n, cmd in enumerate(sc["commands"], 1):
             self.term.write(f"{n}. {cmd}\n", "dim")
         if self.session:
-            # an empty line first gives cmd a fresh prompt below the list; from there on
-            # it shows each command itself, right where its output begins
-            self.session.send("\n".join([""] * at_prompt + sc["commands"]), shown=at_prompt)
+            # The list above is an overview, not input, so here cmd shows each command itself
+            # right where its output begins. An empty line first gives it a fresh prompt.
+            if at_prompt:
+                self.session.send("", shown=True)
+            self.session.send("\n".join(sc["commands"]))
             self.ui_wake()
 
     def _delete_shortcut(self, i):
-        sc = self._shortcuts[i]
-        if messagebox.askyesno("l53s", t("sk_del_q", sc["name"])):
+        if self.confirm(t("sk_del_q", self._shortcuts[i]["name"]), danger=True):
             del self._shortcuts[i]
             self._save_shortcuts()
             self._render_shortcuts()
@@ -1374,24 +1546,30 @@ class TerminalPage(Page):
         dlg.after(20, dlg.grab_set)
         label(dlg, t("sk_edit_title") if editing else t("sk_title"),
               color=C.accent, size=18, bold=True).pack(anchor="w", padx=20, pady=(18, 10))
-        name = ctk.CTkEntry(dlg, height=36, placeholder_text=t("sk_name"))
+        name = ctk.CTkEntry(dlg, height=tokens.H_CONTROL, placeholder_text=t("sk_name"))
         name.pack(fill="x", padx=20)
-        label(dlg, f"// {t('sk_cmds')}", muted=True, size=12).pack(anchor="w", padx=20, pady=(12, 4))
-        box = ctk.CTkTextbox(dlg, height=200, font=font(13))
+        label(dlg, f"// {t('sk_cmds')}", muted=True, size=tokens.FONT_SMALL).pack(anchor="w", padx=20, pady=(12, 4))
+        btns = ctk.CTkFrame(dlg, fg_color="transparent")
+        btns.pack(side="bottom", fill="x", padx=20, pady=tokens.SPACE_L)
+        box = ctk.CTkTextbox(dlg, height=200, font=font())
         box.pack(fill="both", expand=True, padx=20)
         if editing:
             sc = self._shortcuts[index]
             name.insert(0, sc["name"])
             box.insert("1.0", "\n".join(sc["commands"]))
-        btns = ctk.CTkFrame(dlg, fg_color="transparent")
-        btns.pack(fill="x", padx=20, pady=16)
-        button(btns, t("sk_cancel"), dlg.destroy, kind="ghost", width=120).pack(side="right", padx=(8, 0))
+        button(btns, t("cancel"), dlg.destroy, kind="ghost", width=120).pack(side="right", padx=(8, 0))
+        problem = label(btns, "", color=C.warn, size=tokens.FONT_SMALL, wraplength=230, justify="left")
+        problem.pack(side="left")
 
-        def save():
+        def save(_=None):
             nm = name.get().strip()
             cmds = [ln for ln in box.get("1.0", "end").splitlines() if ln.strip()]
             if not nm or not cmds:
-                return messagebox.showwarning("l53s", t("sk_req"), parent=dlg)
+                problem.configure(text=t("sk_req"))        # a toast would be hidden behind the dialog
+                for w, bad in ((name, not nm), (box, not cmds)):
+                    if bad:
+                        widgets.flag_field(w)
+                return "break"
             entry = {"name": nm, "commands": cmds}
             if editing:
                 self._shortcuts[index] = entry
@@ -1400,7 +1578,11 @@ class TerminalPage(Page):
             self._save_shortcuts()
             self._render_shortcuts()
             dlg.destroy()
+            return "break"
         button(btns, t("save"), save, width=150).pack(side="right")
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        for w in (name, box):
+            w.bind("<Control-Return>", save)
         name.focus_set()
 
     def destroy(self):

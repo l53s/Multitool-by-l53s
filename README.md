@@ -163,6 +163,35 @@ For the Media module you also need `ffmpeg` on your PATH (or next to the script)
 
 ---
 
+## ▌ Settings
+
+Behaviour is saved the moment you change it; only look and language need **Apply**.
+
+| Card | What you can set |
+|---|---|
+| **Appearance** | 13 color schemes with a live preview, light mode, font, size (85–120 %), density (comfortable / compact) |
+| **Motion** | animation speed: fast, normal, relaxed or off (follows Windows until you choose) |
+| **Language** | English, Deutsch, Español, Français |
+| **Start and window** | page to open at start, boot animation, remember window size and position, narrow sidebar, start with Windows |
+| **Terminal** | CMD or PowerShell, remember the last 200 commands (stored unencrypted — turn it off if you type passwords), keep output between runs |
+| **Behaviour** | which actions ask first, taskbar flash or sound when a long job is done, tooltips, prepare pages in the background, clock |
+| **Updates** | check at start, check now |
+
+## ▌ Keyboard shortcuts
+
+| Keys | What they do |
+|---|---|
+| `Ctrl+K` / `Ctrl+F` | search modules (`↑` `↓` to choose, `Enter` to open, `Esc` to clear) |
+| `Ctrl+1` … `Ctrl+9` | open a module by its position in the sidebar, favorites first |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | next / previous module |
+| `Alt+←` | back to the page before |
+| `Ctrl+,` / `F1` | settings / what's new |
+| `Enter` | run the page's action from an input field |
+| `Ctrl+Enter` | apply the settings, check proxies, save a terminal shortcut |
+| `Ctrl+L` | clear the terminal |
+
+---
+
 ## ▌ Safe by design
 
 | | |
@@ -170,6 +199,7 @@ For the Media module you also need `ffmpeg` on your PATH (or next to the script)
 | 🔒 **Local only** | No account, no telemetry, no ads, no background services. The only automatic network call is a quick **update check** a moment after start — turn it off with "Check for updates on start" in Settings. Actually **installing** an update only ever happens when you press the button |
 | 🌐 **When it goes online** | The app goes online for: the startup **update check** (on by default, switchable in Settings), and when you press a button — **Network** (`api.ipify.org`, `speed.cloudflare.com`, fallbacks `proof.ovh.net` / `speedtest.tele2.net`), **IP lookup** (`ip-api.com`), **Proxy checker** (tests the proxies you paste), **Media download** (yt-dlp fetches the link you paste) and **Update** (downloads the verified new version after you confirm) |
 | 🛡️ **Link scanner stays quiet** | By default it only analyses the URL and **never opens the link**, so a targeted phishing link can't confirm you looked. Following redirects (which does open the link) is opt-in and clearly warned |
+| 🏦 **No false "all clear"** | Hundreds of regional Sparkasse banks have names like `sparkasse-<town>.de`, and anyone can register one. Only a short list of verified addresses counts as clean; every other one is marked "can't be verified", and names with words like *online*, *tan* or *service* are flagged as a possible imitation |
 | ✅ **Verified updates** | The one-click update downloads the new `.exe` and checks its **SHA256** against the checksum published with the release. No match, no checksum → it won't install and sends you to the release page instead |
 | 🖥️ **Terminal is yours** | The in-app terminal runs only the commands **you** type; Administrator mode is off until you turn it on and confirm the Windows prompt |
 | ✋ **Asks first** | `build_exe.bat` shows exactly what it installs and downloads and waits for **Y**. Files are only moved or deleted after a confirmation |
@@ -177,7 +207,7 @@ For the Media module you also need `ffmpeg` on your PATH (or next to the script)
 | 🧹 **Careful cleanup** | "Empty folders" never looks into Git repositories, dot-folders, hidden/system folders or folders that are links to another place, so it can't break a project |
 | 💾 **Backup** | Export your notes and settings to a `.zip` and restore them in a new version. Restore only reads the tool's own data files — manipulated archive paths are ignored |
 | ⚙️ **Optional autostart** | Off by default. Turn it on in Settings to launch with Windows; turn it back off any time |
-| 📁 **Your data** | Everything lives in `%APPDATA%\l53s\`. Look and language (`settings.json`, `language.txt`) are shared by all l53s tools; what belongs to the Multitool has its own files: `multitool_notes.json` and `multitool_settings.json` (favorites, terminal shortcuts, update check). Settings from older versions are moved over automatically. A backup zips the whole folder and an update keeps it untouched, so everything carries over. **Reset** in Settings restores only the appearance |
+| 📁 **Your data** | Everything lives in `%APPDATA%\l53s\`. Look and language (`settings.json`, `language.txt`) are shared by all l53s tools; what belongs to the Multitool has its own files: `multitool_notes.json` and `multitool_settings.json` (favorites, terminal shortcuts and history, recent folders, window position and all behaviour settings). Settings from older versions are moved over automatically. A backup zips the whole folder and an update keeps it untouched, so everything carries over. **Reset** in Settings restores only the appearance |
 | 🗑️ **Uninstall** | Removes the autostart entry, the Multitool's own data files and the program files it put there itself (`Multitool.exe`, its checksum, the help text). It lists exactly those files first. The folder is only removed if it is **empty** afterwards, so other files next to the exe are safe. Your source code, backups and the look shared with other l53s tools are never touched |
 
 ---

@@ -1,75 +1,30 @@
 """l53s brand: colors, fonts and the global widget theme. Shared by every l53s tool."""
-import colorsys
 import json
 import tkinter.font
 
 import customtkinter as ctk
 
+from . import colors, tokens
+from .colors import DARK, LIGHT, SCHEMES, _with_l
 from .storage import SHARED_SETTINGS, atomic_write, data_file, read_json_dict
 
 FILE = data_file(SHARED_SETTINGS)
 
-# Two base palettes. Dark is the classic l53s terminal look; light is a clean white mode.
-# Text and background live here; only the per-scheme accent set changes between schemes.
-DARK = {"bg": "#07090a", "panel": "#0c1013", "panel2": "#131a1f", "term": "#040606",
-        "text": "#c9d1d9", "muted": "#5f6e76", "warn": "#ffb000", "danger": "#ff3b5c"}
-LIGHT = {"bg": "#f1f2f4", "panel": "#ffffff", "panel2": "#e8eaee", "term": "#f6f7f9",
-         "text": "#13161a", "muted": "#515963", "warn": "#b26a00", "danger": "#d11a3a"}
 # a soft, neutral border/divider used only in light mode (scheme dim is kept in dark mode)
 LIGHT_LINE = "#dde1e6"
-
-# Each scheme is defined for the dark theme; the light variants are derived from the accent.
-SCHEMES = {
-    "purple":  {"accent": "#b26bff", "dim": "#5a3a86", "tint": "#1a0f2b", "hover": "#2a1845"},
-    "blue":    {"accent": "#4c8dff", "dim": "#1f4a85", "tint": "#0a1626", "hover": "#12264a"},
-    "cyan":    {"accent": "#00e5ff", "dim": "#0b6676", "tint": "#04222a", "hover": "#083844"},
-    "teal":    {"accent": "#1fd1b3", "dim": "#0e6b5c", "tint": "#04231f", "hover": "#083a33"},
-    "green":   {"accent": "#00ff9c", "dim": "#0d6b45", "tint": "#06231a", "hover": "#0b3a2a"},
-    "lime":    {"accent": "#a6e22e", "dim": "#5c7a15", "tint": "#1a2606", "hover": "#2a3a0b"},
-    "yellow":  {"accent": "#ffd21f", "dim": "#7a6300", "tint": "#251e00", "hover": "#3a2f00"},
-    "orange":  {"accent": "#ffb000", "dim": "#7a5600", "tint": "#251a00", "hover": "#3a2a00"},
-    "coral":   {"accent": "#ff7a59", "dim": "#8a3a26", "tint": "#2a0f07", "hover": "#3f1810"},
-    "red":     {"accent": "#ff2e4d", "dim": "#7d1a2a", "tint": "#26070d", "hover": "#3d0c16"},
-    "pink":    {"accent": "#ff5cad", "dim": "#8a2a5e", "tint": "#2a0a1c", "hover": "#3f0f2a"},
-    "magenta": {"accent": "#e24bff", "dim": "#7a2a86", "tint": "#230a2a", "hover": "#380f3f"},
-    "mono":    {"accent": "#e6edf3", "dim": "#59636b", "tint": "#1a2026", "hover": "#2a333a"},
-}
 FONTS = ["Consolas", "Cascadia Mono", "Cascadia Code", "Lucida Console", "Courier New", "DejaVu Sans Mono"]
 SCALE_MIN, SCALE_MAX = 85, 120
 # appearance only — what belongs to a single tool lives in storage.ToolSettings
-DEFAULTS = {"scheme": "purple", "font": "Consolas", "scale": 100, "boot": True, "mode": "dark"}
+DEFAULTS = {"scheme": "purple", "font": "Consolas", "scale": 100, "boot": True, "mode": "dark", "density": "comfortable"}
 
 settings = dict(DEFAULTS)
+mix, contrast_ratio = colors.mix, colors.contrast_ratio
 
 
 class C:
     """Current theme colors (filled by apply): scheme accents + the active base palette."""
     accent = dim = tint = hover = ""
     bg = panel = panel2 = term = text = muted = warn = danger = line = ""
-
-
-# ── color helpers ──
-def _h2r(h):
-    h = h.lstrip("#")
-    return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
-
-
-def _r2h(r, g, b):
-    return "#%02x%02x%02x" % tuple(max(0, min(255, round(v * 255))) for v in (r, g, b))
-
-
-def _with_l(hexc, lightness, sat_mul=1.0):
-    """Recolor hexc to a target lightness (0..1), optionally scaling saturation."""
-    r, g, b = _h2r(hexc)
-    h, _l, s = colorsys.rgb_to_hls(r, g, b)
-    s = max(0.0, min(1.0, s * sat_mul))
-    return _r2h(*colorsys.hls_to_rgb(h, max(0.0, min(1.0, lightness)), s))
-
-
-def mix(c1, c2, t):
-    """Blend two hex colors; t=0 gives c1, t=1 gives c2."""
-    a, b = _h2r(c1), _h2r(c2)
-    return _r2h(*(a[i] + (b[i] - a[i]) * t for i in range(3)))
 
 
 def _is_light():
@@ -87,17 +42,15 @@ def shade(hexc, role):
     return hexc
 
 
-def scheme_display(name):
-    """Accent set for a scheme in the current mode — the raw dark set, or a derived light set.
-    Used both to theme the app and to draw the scheme chips in settings."""
-    s = SCHEMES[name]
-    if not _is_light():
-        return s
-    if name == "mono":
-        return {"accent": "#2f363d", "dim": "#c9ced4", "tint": "#eceef1", "hover": "#e1e4e8"}
-    a = s["accent"]
-    return {"accent": _with_l(a, 0.40, 1.1), "dim": _with_l(a, 0.74, 0.9),
-            "tint": _with_l(a, 0.93, 0.9), "hover": _with_l(a, 0.86, 0.95)}
+def scheme_display(name, mode=None):
+    """Accent set for a scheme in the given (or current) mode, for the theme and the
+    previews in the settings."""
+    return colors.scheme_display(name, (mode or settings["mode"]) == "light")
+
+
+def ansi_palette():
+    """The terminal's 16 ANSI colors for the current mode and scheme."""
+    return colors.ansi_palette(settings["mode"], C.accent)
 
 
 def _scheme_colors():
@@ -118,6 +71,8 @@ def load():
         settings["boot"] = data["boot"]
     if data.get("mode") in ("dark", "light"):
         settings["mode"] = data["mode"]
+    if data.get("density") in list(tokens.DENSITIES):
+        settings["density"] = data["density"]
 
 
 def save():
@@ -131,7 +86,7 @@ def save():
 
 
 def reset():
-    """Reset the appearance (scheme, font, scale, boot, mode) and nothing else.
+    """Reset the appearance (scheme, font, scale, boot, mode, density) and nothing else.
     Returns False if it could not be saved."""
     settings.clear()
     settings.update(DEFAULTS)
@@ -192,3 +147,4 @@ def apply():
          unselected_color=C.panel2, unselected_hover_color=C.tint, text_color=C.text, corner_radius=2)
     _set("DropdownMenu", fg_color=C.panel, hover_color=C.tint, text_color=C.accent)
     ctk.set_widget_scaling(settings["scale"] / 100)
+    tokens.set_density(settings["density"])

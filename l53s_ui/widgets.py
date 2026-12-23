@@ -1,5 +1,6 @@
 """Branded building blocks for l53s tool pages."""
 import re
+import subprocess
 import threading
 import time
 import tkinter as tk
@@ -8,37 +9,463 @@ from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
-from . import brand
+from . import brand, motion, tokens
 from .brand import C
+from .errors import error_detail, error_key
 from .i18n import t
-from .jobs import CallQueue
+from .jobs import CallQueue, Cancelled
 
 HOST = "l53s"
 
 
-def font(size=13, weight="normal"):
+def font(size=tokens.FONT_BODY, weight="normal"):
     return ctk.CTkFont(size=size, weight=weight)
 
 
+def raw_font(widget, size=tokens.FONT_BODY):
+    """The app's font for a plain tk widget, in the scaled size customtkinter would use."""
+    return brand.family(), -round(size * ctk.ScalingTracker.get_widget_scaling(widget))
+
+
+def no_flush(widget):
+    """customtkinter calls update_idletasks() whenever it draws a scrollbar or an option
+    menu. That lays out the whole window again in the middle of the work — seconds, when a
+    big page is built. Drawing works the same without it, at the next idle moment."""
+    canvas = getattr(widget, "_canvas", None)
+    if canvas is not None:
+        canvas.update_idletasks = lambda: None
+    return widget
+
+
+def bracket(text):
+    return f"[ {text.upper()} ]"
+
+
+# ── motion ──
+class Animator:
+    """Runs every animation of the app. Each one has a key that names its target: a new
+    animation for the same key replaces the old one, so there is never more than one timer
+    per target. Callers start from what is currently visible."""
+    FRAME_MS = 16
+
+    def __init__(self, app):
+        self.app = app
+        self.speed = "normal"              # the user's setting, see motion.SPEEDS
+        self._running = {}
+
+    @property
+    def enabled(self):
+        return motion.SPEEDS.get(self.speed, 1.0) > 0
+
+    def animate(self, key, ms, easing, on_frame, on_done=None):
+        """Call on_frame(progress 0…1) about 60 times a second for ms, then on_done(). With
+        animations off or the window minimized it jumps to the end at once."""
+        self.cancel(key)
+        seconds = motion.duration(ms, self.speed) / 1000
+        if seconds <= 0 or self.app.state() == "iconic":
+            on_frame(1.0)
+            if on_done:
+                on_done()
+            return
+        tween = motion.Tween(0.0, 1.0, seconds, easing, time.perf_counter())
+        run = self._running[key] = {}
+
+        def frame():
+            now = time.perf_counter()
+            try:
+                on_frame(tween.value(now))
+            except tk.TclError:            # the target was destroyed meanwhile
+                self._running.pop(key, None)
+                return
+            if self._running.get(key) is not run:
+                return                     # replaced from within on_frame
+            if tween.done(now):
+                del self._running[key]
+                if on_done:
+                    on_done()
+            else:
+                run["job"] = self.app.after(self.FRAME_MS, frame)
+        frame()
+
+    def cancel(self, key):
+        run = self._running.pop(key, None)
+        if run and "job" in run:
+            try:
+                self.app.after_cancel(run["job"])
+            except tk.TclError:
+                pass
+
+    def busy(self):
+        return bool(self._running)
+
+
+def animator(widget):
+    return widget._root().anim
+
+
+def smooth_set(bar, value, animate=True):
+    """Move a progress bar to a value; tiny steps are set directly."""
+    start = bar.get()
+    if not animate or abs(value - start) < 0.01:
+        animator(bar).cancel(("bar", str(bar)))
+        return bar.set(value)
+    animator(bar).animate(("bar", str(bar)), 200, motion.ease_out_cubic,
+                          lambda p: bar.set(motion.lerp(start, value, p)))
+
+
+# ── basic widgets ──
+def _press_feedback(b):
+    """Darken a button a little while the mouse button is held down."""
+    key = ("press", str(b))
+
+    def press(_):
+        if not b.winfo_exists() or b.cget("state") == "disabled":
+            return
+        b._l53s_hover = hover = b.cget("hover_color")
+        dark = brand.mix(hover, C.bg, 0.45)
+
+        def frame(p):
+            b.configure(hover_color=motion.lerp_color(hover, dark, p))
+            b._on_enter()                  # customtkinter paints hover_color only here
+        animator(b).animate(key, 80, motion.ease_out_cubic, frame)
+
+    def release(_):
+        if b.winfo_exists() and getattr(b, "_l53s_hover", None):
+            animator(b).cancel(key)
+            b.configure(hover_color=b._l53s_hover)
+            b._l53s_hover = None
+    b.bind("<ButtonPress-1>", press, add="+")
+    # before customtkinter's own handler: that one runs the command, which may change the button
+    for part in (b._canvas, b._text_label):
+        if part is not None:
+            old = part.bind("<ButtonRelease-1>")
+            new = part.register(release)
+            part.tk.call("bind", part._w, "<ButtonRelease-1>", f"{new} %#\n{old}")
+
+
+def _kind_style(kind):
+    return {"primary": dict(fg_color=C.tint, hover_color=C.hover, border_color=C.accent, text_color=C.accent),
+            "ghost": dict(fg_color=C.panel2, hover_color=C.tint, border_color=C.muted, text_color=C.text),
+            "danger": dict(fg_color=brand.shade(C.danger, "tint"), hover_color=brand.shade(C.danger, "hover"),
+                           border_color=C.danger, text_color=C.danger)}[kind]
+
+
 def button(parent, text, command, kind="primary", **kw):
-    """kind: primary | ghost | danger"""
-    kw.setdefault("height", 38)
-    style = {"primary": {},
-             "ghost": dict(fg_color=C.panel2, hover_color=C.tint, border_color=C.muted, text_color=C.text),
-             "danger": dict(fg_color=brand.shade(C.danger, "tint"), hover_color=brand.shade(C.danger, "hover"),
-                            border_color=C.danger, text_color=C.danger)}[kind]
-    return ctk.CTkButton(parent, text=f"[ {text.upper()} ]", command=command,
-                         font=font(13, "bold"), **{**style, **kw})
+    """kind: primary | ghost | danger. A `width` is only the minimum, longer texts grow it."""
+    kw.setdefault("height", tokens.H_BUTTON)
+    bold = font(tokens.FONT_BODY, "bold")
+    kw["width"] = max(kw.get("width", 0), bold.measure(bracket(text)) + 28)
+    b = ctk.CTkButton(parent, text=bracket(text), command=command, font=bold, **{**_kind_style(kind), **kw})
+    _press_feedback(b)
+    return b
 
 
-def label(parent, text, muted=False, size=13, bold=False, color=None, **kw):
+def icon_button(parent, symbol, command, tip, **kw):
+    """A small button that shows only a symbol, explained by a tooltip (text key)."""
+    kw = {"width": tokens.H_CONTROL, "height": tokens.H_CONTROL, "font": font(tokens.FONT_BODY, "bold"),
+          **_kind_style("ghost"), **kw}
+    b = ctk.CTkButton(parent, text=symbol, command=command, **kw)
+    tooltip(b, tip)
+    return b
+
+
+def label(parent, text, muted=False, size=tokens.FONT_BODY, bold=False, color=None, **kw):
     return ctk.CTkLabel(parent, text=text, text_color=color or (C.muted if muted else C.text),
                         font=font(size, "bold" if bold else "normal"), **kw)
 
 
 def section(parent, text):
     """Small panel heading like '── RAM ─────'."""
-    return ctk.CTkLabel(parent, text=f"── {text.upper()} ", text_color=C.accent, font=font(13, "bold"))
+    return ctk.CTkLabel(parent, text=f"── {text.upper()} ", text_color=C.accent,
+                        font=font(tokens.FONT_SECTION, "bold"))
+
+
+def auto_wrap(lab, padding=32):
+    """Wrap a label at the width of its container, also when that changes."""
+    parent, state = lab.master, {"job": None, "width": 0}
+
+    def fit():
+        state["job"] = None
+        if lab.winfo_exists():
+            lab.configure(wraplength=max(120, state["width"] / ctk.ScalingTracker.get_widget_scaling(lab) - padding))
+
+    def resized(event):
+        if event.widget is parent and abs(event.width - state["width"]) > 1:
+            state["width"] = event.width
+            if state["job"] is None:
+                state["job"] = lab.after_idle(fit)
+    tk.Misc.bind(parent, "<Configure>", resized, add="+")
+    lab.configure(justify="left")
+    return lab
+
+
+def flag_field(entry, ms=2000):
+    """Give a field a red border for a moment."""
+    entry.configure(border_color=C.danger)
+    old = getattr(entry, "_l53s_flag", None)
+    if old:
+        entry.after_cancel(old)
+    entry._l53s_flag = entry.after(ms, lambda: entry.winfo_exists() and entry.configure(border_color=C.line))
+
+
+# ── tooltips, toasts, dialogs ──
+def _fade(window, key, ms, start, end, on_done=None):
+    """Fade a toplevel window; where -alpha isn't supported it just appears."""
+    def frame(p):
+        try:
+            window.attributes("-alpha", motion.lerp(start, end, p))
+        except tk.TclError:
+            if not window.winfo_exists():
+                raise
+    animator(window).animate(key, ms, motion.ease_out_cubic, frame, on_done)
+
+
+def tooltip(widget, text_key, delay_ms=450):
+    """Explain a widget in a small window next to the pointer. text_key: a text key, or a
+    function that returns the text (an empty one shows nothing)."""
+    state = {"job": None, "win": None}
+
+    def hide(_=None):
+        if state["job"]:
+            widget._root().after_cancel(state["job"])
+        if state["win"] is not None and state["win"].winfo_exists():
+            state["win"].destroy()
+        state["job"] = state["win"] = None
+
+    def show():
+        state["job"] = None
+        app = widget._root()
+        text = text_key() if callable(text_key) else t(text_key)
+        if not text or not widget.winfo_exists() or not app.tool_settings["tooltips"]:
+            return
+        win = state["win"] = tk.Toplevel(app, bg=C.accent)
+        win.overrideredirect(True)
+        try:
+            win.attributes("-alpha", 0.0)
+            win.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        tk.Label(win, text=text, bg=C.panel2, fg=C.text, font=(brand.family(), tokens.FONT_HINT - 1),
+                 padx=8, pady=4, wraplength=360, justify="left").pack(padx=1, pady=1)
+        win.update_idletasks()
+        x, y = widget.winfo_pointerxy()
+        right = app.winfo_vrootx() + app.winfo_vrootwidth()
+        win.geometry(f"+{max(0, min(x + 12, right - win.winfo_reqwidth()))}+{y + 18}")
+        _fade(win, ("tooltip", str(win)), 100, 0.0, 1.0)
+
+    def enter(_):
+        if state["win"] is None:
+            hide()
+            state["job"] = widget._root().after(delay_ms, show)
+
+    def leave(_):
+        # moving between the parts of a widget also counts as leaving one of them
+        x, y = widget.winfo_pointerxy()
+        x, y = x - widget.winfo_rootx(), y - widget.winfo_rooty()
+        if not (0 <= x < widget.winfo_width() and 0 <= y < widget.winfo_height()):
+            hide()
+    widget.bind("<Enter>", enter, add="+")
+    widget.bind("<Leave>", leave, add="+")
+    widget.bind("<ButtonPress-1>", hide, add="+")
+    tk.Misc.bind(widget, "<Unmap>", hide, add="+")
+
+
+_TOAST = {"ok": ("[+]", "accent"), "info": ("[*]", "muted"), "warn": ("[!]", "warn"), "err": ("[-]", "danger")}
+_TOAST_MAX = 3
+
+
+def toast(app, text, kind="ok", ms=3000, detail=""):
+    """A short message that slides in at the bottom right of the content area and goes away
+    by itself or on a click. detail: a dim second line for technical information."""
+    host = getattr(app, "contentwrap", None)
+    if host is None or not host.winfo_exists():
+        return
+
+    def alive():
+        app._toasts = [w for w in getattr(app, "_toasts", []) if w.winfo_exists()]
+        return app._toasts
+    sign, color = _TOAST[kind]
+    color = getattr(C, color)
+    card = ctk.CTkFrame(host, fg_color=C.panel2, border_width=1, border_color=color)
+    ctk.CTkFrame(card, width=3, height=1, corner_radius=0, fg_color=color).pack(side="left", fill="y", padx=1, pady=1)
+    body = ctk.CTkFrame(card, fg_color="transparent")
+    body.pack(side="left", padx=tokens.SPACE_M, pady=tokens.SPACE_S)
+    lines = [label(body, f"{sign} {text}", color=C.text, wraplength=340, justify="left")]
+    if detail:
+        lines.append(label(body, detail[:200], muted=True, size=tokens.FONT_HINT, wraplength=340, justify="left"))
+    for w in lines:
+        w.pack(anchor="w")
+    anim = app.anim
+
+    def move(w, y, on_done=None):
+        start = w._l53s_y
+
+        def frame(p):
+            w._l53s_y = motion.lerp(start, y, p)
+            w.place(relx=1.0, rely=1.0, anchor="se", x=-tokens.SPACE_S, y=w._l53s_y)
+        anim.animate(("toast", str(w)), 200, motion.ease_out_cubic, frame, on_done)
+
+    def height(w):
+        return w.winfo_reqheight() / ctk.ScalingTracker.get_widget_scaling(w)
+
+    def stack():
+        y = -tokens.SPACE_S
+        for w in reversed(alive()):
+            move(w, y)
+            y -= height(w) + tokens.SPACE_S
+
+    def close(w=card):
+        if w in alive():
+            app._toasts.remove(w)
+            move(w, height(w) + tokens.SPACE_M, w.destroy)
+            stack()
+    card._l53s_close = close
+    card.update_idletasks()
+    card._l53s_y = height(card) + tokens.SPACE_M
+    alive().append(card)
+    if len(app._toasts) > _TOAST_MAX:
+        app._toasts[0]._l53s_close()
+    stack()
+    card.lift()
+    for w in (card, body, *lines):
+        w.bind("<Button-1>", lambda e: close(), add="+")
+    card.after(ms, close)
+    return card
+
+
+def ask(app, title, text, buttons=(("yes", "primary"), ("no", "ghost")), danger=False):
+    """Ask a question in a dialog that looks like the app. buttons: (text key, kind), the
+    last one is what Esc means. With danger=True the last, safe button has the focus.
+    Returns the chosen text key."""
+    safe = buttons[-1][0]
+    try:
+        dlg = ctk.CTkToplevel(app)
+    except Exception:                      # keep the question answerable whatever happens
+        return buttons[0][0] if messagebox.askyesno(title, text) else safe
+    result = {"key": safe}
+    dlg.title(title)
+    dlg.resizable(False, False)
+    dlg.transient(app)
+    card = ctk.CTkFrame(dlg, border_width=1, border_color=C.danger if danger else C.line)
+    card.pack(fill="both", expand=True, padx=1, pady=1)
+    label(card, f"> {title.upper()}", color=C.danger if danger else C.accent, size=16,
+          bold=True).pack(anchor="w", padx=tokens.SPACE_XL, pady=(tokens.SPACE_XL, tokens.SPACE_S))
+    label(card, text, wraplength=460, justify="left").pack(anchor="w", padx=tokens.SPACE_XL)
+    row = ctk.CTkFrame(card, fg_color="transparent")
+    row.pack(fill="x", padx=tokens.SPACE_XL, pady=tokens.SPACE_XL)
+
+    def choose(key):
+        result["key"] = key
+        dlg.destroy()
+    made = []
+    for key, kind in buttons:
+        b = button(row, t(key), lambda k=key: choose(k), kind="danger" if danger and kind == "primary" else kind,
+                   width=120)
+        made.append(b)
+    for b in reversed(made):
+        b.pack(side="right", padx=(tokens.SPACE_S, 0))
+    focus = {"i": len(made) - 1 if danger else 0}
+
+    def mark(step=0):
+        focus["i"] = (focus["i"] + step) % len(made)
+        for i, b in enumerate(made):
+            b.configure(border_width=3 if i == focus["i"] else 1)
+        return "break"
+    for seq, func in (("<Return>", lambda e: choose(buttons[focus["i"]][0])), ("<Escape>", lambda e: choose(safe)),
+                      ("<Right>", lambda e: mark(1)), ("<Left>", lambda e: mark(-1)),
+                      ("<Tab>", lambda e: mark(1)), ("<Shift-Tab>", lambda e: mark(-1))):
+        dlg.bind(seq, func)
+    mark()
+    dlg.update_idletasks()
+    w, h = dlg.winfo_reqwidth(), dlg.winfo_reqheight()
+    x = app.winfo_rootx() + (app.winfo_width() - w) // 2
+    y = app.winfo_rooty() + (app.winfo_height() - h) // 3
+    tk.Wm.geometry(dlg, f"+{max(0, x)}+{max(0, y)}")
+
+    def ready():
+        if dlg.winfo_exists():
+            dlg.lift()
+            dlg.focus_force()
+            try:
+                dlg.grab_set()
+            except tk.TclError:            # not on screen yet
+                dlg.after(30, ready)
+    dlg.after(30, ready)
+    app.wait_window(dlg)
+    return result["key"]
+
+
+def copy_text(widget, text, flash=None):
+    """Put text on the clipboard and say so. flash: a label that lights up for a moment."""
+    app = widget._root()
+    app.clipboard_clear()
+    app.clipboard_append(text)
+    toast(app, t("copied"), "ok", 1500)
+    if flash is not None:
+        old = flash.cget("text_color")
+        flash.configure(text_color=C.text if old == C.accent else C.accent)
+        flash.after(300, lambda: flash.winfo_exists() and flash.configure(text_color=old))
+
+
+def copyable(widget, get_text):
+    """Clicking the widget copies get_text()."""
+    def click(_):
+        if text := get_text():
+            copy_text(widget, text, widget)
+    widget.configure(cursor="hand2")
+    widget.bind("<Button-1>", click, add="+")
+    tooltip(widget, "tip_copy")
+    return widget
+
+
+# ── background work ──
+class _Busy:
+    """What the user sees of a running job: its button (dots, or CANCEL) and the entry in
+    the status bar. Restores the button exactly afterwards."""
+    NOTIFY_AFTER = 10
+
+    def __init__(self, owner, b, cancel, text):
+        self.app, self.button, self.cancel = owner._root(), b, cancel
+        self.progress = None
+        self.started = time.monotonic()
+        self.old = {k: b.cget(k) for k in ("text", "command", "fg_color", "hover_color",
+                                           "border_color", "text_color")}
+        self.name = self.old["text"].strip("[ ]")
+        self.text = text or self.name.lower()
+        b._l53s_busy, b._l53s_hover = self, None
+        if cancel is not None:
+            b.configure(text=bracket(t("cancel")), command=self.stop_request, **_kind_style("danger"))
+        else:
+            b.configure(state="disabled")
+            self.dots(0)
+        self.app.jobs_running.append(self)
+
+    def stop_request(self):
+        self.cancel.set()
+        self.button.configure(state="disabled")
+
+    def dots(self, n):
+        b = self.button
+        if getattr(b, "_l53s_busy", None) is not self or not b.winfo_exists():
+            return
+        moving = self.app.anim.enabled
+        b.configure(text=bracket(f"{self.name} {'·' * (n % 3 + 1 if moving else 3):<3}"))
+        if moving:
+            b.after(300, self.dots, n + 1)
+
+    def end(self):
+        b, app = self.button, self.app
+        if self in app.jobs_running:
+            app.jobs_running.remove(self)
+        if b.winfo_exists():
+            b._l53s_busy = None
+            b.configure(state="normal", **self.old)
+        if time.monotonic() - self.started > self.NOTIFY_AFTER:
+            app.notify_done()
+
+
+def is_busy(b):
+    return getattr(b, "_l53s_busy", None) is not None
 
 
 class UiJobs:
@@ -106,19 +533,31 @@ class UiJobs:
                 pass
             self._ui_timer = None
 
-    def _job_failed(self, error):
-        messagebox.showerror("l53s", t("error", str(error) or type(error).__name__))
+    def toast(self, text, kind="ok", ms=3000, detail=""):
+        return toast(self._root(), text, kind, ms, detail)
 
-    def bg(self, work, done, *disable, always=None, failed=None):
+    def _job_failed(self, error):
+        key, detail = error_key(error), error_detail(error)
+        self.toast(t(key) if key else t("error", detail), "err", 6000, detail if key else "")
+
+    def bg(self, work, done, *disable, always=None, failed=None, cancel=None, cancelled=None, busy=None, text=None):
         """Run work() in a thread, then in the main thread: always() (success or not),
-        followed by done(result) or failed(error). Without `failed`, an error is shown as
-        a message. The `disable` buttons are locked while it runs."""
+        followed by done(result), failed(error) or, after a cancel, cancelled(). Without
+        `failed`, an error is shown as a message. The `disable` buttons are locked while it
+        runs. busy: the button that started it, it shows that something is going on; with
+        cancel=threading.Event() it turns into CANCEL and work(cancel) gets the event.
+        text: how the status bar calls the job."""
+        if busy is not None and is_busy(busy):
+            return                         # this button's job is still running
         for b in disable:
             b.configure(state="disabled")
+        shown = _Busy(self, busy, cancel, text) if busy is not None else None
         self.ui_begin()
 
         def finish(result, error):
             self.ui_end()
+            if shown:
+                shown.end()
             for b in disable:
                 if b.winfo_exists():
                     b.configure(state="normal")
@@ -126,39 +565,107 @@ class UiJobs:
                 always()
             if error is None:
                 done(result)
+            elif isinstance(error, Cancelled):
+                if cancelled:
+                    cancelled()
             else:
                 (failed or self._job_failed)(error)
 
         def run():
             try:
-                result, error = work(), None
+                result, error = (work() if cancel is None else work(cancel)), None
             except Exception as e:
                 result, error = None, e
             self.post(finish, result, error)
         threading.Thread(target=run, daemon=True).start()
 
+    def job_progress(self, b, frac):
+        """Main thread: tell the status bar how far the job of button b is (0…1)."""
+        if is_busy(b):
+            b._l53s_busy.progress = frac
 
+
+# ── terminal ──
 class Terminal(ctk.CTkTextbox):
+    MAX_LINES = 5000
+
     def __init__(self, parent, host=HOST, **kw):
-        super().__init__(parent, font=font(13), wrap="none", **kw)
+        self._follow = True                # stay at the end unless the user scrolls up
+        self._pill = self._hint = None
+        super().__init__(parent, font=font(tokens.FONT_BODY), wrap="none", **kw)
         self.host = host
         for tag, color in (("prompt", C.muted), ("ok", C.accent), ("warn", C.warn), ("err", C.danger),
-                           ("hl", C.accent), ("dim", C.muted)):
+                           ("hl", C.accent), ("dim", C.muted), ("flash", C.accent)):
             self.tag_config(tag, foreground=color)
-        self._ansi_colors = {
-            "30": C.muted, "90": C.muted, "31": C.danger, "91": C.danger,
-            "32": C.accent, "92": C.accent, "33": C.warn, "93": C.warn,
-            "34": "#5aa9ff", "94": "#5aa9ff", "35": C.accent, "95": C.accent,
-            "36": "#3fd0c9", "96": "#3fd0c9", "37": C.text, "97": C.text,
-        }
+        self._ansi_colors = brand.ansi_palette()
         for code, color in self._ansi_colors.items():
             self.tag_config("ansi_" + code, foreground=color)
+        self.tag_config("copy", underline=False)
+        self.tag_bind("copy", "<Enter>", lambda e: self.configure(cursor="hand2"))
+        self.tag_bind("copy", "<Leave>", lambda e: self.configure(cursor="xterm"))
+        self.tag_bind("copy", "<Button-1>", self._copy_clicked)
         self._ansi_tag = None
         self._ansi_buf = ""
         self._progress_active = False
+        self._interactive = False
         self.configure(state="disabled")
+        no_flush(self._y_scrollbar)
+        no_flush(self._x_scrollbar)
+        # everything the user can scroll with ends in _scrolled()
+        self._y_scrollbar.configure(command=self.yview)
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>", "<B1-Motion>", "<KeyRelease-Prior>",
+                    "<KeyRelease-Next>", "<KeyRelease-Up>", "<KeyRelease-Down>", "<Control-KeyRelease-Home>"):
+            self.bind(seq, lambda e: self.after_idle(self._scrolled), add="+")
+        self.bind("<End>", lambda e: self.jump_to_end(), add="+")
+        self.bind("<Configure>", lambda e: self._follow and self.see("end"), add="+")
 
-    MAX_LINES = 5000
+    # ── following the output ──
+    def yview(self, *args):
+        result = super().yview(*args)
+        if args:
+            self._scrolled()
+        return result
+
+    def _at_end(self):
+        return super().yview()[1] >= 0.999 or self.dlineinfo("end-1c") is not None
+
+    def _scrolled(self):
+        if self.winfo_exists():
+            self._follow = self._at_end()
+            if self._follow:
+                self._show_pill(False)
+
+    def _show_pill(self, on):
+        if on and self._pill is None:
+            self._pill = ctk.CTkButton(self, text=f"▼ {t('new_output')}", height=26, width=10, font=font(tokens.FONT_HINT),
+                                       **_kind_style("primary"), command=self.jump_to_end)
+            self._pill.place(relx=1.0, rely=1.0, x=-24, y=-24, anchor="se")
+        elif not on and self._pill is not None:
+            self._pill.destroy()
+            self._pill = None
+
+    def jump_to_end(self):
+        self._follow = True
+        self._show_pill(False)
+        self.see("end")
+
+    def _after_output(self):
+        self._trim()
+        if self._follow:
+            self.see("end")
+        else:
+            self._show_pill(True)
+
+    # ── output ──
+    def hint(self, text):
+        """A dim line in the middle, until there is any output."""
+        self._hint = label(self, text, muted=True, fg_color=C.term, wraplength=420)
+        self._hint.place(relx=0.5, rely=0.5, anchor="center")
+
+    def _drop_hint(self):
+        if self._hint is not None:
+            self._hint.destroy()
+            self._hint = None
 
     def _trim(self):
         """Keep the terminal from growing without bound: drop the oldest lines once
@@ -171,28 +678,27 @@ class Terminal(ctk.CTkTextbox):
             pass
 
     def _put(self, text, tag=None):
-        if getattr(self, "_interactive", False):
+        self._drop_hint()
+        if self._interactive:
             # insert output just before the user's current input line, then move
             # the input boundary past it, so whatever they are typing stays at the bottom
             self.insert("input", text, tag)
             self.mark_set("input", "input + %dc" % len(text))
-            self._trim()
-            self.see("end")
-            return
+            return self._after_output()
         self.configure(state="normal")
         if self._progress_active:              # the live progress line has no line break yet
             self.insert("end", "\n")
             self._progress_active = False
         self.insert("end", text, tag)
-        self._trim()
-        self.see("end")
+        self._after_output()
         self.configure(state="disabled")
 
     def progress(self, text):
         """Show a single live progress line, replacing the previous one instead of
         printing a new line each time (used for download progress)."""
-        if getattr(self, "_interactive", False):
+        if self._interactive:
             return self._put(text + "\n", "dim")
+        self._drop_hint()
         self.configure(state="normal")
         if self._progress_active:
             self.delete("end-1l linestart", "end-1c")
@@ -200,10 +706,23 @@ class Terminal(ctk.CTkTextbox):
             self.insert("end", "\n")
         self.insert("end", text, "dim")
         self._progress_active = True
-        self._trim()
-        self.see("end")
+        self._after_output()
         self.configure(state="disabled")
 
+    def out_copy(self, before, value, after="", tag=None):
+        """A line in which a click on `value` copies it."""
+        self._put(before, tag)
+        self._put(value, ("copy", tag) if tag else "copy")
+        self._put(after + "\n", tag)
+
+    def _copy_clicked(self, event):
+        found = self.tag_prevrange("copy", f"@{event.x},{event.y} + 1c")
+        if found:
+            copy_text(self, self.get(*found))
+            self.tag_add("flash", *found)
+            self.after(300, lambda: self.winfo_exists() and self.tag_remove("flash", "1.0", "end"))
+
+    # ── typing into it ──
     def enable_input(self, on_submit):
         """Turn this terminal into an interactive input area: the user can click
         in and type/paste directly; Enter submits the current line(s) via
@@ -213,6 +732,9 @@ class Terminal(ctk.CTkTextbox):
         self.configure(state="normal")
         self.mark_set("input", "end-1c")
         self.mark_gravity("input", "left")
+        # a block caret; without animations it doesn't blink
+        self._textbox.configure(blockcursor=True, insertbackground=C.accent, insertontime=530,
+                                insertofftime=530 if animator(self).enabled else 0)
         self.bind("<Return>", self._in_return)
         self.bind("<KeyPress>", self._in_guard)
         self.bind("<BackSpace>", self._in_backspace)
@@ -224,17 +746,13 @@ class Terminal(ctk.CTkTextbox):
         pos = f"input - {typed}c"
         return self.get(f"{pos} linestart", pos)
 
-    def erase_before_input(self, count):
-        """Remove the last `count` characters in front of the input."""
-        self.delete(f"input - {count}c", "input")
-
     def _in_return(self, _):
         text = self.get("input", "end-1c")
         self.insert("end", "\n")               # keep the typed command visible
         self.mark_set("input", "end-1c")
-        self.see("end")
-        if getattr(self, "_on_submit", None):
-            self._on_submit(text)
+        self.mark_set("insert", "end-1c")
+        self.jump_to_end()
+        self._on_submit(text)
         return "break"
 
     def _sel_touches_output(self):
@@ -257,6 +775,8 @@ class Terminal(ctk.CTkTextbox):
             return "break"
         if self.compare("insert", "<", "input"):
             self.mark_set("insert", "end")      # don't let typing edit old output
+        if not self._follow:
+            self.jump_to_end()
 
     def _in_backspace(self, _):
         if self._sel_touches_output():
@@ -270,11 +790,14 @@ class Terminal(ctk.CTkTextbox):
             return "break"
 
     def run(self, command):
-        """Clear and show a prompt line with the command."""
-        self.configure(state="normal")
-        self.delete("1.0", "end")
-        self._progress_active = False
-        self.configure(state="disabled")
+        """Show a prompt line with the command in an empty terminal, or below a separator
+        if the user wants to keep the output of earlier runs."""
+        keep = self._root().tool_settings["term_keep_output"] and self.compare("end-1c", ">", "1.0")
+        if keep:
+            self.jump_to_end()
+            self._put(f"\n── {time.strftime('%H:%M:%S')} ──\n", "dim")
+        else:
+            self.clear()
         self._put(f"{self.host}@{brand_tool()}:~$ ", "prompt")
         self._put(command + "\n", "hl")
 
@@ -286,10 +809,13 @@ class Terminal(ctk.CTkTextbox):
         self._put(text, tag)
 
     def clear(self):
+        self._drop_hint()
         self.configure(state="normal")
         self.delete("1.0", "end")
         self._progress_active = False
-        if getattr(self, "_interactive", False):
+        self._follow = True
+        self._show_pill(False)
+        if self._interactive:
             self.mark_set("input", "end-1c")
         else:
             self.configure(state="disabled")
@@ -374,8 +900,15 @@ class Terminal(ctk.CTkTextbox):
     def warn(self, text):
         self.out(f"[!] {text}", "warn")
 
-    def err(self, text):
+    def err(self, text, detail=""):
         self.out(f"[-] {text}", "err")
+        if detail:
+            self.out(f"    {detail}", "dim")
+
+    def error(self, error, prefix=""):
+        """Explain an exception; the technical message goes on a dim second line."""
+        key, detail = error_key(error), error_detail(error)
+        self.err(prefix + (t(key) if key else detail), detail if key else "")
 
 
 _tool = {"name": "tool"}
@@ -391,6 +924,7 @@ class ScrollFrame(ctk.CTkScrollableFrame):
     def __init__(self, parent, **kw):
         self._bar_shown = True
         super().__init__(parent, **kw)
+        no_flush(self._scrollbar)
         for widget in (self, self._parent_canvas):
             widget.bind("<Configure>", lambda e: self.after_idle(self._autohide), add="+")
         for ms in (50, 300, 1000):
@@ -426,21 +960,25 @@ def page_title(page):
 
 
 class Page(UiJobs, ctk.CTkFrame):
-    """Base class for a tool page. Set `key` (text key for title, `d_`+key for the subtitle) and implement build()."""
+    """Base class for a tool page. Set `key` (text key for title, `d_`+key for the subtitle)
+    and implement build(): input panel(s), an action_row(), then the output with an
+    empty_state(). Set initial_focus to the field that gets the focus when the page opens."""
     key = ""
     title_key = ""         # only if the title uses another text key than `key`
-    command = ""
+    initial_focus = None
+    term = None
 
     def __init__(self, master):
         super().__init__(master, fg_color="transparent")
         self.jobs = set()
         self._ui_init()
         head = ctk.CTkFrame(self, fg_color="transparent")
-        head.pack(fill="x", pady=(0, 16))
+        head.pack(fill="x", pady=(0, tokens.SPACE_L))
         title = page_title(self).upper().replace(" ", "_")
         trow = ctk.CTkFrame(head, fg_color="transparent")
         trow.pack(fill="x")
-        ctk.CTkLabel(trow, text=f"> {title}", text_color=C.accent, font=font(26, "bold")).pack(side="left")
+        ctk.CTkLabel(trow, text=f"> {title}", text_color=C.accent,
+                     font=font(tokens.FONT_TITLE, "bold")).pack(side="left")
         app = self.winfo_toplevel()
         fav = self.key in getattr(app, "favorites", set())
         self._fav_star = ctk.CTkButton(
@@ -448,9 +986,16 @@ class Page(UiJobs, ctk.CTkFrame):
             fg_color="transparent", hover_color=C.tint, font=font(18),
             text_color=(C.accent if fav else C.muted), command=self._toggle_fav)
         self._fav_star.pack(side="right")
-        ctk.CTkLabel(head, text=f"// {t('d_' + self.key)}", text_color=C.muted, font=font(13)).pack(anchor="w")
+        tooltip(self._fav_star, "tip_star")
+        sub = label(head, f"// {t('d_' + self.key)}", muted=True, size=tokens.FONT_SUBTITLE, anchor="w")
+        auto_wrap(sub, 8).pack(anchor="w")
         ctk.CTkFrame(head, height=1, fg_color=C.line, corner_radius=0).pack(fill="x", pady=(10, 0))
         self.build()
+
+    @property
+    def settings(self):
+        """The tool's own settings (ToolSettings)."""
+        return self._root().tool_settings
 
     def _toggle_fav(self):
         app = self.winfo_toplevel()
@@ -466,52 +1011,163 @@ class Page(UiJobs, ctk.CTkFrame):
     def build(self):
         pass
 
+    # ── layout ──
     def panel(self, parent=None, expand=False):
         p = ctk.CTkFrame(parent or self, border_width=1)
-        p.pack(fill="both" if expand else "x", expand=expand, pady=(0, 12))
+        p.pack(fill="both" if expand else "x", expand=expand, pady=(0, tokens.SPACE_M))
         return p
 
-    def row(self, parent, pady=(12, 12), padx=16):
+    def row(self, parent, pady=None, padx=None):
         r = ctk.CTkFrame(parent, fg_color="transparent")
-        r.pack(fill="x", padx=padx, pady=pady)
+        r.pack(fill="x", padx=tokens.SPACE_L if padx is None else padx,
+               pady=(tokens.SPACE_M, tokens.SPACE_M) if pady is None else pady)
         return r
 
-    def folder_row(self, parent, default=""):
-        var = tk.StringVar(value=str(default))
-        r = self.row(parent)
-        label(r, "PATH>", color=C.accent, bold=True).pack(side="left", padx=(0, 8))
-        ctk.CTkEntry(r, textvariable=var, height=38).pack(side="left", fill="x", expand=True)
+    def field(self, parent, name, width=0):
+        """The `NAME>` in front of an input."""
+        lab = label(parent, f"{name}>", color=C.accent, bold=True, width=width, anchor="w")
+        lab.pack(side="left", padx=(0, tokens.SPACE_S))
+        return lab
 
-        def pick():
-            if chosen := filedialog.askdirectory(initialdir=var.get() or None):
-                var.set(chosen)
-        button(r, t("browse"), pick, kind="ghost", width=140).pack(side="left", padx=(10, 0))
-        return var
+    def note_line(self, parent, text, pady=(0, 8), color=None):
+        """A hint below the inputs that wraps with the window."""
+        lab = label(parent, text, muted=color is None, color=color, size=tokens.FONT_SMALL, anchor="w")
+        auto_wrap(lab).pack(anchor="w", padx=tokens.SPACE_L, pady=pady)
+        return lab
 
-    def get_folder(self, var):
-        """Resolve the folder field to a real directory, or show an error and return
-        None. An empty field is rejected (never silently falls back to the current
-        working directory, which at autostart is C:\\Windows\\System32)."""
-        raw = var.get().strip().strip('"')
-        if not raw:
-            messagebox.showerror("l53s", t("pick_folder"))
-            return None
-        p = Path(raw).expanduser()
-        if not p.is_absolute():
-            messagebox.showerror("l53s", t("rel_path"))
-            return None
-        if p.is_dir():
-            return p
-        messagebox.showerror("l53s", t("nofolder", p))
-        return None
+    def action_row(self, primary, secondary=(), danger=(), parent=None):
+        """The row with a page's actions, always in the same order: the main action and the
+        secondary ones on the left, destructive ones on the right. Each action is (text,
+        command). Returns (row, [buttons in that order])."""
+        r = self.row(parent or self, (tokens.SPACE_XS, tokens.SPACE_L))
+        made = [button(r, *primary, width=150)]
+        made[0].pack(side="left")
+        for text, command in secondary:
+            made.append(button(r, text, command, kind="ghost"))
+            made[-1].pack(side="left", padx=(tokens.SPACE_S, 0))
+        for text, command in danger:
+            made.append(button(r, text, command, kind="danger"))
+            made[-1].pack(side="right", padx=(tokens.SPACE_XL, 0))
+        return r, made
 
     def terminal(self):
         term = Terminal(self)
         term.pack(fill="both", expand=True)
         return term
 
-    def confirm(self, text):
-        return messagebox.askyesno(t("confirm"), text)
+    def empty_state(self, widget, text_key):
+        """Say what will appear here, until the first output."""
+        if isinstance(widget, Terminal):
+            return widget.hint(t(text_key))
+        lab = label(widget, t(text_key), muted=True, wraplength=420)
+        lab.pack(pady=tokens.SPACE_XL * 2)
+        return lab
+
+    # ── folders ──
+    def folder_row(self, parent, default="", parent_pady=None):
+        """PATH> with recently used folders, a check while typing, OPEN and BROWSE.
+        Returns the StringVar; the field itself is var.entry."""
+        var = tk.StringVar(value=str(default))
+        r = self.row(parent, parent_pady)
+        self.field(r, "PATH")
+        button(r, t("browse"), lambda: self._pick_folder(var), kind="ghost",
+               height=tokens.H_CONTROL).pack(side="right", padx=(tokens.SPACE_S, 0))
+        icon_button(r, "↗", lambda: self._open_folder(var), "tip_open").pack(side="right", padx=(tokens.SPACE_S, 0))
+        recent = icon_button(r, "▾", lambda: self._recent_menu(var, recent), "tip_recent")
+        recent.pack(side="right", padx=(tokens.SPACE_XS, 0))
+        var.entry = ctk.CTkEntry(r, textvariable=var, height=tokens.H_CONTROL)
+        var.entry.pack(side="left", fill="x", expand=True)
+        job = {"id": None}
+
+        def check():
+            job["id"] = None
+            raw = var.get()
+
+            def show(ok):
+                if raw == var.get() and var.entry.winfo_exists():
+                    var.entry.configure(border_color=C.line if ok else C.danger)
+            # in a thread: asking for a path on a sleeping network drive can take seconds
+            self.bg(lambda: not raw.strip() or Path(raw.strip().strip('"')).expanduser().is_dir(), show,
+                    failed=lambda e: show(False))
+
+        def typed(*_):
+            if job["id"]:
+                self.cancel_later(job["id"])
+            job["id"] = self.later(300, check)
+        var.trace_add("write", typed)
+        return var
+
+    def _pick_folder(self, var):
+        if chosen := filedialog.askdirectory(initialdir=var.get() or None):
+            var.set(chosen)
+
+    def _open_folder(self, var):
+        if folder := self.get_folder(var, remember=False):
+            try:
+                subprocess.Popen(["explorer", str(folder)])
+            except OSError as e:
+                self._job_failed(e)
+
+    def _recent_menu(self, var, anchor):
+        menu = tk.Menu(self, tearoff=0, bg=C.panel, fg=C.text, activebackground=C.tint, activeforeground=C.accent,
+                       bd=0, font=(brand.family(), tokens.FONT_HINT - 1))
+        folders = self.settings["recent_folders"].get(self.key, [])
+        for f in folders:
+            menu.add_command(label=f, command=lambda f=f: var.set(f))
+        if not folders:
+            menu.add_command(label=t("no_recent"), state="disabled")
+        try:
+            menu.tk_popup(anchor.winfo_rootx(), anchor.winfo_rooty() + anchor.winfo_height())
+        finally:
+            menu.grab_release()
+
+    def get_folder(self, var, remember=True):
+        """Resolve the folder field to a real directory, or show an error and return
+        None. An empty field is rejected (never silently falls back to the current
+        working directory, which at autostart is C:\\Windows\\System32)."""
+        raw = var.get().strip().strip('"')
+        p = Path(raw).expanduser()
+        if not raw:
+            return self.reject(t("pick_folder"), var.entry)
+        if not p.is_absolute():
+            return self.reject(t("rel_path"), var.entry)
+        if not p.is_dir():
+            return self.reject(t("nofolder", p), var.entry)
+        if remember:
+            self.settings.remember_folder(self.key, str(p))
+            self._root().save_soon()
+        return p
+
+    # ── messages ──
+    def reject(self, text, *fields):
+        """Say why an input can't be used and mark the field. Returns None."""
+        self.toast(text, "warn", 4000)
+        for f in fields:
+            flag_field(f)
+
+    def confirm(self, text, danger=False):
+        return ask(self._root(), t("confirm"), text, danger=danger) == "yes"
+
+    def _job_failed(self, error):
+        super()._job_failed(error)         # the message goes away, so keep it in the terminal too
+        if self.term is not None and not self.term._interactive:
+            self.term.error(error)
+
+    def cancelled(self):
+        if self.term is not None:
+            self.term.warn(t("cancelled"))
+        else:
+            self.toast(t("cancelled"), "info")
+
+    # ── keys and timers ──
+    def on_enter(self, b, *fields, seq="<Return>"):
+        """Enter in one of the fields presses the button, unless its job is still running."""
+        def press(_):
+            if not is_busy(b):
+                b.invoke()
+            return "break"
+        for f in fields:
+            f.bind(seq, press)
 
     def later(self, ms, func, *args):
         """Like after(), but the job id is dropped from self.jobs once it has run, so
@@ -535,25 +1191,10 @@ class Page(UiJobs, ctk.CTkFrame):
         except tk.TclError:
             pass
 
-    def _job_failed(self, error):
-        messagebox.showerror("l53s", self._error_text(error))
-
-    def _error_text(self, error):
-        """Turn an exception into a readable message: map known internal codes to
-        translated text, and never show an empty string."""
-        msg = str(error).strip()
-        mapped = {"no-data": "bk_none", "bad": "bk_bad", "empty": "invalid", "invalid": "invalid"}.get(msg)
-        if mapped:
-            return t(mapped)
-        return t("error", msg or type(error).__name__)
-
     def destroy(self):
         self._ui_cancel()
-        for job in self.jobs:
-            try:
-                self.after_cancel(job)
-            except tk.TclError:
-                pass
+        for job in list(self.jobs):
+            self.cancel_later(job)
         super().destroy()
 
 
@@ -568,10 +1209,11 @@ class Meter(ctk.CTkFrame):
         self.value = label(top, "", muted=True)
         self.value.pack(side="right")
         self.bar = ctk.CTkProgressBar(self, height=8)
+        self.bar.set(0)
         self.bar.pack(fill="x", pady=(6, 0))
 
-    def set(self, used, total, text):
+    def set(self, used, total, text, animate=True):
         frac = used / total if total else 0
-        self.bar.set(frac)
+        smooth_set(self.bar, frac, animate)
         self.bar.configure(progress_color=brand.level_color(frac))
         self.value.configure(text=f"{text}   {frac * 100:5.1f}%")

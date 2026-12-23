@@ -1,4 +1,4 @@
-"""Tests for the logic in core.py, media.py and l53s_ui.storage (no GUI, no internet).
+"""Tests for the logic in core.py, media.py and the GUI-free parts of l53s_ui (no internet).
 
 None of these modules needs customtkinter, so a plain Python without tkinter is enough:
 
@@ -10,6 +10,7 @@ import http.server
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,7 @@ import threading
 import time
 import types
 import unittest
+import urllib.error
 import zipfile
 from collections import deque
 from pathlib import Path
@@ -27,7 +29,7 @@ sys.path.insert(0, ROOT)
 
 import core  # noqa: E402
 import media  # noqa: E402
-from l53s_ui import jobs, storage  # noqa: E402
+from l53s_ui import colors, errors, i18n, jobs, keys, motion, storage, tokens, winapi  # noqa: E402
 
 
 class TempDirCase(unittest.TestCase):
@@ -45,7 +47,8 @@ class TempDirCase(unittest.TestCase):
 class NoGuiNeeded(unittest.TestCase):
     def test_logic_imports_without_customtkinter(self):
         code = ("import sys; sys.modules['customtkinter'] = sys.modules['tkinter'] = None; "
-                "import core, media, strings, l53s_ui.jobs, l53s_ui.storage, l53s_ui.i18n")
+                "import core, media, strings, l53s_ui.jobs, l53s_ui.storage, l53s_ui.colors, l53s_ui.motion, "
+                "l53s_ui.tokens, l53s_ui.errors, l53s_ui.keys, l53s_ui.winapi, l53s_ui.i18n")
         r = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
 
@@ -153,6 +156,20 @@ class LinkScanUrlOnly(unittest.TestCase):
                            ("paypal-login.xyz", "med"), ("sparkasse-login.xyz", "med"),
                            ("http://paypalsecure.com", "med")]:
             self.assertEqual(core.scan_link(u)["verdict"], verdict, u)
+
+    def test_sparkasse_names_are_never_clean_unless_known(self):
+        def codes(host):
+            return [f["code"] for f in core.scan_link(host)["flags"]]
+        for name in ["sparkasse-online", "sparkasse-service", "sparkasse-secure", "sparkasse-tan",
+                     "sparkasse-freischaltung", "sparkasse-hilfe", "sparkasse-app", "sparkasse-de", "meine-sparkasse"]:
+            self.assertEqual(codes(name + ".de"), ["brand"], name)
+            self.assertEqual(core.scan_link(name + ".de")["verdict"], "low", name)
+            self.assertEqual(core.scan_link("http://" + name + ".de")["verdict"], "med", name)
+        for name in ["sparkasse-dessau", "sparkasse-heidelberg", "foerde-sparkasse"]:
+            self.assertEqual(codes(name + ".de"), ["brand_unverified"], name)
+            self.assertEqual(core.scan_link(name + ".de")["verdict"], "low", name)
+        for host in ["sparkasse.de", "haspa.de", *core._BRAND_ALLOW["sparkasse"]]:
+            self.assertEqual(core.scan_link(host)["verdict"], "clean", host)
 
     def test_every_allowlist_entry_is_needed(self):
         # outlook is the brand in the subdomain (outlook.live.com), the others are in the domain
@@ -530,6 +547,226 @@ class ShellPrompt(unittest.TestCase):
         self.assertEqual(f.rest(), "d")
 
 
+class EchoOfSeveralCommands(unittest.TestCase):
+    P = "C:\\>"
+
+    def test_second_command_before_the_first_echo(self):
+        f = core._CmdEchoFilter()
+        f.feed(self.P)
+        f.expect("one")
+        f.expect("two", at_prompt=False)
+        got = f.feed(f"one\n1\n\n{self.P}two\n2\n\n{self.P}") + f.release()
+        self.assertEqual(got, f"1\n\n2\n\n{self.P}")
+        self.assertFalse(f.pending)
+
+    def test_block_split_anywhere(self):
+        stream = f"a\n1\n\n{self.P}b\n2\n\n{self.P}c\n3\n\n{self.P}"
+        for size in range(1, len(stream) + 1):
+            f = core._CmdEchoFilter()
+            f.feed(self.P)
+            f.expect("a\nb\nc")
+            got = "".join(f.feed(stream[i:i + size]) for i in range(0, len(stream), size)) + f.release()
+            self.assertEqual(got, f"1\n\n2\n\n3\n\n{self.P}", size)
+
+    def test_line_read_by_a_program(self):
+        f = core._CmdEchoFilter()
+        f.feed(self.P)
+        f.expect("set /p N=Name:")
+        self.assertEqual(f.feed("set /p N=Name:\nName:"), "Name:")
+        f.expect("Bob", at_prompt=False)
+        self.assertEqual(f.feed(f"\n{self.P}"), "\n")     # Bob's echo might still come …
+        self.assertTrue(f.holding)
+        self.assertEqual(f.release(), self.P)              # … but it doesn't
+        self.assertEqual(f.release(), "")
+        f.expect("dir")
+        self.assertEqual(f.feed("dir\nx\n"), "x\n")
+
+    def test_cap(self):
+        f = core._CmdEchoFilter()
+        for i in range(120):
+            f.expect(str(i), at_prompt=False)
+        self.assertEqual((len(f.pending), f.pending[0], f.pending[-1]), (50, "70", "119"))
+
+
+class Cancelling(TempDirCase):
+    def setUp(self):
+        super().setUp()
+        for i in range(5):
+            (self.tmp / f"{i}.bin").write_bytes(b"x" * 100)
+        self.cancel = threading.Event()
+
+    def test_file_jobs_stop(self):
+        self.cancel.set()
+        for job in (lambda: core.find_duplicates(self.tmp, lambda f: None, self.cancel),
+                    lambda: core.biggest(self.tmp, 3, self.cancel),
+                    lambda: core.hashes(self.tmp / "0.bin", self.cancel)):
+            self.assertRaises(jobs.Cancelled, job)
+
+    def test_duplicates_stop_within_one_file(self):
+        seen = []
+
+        def progress(f):
+            seen.append(f)
+            self.cancel.set()
+        with self.assertRaises(jobs.Cancelled):
+            core.find_duplicates(self.tmp, progress, self.cancel)
+        self.assertEqual(len(seen), 1)
+
+    def test_proxies_dont_start_the_rest(self):
+        started = []
+
+        def check(px, timeout):
+            started.append(px)
+            time.sleep(0.05)
+            return {"ok": False}
+        with mock.patch.object(core, "check_proxy", check), self.assertRaises(jobs.Cancelled):
+            core.check_proxies(list(range(200)), workers=2, cancel=self.cancel,
+                               on_result=lambda *a: self.cancel.set())
+        time.sleep(0.2)
+        self.assertLess(len(started), 12)
+
+    def test_ffmpeg_is_killed(self):
+        import strings  # noqa: F401
+        fake = self.tmp / "slow.py"
+        fake.write_text("import time; time.sleep(30)")
+        real = subprocess.Popen
+        with mock.patch.object(media, "find_ffmpeg", lambda: "ffmpeg"), \
+                mock.patch.object(media.subprocess, "Popen", lambda cmd, **k: real([sys.executable, str(fake)], **k)):
+            threading.Timer(0.3, self.cancel.set).start()
+            t0 = time.monotonic()
+            with self.assertRaises(jobs.Cancelled):
+                media.to_mp3(self.tmp / "0.bin", None, "192k", lambda *a: None, self.cancel)
+        self.assertLess(time.monotonic() - t0, 10)
+
+
+class Colors(unittest.TestCase):
+    def test_contrast_ratio(self):
+        self.assertAlmostEqual(colors.contrast_ratio("#000000", "#ffffff"), 21.0, places=2)
+        self.assertAlmostEqual(colors.contrast_ratio("#4c8dff", "#4c8dff"), 1.0)
+
+    def test_terminal_colors_are_readable_in_every_scheme(self):
+        for mode, pal in colors.PALETTES.items():
+            for scheme in colors.SCHEMES:
+                ansi = colors.ansi_palette(mode, colors.scheme_display(scheme, mode == "light")["accent"])
+                self.assertEqual(len(ansi), 16)
+                for code, color in ansi.items():
+                    self.assertGreaterEqual(colors.contrast_ratio(color, pal["term"]), 4.5, (mode, scheme, code))
+
+
+class Motion(unittest.TestCase):
+    def test_easing(self):
+        for ease in (motion.ease_out_cubic, motion.ease_in_out_cubic, motion.ease_out_back):
+            self.assertAlmostEqual(ease(0), 0)
+            self.assertAlmostEqual(ease(1), 1)
+            values = [ease(i / 200) for i in range(201)]
+            if ease is motion.ease_out_back:
+                self.assertTrue(all(-1e-9 <= v <= 1.04 for v in values))
+            else:
+                self.assertEqual(values, sorted(values))
+
+    def test_tween(self):
+        tw = motion.Tween(10, 20, 0.2, start_time=5)
+        self.assertEqual([tw.value(4), tw.value(5), tw.value(5.2), tw.value(99)], [10, 10, 20, 20])
+        self.assertFalse(tw.done(5.1))
+        self.assertTrue(tw.done(5.2))
+        self.assertEqual(motion.Tween(1, 2, 0).value(0), 2)
+
+    def test_colors_and_speed(self):
+        self.assertEqual(motion.lerp_color("#102030", "#ffffff", 0), "#102030")
+        self.assertEqual(motion.lerp_color("#102030", "#ffffff", 1), "#ffffff")
+        self.assertEqual(motion.duration(200, "off"), 0)
+        self.assertAlmostEqual(motion.duration(200, "fast"), 140)
+
+    def test_only_the_newest_switch_counts(self):
+        sw = motion.ViewSwitch()
+        self.assertEqual(sw.commit(sw.request("a")), set())
+        old, new = sw.request("b"), sw.request("c")
+        self.assertIsNone(sw.commit(old))
+        self.assertEqual(sw.commit(new), {"a"})
+        self.assertEqual(sw.placed, {"c"})
+
+
+class WindowPosition(unittest.TestCase):
+    def test_clamp(self):
+        one = [(0, 0, 1920, 1040)]
+        self.assertEqual(winapi.clamp_window(100, 50, 800, 600, one), (100, 50, 800, 600))
+        self.assertEqual(winapi.clamp_window(2500, 200, 800, 600, one), (1120, 200, 800, 600))   # monitor is gone
+        self.assertEqual(winapi.clamp_window(-50, -30, 800, 600, one), (0, 0, 800, 600))
+        self.assertEqual(winapi.clamp_window(0, 0, 5000, 3000, one), (0, 0, 1920, 1040))
+        two = one + [(1920, 0, 1280, 1000)]
+        self.assertEqual(winapi.clamp_window(2000, 100, 800, 600, two), (2000, 100, 800, 600))
+        self.assertEqual(winapi.clamp_window(0, 0, 10, 10, one, (980, 640))[2:], (980, 640))
+
+
+class ToolValues(unittest.TestCase):
+    def test_wrong_types_are_rejected(self):
+        for key, default in storage.TOOL_DEFAULTS.items():
+            for bad in (None, 1.5, object()):
+                self.assertIsNone(storage._clean_tool_value(key, bad), key)
+            if not isinstance(default, str):
+                self.assertIsNone(storage._clean_tool_value(key, "x"), key)
+            if isinstance(default, bool):
+                self.assertIsNone(storage._clean_tool_value(key, 1), key)
+
+    def test_choices_and_ranges(self):
+        clean = storage._clean_tool_value
+        for key, choices in storage._CHOICES.items():
+            self.assertIsNone(clean(key, "nonsense"))
+            for c in choices:
+                self.assertEqual(clean(key, c), c)
+        self.assertEqual((clean("launches", -5), clean("launches", 10 ** 9)), (0, 1000))
+        self.assertEqual(clean("window", {"x": 1, "y": 2, "w": 0, "h": 5}), {})
+        self.assertEqual(clean("window", {"x": 1, "y": 2, "w": 3, "h": 5, "maximized": "yes", "z": 1}),
+                         {"x": 1, "y": 2, "w": 3, "h": 5, "maximized": False})
+        self.assertEqual(clean("term_history_items", ["a", "a", "", 5, "b", "a"]), ["a", "b", "a"])
+        self.assertEqual(len(clean("term_history_items", [str(i) for i in range(500)])), 200)
+        many = [f"C:/{i % 12}" for i in range(40)]
+        self.assertEqual(clean("recent_folders", {"sort": many, "x": 5}), {"sort": [f"C:/{i}" for i in range(8)]})
+
+    def test_remember_folder(self):
+        ts = storage.ToolSettings("x")
+        for f in ("a", "b", "a"):
+            ts.remember_folder("sort", f)
+        self.assertEqual(ts["recent_folders"], {"sort": ["a", "b"]})
+
+    def test_locked_settings_are_not_written(self):
+        ts = storage.ToolSettings("x")
+        ts.locked = True
+        with mock.patch.object(storage, "atomic_write", side_effect=AssertionError):
+            self.assertTrue(ts.save())
+
+    def test_density(self):
+        self.addCleanup(tokens.set_density, "comfortable")
+        tokens.set_density("compact")
+        self.assertEqual((tokens.SPACE_L, tokens.H_CONTROL), (12, 32))
+        tokens.set_density("comfortable")
+        self.assertEqual((tokens.SPACE_L, tokens.H_CONTROL), (16, 36))
+
+
+class ErrorsAndKeys(unittest.TestCase):
+    def test_error_texts(self):
+        for error, key in [(socket.gaierror(11001, "x"), "err_host"), (socket.timeout("x"), "err_timeout"),
+                           (urllib.error.URLError(socket.gaierror(1, "x")), "err_host"),
+                           (PermissionError(13, "x"), "err_access"), (FileNotFoundError(2, "x"), "nofile"),
+                           (ConnectionRefusedError(1, "x"), "err_refused"), (ConnectionResetError(1, "x"), "err_connection"),
+                           (RuntimeError("bad"), "bk_bad"), (RuntimeError("something else"), None)]:
+            self.assertEqual(errors.error_key(error), key, error)
+        self.assertEqual(errors.error_detail(ValueError()), "ValueError")
+
+    def test_input_checks(self):
+        for host in ("", "a b", "-t", "http://x", None):
+            self.assertFalse(core.valid_host(host), host)
+        for host in ("localhost", "example.com", "::1", "10.0.0.1"):
+            self.assertTrue(core.valid_host(host), host)
+        self.assertEqual([core.parse_port(p) for p in ("80", " 65535 ", "0", "65536", "x", "-1", "²")],
+                         [80, 65535, None, None, None, None, None])
+
+    def test_no_key_is_used_twice(self):
+        combos = [seq.lower() for _, seqs, _, _ in keys.SHORTCUTS for seq in seqs]
+        self.assertEqual(len(combos), len(set(combos)))
+        self.assertEqual(len({a for a, *_ in keys.SHORTCUTS}), len(keys.SHORTCUTS))
+
+
 class ThrottledCalls(unittest.TestCase):
     def setUp(self):
         self.now = 100.0
@@ -639,10 +876,32 @@ class StringsIntegrity(unittest.TestCase):
 
     def test_used_keys_exist(self):
         have = {key for _, key, _ in self._entries()}
-        for path in ["main.py", "media.py", "pages.py", "l53s_ui/shell.py", "l53s_ui/widgets.py"]:
+        for path in self.SOURCES:
             with open(os.path.join(ROOT, path), encoding="utf-8") as fh:
                 used = set(re.findall(r"""\bt\(["']([a-z0-9_]+)["'][,)]""", fh.read()))
             self.assertFalse(used - have, f"unknown text keys in {path}")
+
+    SOURCES = ["main.py", "media.py", "pages.py", "l53s_ui/shell.py", "l53s_ui/widgets.py",
+               "l53s_ui/settings_view.py", "l53s_ui/errors.py", "l53s_ui/keys.py"]
+    # these are put together from a prefix and a value
+    DYNAMIC = re.compile(r"(cat|d|sc|v|c|cl|density|motion|notify|clock)_")
+
+    def test_no_text_is_left_over(self):
+        source = ""
+        for path in self.SOURCES:
+            with open(os.path.join(ROOT, path), encoding="utf-8") as fh:
+                source += fh.read()
+        for _, key, _ in self._entries():
+            if not self.DYNAMIC.match(key):
+                self.assertRegex(source, f"[\"']{key}[\"']", "text key is never used")
+
+    def test_keys_of_tables_exist(self):
+        have = {key for _, key, _ in self._entries()}
+        wanted = {key for _, key in keys.listing()} | {key for _, key in errors._TYPES} | set(errors._CODES.values())
+        for key, prefix in (("motion", "motion_"), ("notify_done", "notify_"), ("clock", "clock_")):
+            wanted |= {prefix + c for c in storage._CHOICES[key]}
+        self.assertFalse(wanted - have)
+        self.assertEqual(len(i18n.LANGS), 4)
 
     def test_four_langs_same_placeholders(self):
         for path, key, v in self._entries():

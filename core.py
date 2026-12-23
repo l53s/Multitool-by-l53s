@@ -21,10 +21,11 @@ import urllib.parse
 import urllib.error
 from pathlib import Path
 from collections import defaultdict, deque
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 # l53s_ui.storage / .i18n are GUI-free, so the logic here stays testable without tkinter
-from l53s_ui.storage import (DATA_DIR, SHARED_SETTINGS, TOOL_DEFAULTS, atomic_write, data_file,
+from l53s_ui.jobs import Cancelled, check_cancel
+from l53s_ui.storage import (DATA_DIR, LEGACY_KEYS, SHARED_SETTINGS, atomic_write, data_file,
                              drop_legacy_keys, tool_settings_name, tool_slug)
 
 TOOL_NAME = "MULTITOOL"         # the only place: main.py and all file names use it
@@ -73,11 +74,12 @@ def _ft(f):
     return (f.high << 32) | f.low
 
 
-_prev_cpu = {"idle": 0, "total": 0}
+_prev_cpu = {}          # who asks -> (idle, total) of the last sample
 
 
-def cpu_load():
-    """Current CPU load in percent, or None until a baseline sample exists."""
+def cpu_load(who="page"):
+    """CPU load in percent since the last call for the same `who`, or None the first time.
+    Each caller has its own baseline, so two displays don't cut each other's interval."""
     idle, kern, user = _FILETIME(), _FILETIME(), _FILETIME()
     try:
         ok = ctypes.windll.kernel32.GetSystemTimes(
@@ -88,8 +90,8 @@ def cpu_load():
         return None
     i = _ft(idle)
     total = _ft(kern) + _ft(user)          # kernel time already includes idle
-    pi, pt = _prev_cpu["idle"], _prev_cpu["total"]
-    _prev_cpu["idle"], _prev_cpu["total"] = i, total
+    pi, pt = _prev_cpu.get(who, (0, 0))
+    _prev_cpu[who] = (i, total)
     dt, di = total - pt, i - pi
     if pt == 0 or dt <= 0:
         return None                         # first sample: no interval yet
@@ -331,15 +333,18 @@ def apply_sort(plan):
 
 
 # ── files ──
-def file_hash(path):
+# Long jobs take an optional `cancel` (threading.Event) and raise jobs.Cancelled soon after
+# it is set.
+def file_hash(path, cancel=None):
     h = hashlib.sha256()
     with open(path, "rb") as fh:
         while block := fh.read(1 << 20):
+            check_cancel(cancel)
             h.update(block)
     return h.hexdigest()
 
 
-def find_duplicates(folder, progress):
+def find_duplicates(folder, progress, cancel=None):
     """Group identical files by content. Each group is (size, [(path, mtime), ...])
     sorted oldest-first. Symlinks are skipped; hardlinks (same device+inode) are
     counted once — deleting them frees no space."""
@@ -347,6 +352,7 @@ def find_duplicates(folder, progress):
     seen_inodes = set()
     for root, _, files in _walk(folder):
         for name in files:
+            check_cancel(cancel)
             p = Path(root) / name
             try:
                 if p.is_symlink():
@@ -366,9 +372,10 @@ def find_duplicates(folder, progress):
     total = len(candidates) or 1
     by_hash = defaultdict(list)
     for i, (p, mtime, size) in enumerate(candidates, 1):
+        check_cancel(cancel)
         progress(i / total)
         try:
-            by_hash[(size, file_hash(p))].append((p, mtime))
+            by_hash[(size, file_hash(p, cancel))].append((p, mtime))
         except OSError:
             pass
     groups = []
@@ -417,10 +424,11 @@ def to_recycle_bin(paths):
     return sum(not os.path.lexists(p) for p in paths), cancelled
 
 
-def biggest(folder, top):
+def biggest(folder, top, cancel=None):
     heap = []
     for root, _, files in _walk(folder):
         for name in files:
+            check_cancel(cancel)
             p = os.path.join(root, name)
             try:
                 s = os.path.getsize(p)
@@ -433,10 +441,11 @@ def biggest(folder, top):
     return sorted(heap, reverse=True)
 
 
-def hashes(path):
+def hashes(path, cancel=None):
     hs = {name: hashlib.new(name) for name in ("md5", "sha1", "sha256")}
     with open(path, "rb") as fh:
         while block := fh.read(1 << 20):
+            check_cancel(cancel)
             for h in hs.values():
                 h.update(block)
     return {name: h.hexdigest() for name, h in hs.items()}
@@ -468,20 +477,34 @@ def ping(host):
     return (r.stdout or r.stderr).strip()
 
 
+def valid_host(host):
+    """True if this can be a host name or IP address (no spaces, no command-line flags)."""
+    host = (host or "").strip()
+    return bool(re.fullmatch(r"[^\s/\\]{1,253}", host)) and not host.startswith("-")
+
+
+def parse_port(text):
+    """The port as a number, or None if it isn't one between 1 and 65535."""
+    text = str(text).strip()
+    return int(text) if text.isascii() and text.isdigit() and 0 < int(text) < 65536 else None
+
+
 def port_open(host, port):
     with socket.socket() as s:
         s.settimeout(2)
         return s.connect_ex((host, port)) == 0
 
 
-def speedtest():
+def speedtest(cancel=None):
     error = None
     for url in SPEED_URLS:
+        check_cancel(cancel)
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
             with urllib.request.urlopen(req, timeout=30) as r:
                 total, t0 = 0, None
                 while chunk := r.read(1 << 16):
+                    check_cancel(cancel)
                     if t0 is None:
                         t0 = time.perf_counter()    # start timing at the first byte
                     total += len(chunk)
@@ -489,6 +512,8 @@ def speedtest():
             if secs <= 0 or total <= 0:
                 raise RuntimeError("no data")
             return total * 8 / secs / 1e6, total, secs
+        except Cancelled:
+            raise
         except Exception as e:
             error = e
     raise error if error else RuntimeError("speedtest failed")
@@ -637,7 +662,7 @@ def _has_legacy_keys(zf):
         data = json.loads(zf.read(SHARED_SETTINGS))
     except (KeyError, ValueError):
         return False
-    return isinstance(data, dict) and any(key in data for key in TOOL_DEFAULTS)
+    return isinstance(data, dict) and any(key in data for key in LEGACY_KEYS)
 
 
 def restore_backup(zip_path):
@@ -1120,18 +1145,24 @@ def check_proxy(px, timeout=6):
     return {"proxy": label, "ok": True, "ms": int((time.time() - t0) * 1000), "ip": body}
 
 
-def check_proxies(proxies, timeout=6, workers=25, on_result=None):
+def check_proxies(proxies, timeout=6, workers=25, on_result=None, cancel=None):
     """Check many proxies in parallel. Calls on_result(done, total, result) per proxy."""
     results, total = [], len(proxies)
     if not total:
         return results
-    with ThreadPoolExecutor(max_workers=min(workers, total)) as ex:
-        futs = [ex.submit(check_proxy, px, timeout) for px in proxies]
-        for i, fut in enumerate(as_completed(futs), 1):
-            r = fut.result()
-            results.append(r)
-            if on_result:
-                on_result(i, total, r)
+    ex = ThreadPoolExecutor(max_workers=min(workers, total))
+    try:
+        waiting = {ex.submit(check_proxy, px, timeout) for px in proxies}
+        while waiting:
+            done, waiting = wait(waiting, timeout=0.2, return_when=FIRST_COMPLETED)
+            check_cancel(cancel)
+            for fut in done:
+                results.append(fut.result())
+                if on_result:
+                    on_result(len(results), total, results[-1])
+    finally:
+        # after a cancel: drop what hasn't started and don't wait for the checks under way
+        ex.shutdown(wait=False, cancel_futures=True)
     return results
 
 
@@ -1160,16 +1191,22 @@ _BRAND_ALLOW = {
               "steamcontent.com", "steamdb.info", "steamdeck.com"},
     "discord": {"discordapp.com", "discordapp.net", "discordstatus.com"},
     "ebay": {"ebayimg.com", "ebaystatic.com", "ebayinc.com", "ebaymotors.com", "ebay-kleinanzeigen.de"},
+    "sparkasse": {"berliner-sparkasse.de", "sparkasse-koelnbonn.de", "sparkasse-hannover.de",
+                  "sparkasse-nuernberg.de", "sparkasse-bremen.de", "sparkasse-muensterland-ost.de"},
     "dhl": {"dpdhl.com", "dhlparcel.nl"},
     "telekom": {"open-telekom-cloud.com"},
 }
-# Hundreds of independent savings banks use their town's name, so a rule instead of a list:
-# sparkasse-bremen.de, berliner-sparkasse.de, … (only .de). Names built from typical
-# phishing words (sparkasse-login.de) don't count as a town.
+# Hundreds of independent savings banks use their town's name (sparkasse-dessau.de). Anyone
+# can register such a name, so it is never "clean": it only gets the milder hint
+# `brand_unverified` instead of `brand`. Names with typical phishing words get the full flag.
 _BRAND_PATTERNS = {
-    "sparkasse": re.compile(r"^(?!.*(login|verif|sicher|konto|update|kunde|support|push-?tan|banking))"
-                            r"(sparkasse-?[a-z0-9-]+|[a-z0-9-]+-sparkasse)\.de$"),
+    "sparkasse": re.compile(r"^(sparkasse-?[^.]+|[^.]+-sparkasse)\.de$"),
 }
+_PHISHING_WORDS = ("online", "service", "secure", "sicher", "tan", "app", "hilfe", "help", "info", "web",
+                   "mobil", "freischalt", "aktualisier", "bestaetig", "bestätig", "sperr", "meine", "my",
+                   "verif", "login", "konto", "update", "kunde", "support", "banking", "auth", "check",
+                   "pruef", "prüf", "kontakt", "sms")
+_PHISHING_WHOLE = {"de", "id"}         # only as a word of their own: "sparkasse-de", not "-dessau"
 # ordinary words that merely contain a brand name; they are blanked out before searching
 _BRAND_FALSE_FRIENDS = {
     "apple": ("pineapple", "grapple", "snapple", "dapple", "applebee", "applesauce", "appleton"),
@@ -1282,6 +1319,15 @@ def scan_link(url, fetch=False):
             "status": status, "err": err, "flags": flags, "verdict": verdict}
 
 
+def _may_be_regional(brand, reg):
+    """True if reg follows the naming scheme of the brand's independent regional branches."""
+    pattern = _BRAND_PATTERNS.get(brand)
+    if not (pattern and pattern.match(reg)):
+        return False
+    label = reg.split(".")[0].replace(brand, "")
+    return not (any(w in label for w in _PHISHING_WORDS) or _PHISHING_WHOLE & set(label.split("-")))
+
+
 def _brand_lookalike(host, reg):
     """The brand whose name appears anywhere in host although the domain isn't that brand's
     (paypalsecure.com, login-microsoftonline.com), or None."""
@@ -1290,10 +1336,7 @@ def _brand_lookalike(host, reg):
         text = host
         for word in _BRAND_FALSE_FRIENDS.get(brand, ()):
             text = text.replace(word, "")
-        if brand not in text or sld == brand or reg in _BRAND_ALLOW.get(brand, ()):
-            continue
-        pattern = _BRAND_PATTERNS.get(brand)
-        if not (pattern and pattern.match(reg)):
+        if brand in text and sld != brand and reg not in _BRAND_ALLOW.get(brand, ()):
             return brand
     return None
 
@@ -1331,7 +1374,9 @@ def _scan_flags(url, final, chain, typed_scheme, fetched):
     if reg in _SHORTENERS:
         add("low", "short", reg)
     brand = _brand_lookalike(host, reg)
-    if brand:
+    if brand and _may_be_regional(brand, reg):
+        add("low", "brand_unverified", brand)
+    elif brand:
         add("med", "brand", brand)
     if len(chain) >= 5:
         add("low", "redir", str(len(chain) - 1))
@@ -1348,6 +1393,9 @@ def _scan_flags(url, final, chain, typed_scheme, fetched):
 # cmd's own prompt (PROMPT=$P$G), with the "(venv) " a Python environment puts in front
 _CMD_PROMPT_RE = re.compile(r"((?:\([^()\n]*\) )?[A-Za-z]:\\[^\n>]*>)(.*)")
 
+# what can still become a prompt when more characters arrive
+_CMD_PROMPT_START_RE = re.compile(r"(?:\([^()\n]*(?:\) ?)?)?(?:[A-Za-z](?::(?:\\[^\n>]*)?)?)?")
+
 
 def is_cmd_prompt(line):
     """True if the line is just cmd's prompt, waiting for a command."""
@@ -1355,48 +1403,90 @@ def is_cmd_prompt(line):
     return bool(m) and not m.group(2)
 
 
-def _strip_cmd_echo(text, pending):
+class _Ahead(str):
+    """A command the app has shown before cmd printed the prompt it belongs to: the further
+    lines of a block, or a command typed while another one was still running."""
+
+
+def _strip_cmd_echo(text, pending, passed_on=0):
     """cmd repeats every command it reads from a pipe behind its prompt. Cut out the
-    commands in `pending` (a deque), which the app has already shown there itself.
-    `text` starts at the beginning of a line. Returns (output, rest): the finished lines
-    and the unfinished last one, which has to be passed in again with the next text."""
+    commands in `pending` (a deque), which the app has already shown itself. `text` starts
+    at the beginning of a line, of which the user already sees `passed_on` characters.
+    Returns (output, rest): the finished lines and the unfinished last one, which has to
+    be passed in again with the next text."""
     *lines, rest = text.split("\n")
     out = []
     for line in lines:
         m = _CMD_PROMPT_RE.fullmatch(line) if pending else None
-        if m and m.group(2).rstrip() == pending[0].rstrip():
-            pending.popleft()
-            out.append(m.group(1))         # the line break belongs to the command as well
-        else:
+        hit = next((i for i, cmd in enumerate(pending) if cmd.rstrip() == m.group(2).rstrip()), None) if m else None
+        if hit is None:
             out.append(line + "\n")
+        else:
+            cmd = pending[hit]
+            for _ in range(hit + 1):       # those before it were read by a program, not by cmd
+                pending.popleft()
+            # Behind a visible prompt only the command goes (with its line break). If the
+            # command stands further up already, a second prompt would belong to nothing.
+            if passed_on or not isinstance(cmd, _Ahead):
+                out.append(m.group(1))
+        passed_on = 0
     return "".join(out), rest
 
 
 class _CmdEchoFilter:
-    """Applies _strip_cmd_echo to a stream that arrives in pieces. An unfinished line is
-    passed on at once — that is how a waiting prompt looks — except for characters that
-    may turn out to be the beginning of a pending command."""
+    """Applies _strip_cmd_echo to a stream that arrives in pieces.
+
+    The rule: the app shows every line it sends as a command, and the filter expects every
+    one of them. An unfinished line is passed on at once — that is how a waiting prompt
+    looks — except for characters that may turn out to be an expected command. If one was
+    sent ahead, the prompt itself waits too; release() gives it out when nothing follows."""
+    MAX_PENDING = 50
 
     def __init__(self):
         self.pending = deque()
         self._line = ""                    # the unfinished line …
         self._shown = 0                    # … and how much of it was already passed on
+        self._lock = threading.Lock()      # feed() runs in the reader thread, the rest in the main thread
 
-    def expect(self, command):
-        """The app has shown this command itself. Called from the main thread while feed()
-        runs in the reader thread, so the deque is replaced, never emptied under its feet."""
-        self.pending = deque([command])
+    def expect(self, command, at_prompt=True):
+        """The app has shown this command (or block of lines) itself. at_prompt: its first
+        line stands behind cmd's waiting prompt; then nothing older can still be echoed."""
+        first, *more = command.split("\n")
+        new = [first if at_prompt else _Ahead(first), *map(_Ahead, more)]
+        with self._lock:
+            old = [] if at_prompt else list(self.pending)
+            self.pending = deque((old + new)[-self.MAX_PENDING:])
 
     def feed(self, text):
-        pending = self.pending
-        out, self._line = _strip_cmd_echo(self._line + text, pending)
-        visible = self._line
-        m = _CMD_PROMPT_RE.fullmatch(visible) if pending else None
-        if m and (pending[0].startswith(m.group(2)) or m.group(2).rstrip() == pending[0].rstrip()):
-            visible = m.group(1)
-        result = (out + visible)[self._shown:]
-        self._shown = len(visible)
-        return result
+        with self._lock:
+            pending = self.pending
+            out, self._line = _strip_cmd_echo(self._line + text, pending, self._shown)
+            visible = self._line
+            m = _CMD_PROMPT_RE.fullmatch(visible) if pending else None
+            ahead = bool(pending) and isinstance(pending[0], _Ahead) and not (self._shown and not out)
+            if ahead and _CMD_PROMPT_START_RE.fullmatch(visible):
+                visible = ""
+            elif m and any(cmd.startswith(m.group(2)) or cmd.rstrip() == m.group(2).rstrip() for cmd in pending):
+                visible = "" if ahead else m.group(1)
+            result = (out + visible)[self._shown:]
+            self._shown = len(visible)
+            return result
+
+    @property
+    def holding(self):
+        """How much is held back at the moment, as a number that changes with new input."""
+        return len(self._line) if self._shown < len(self._line) else 0
+
+    def release(self):
+        """Give out a prompt that was held back for an echo that didn't come (its command
+        was read by a program, e.g. `set /p`)."""
+        with self._lock:
+            if self._shown:
+                return ""
+            m = _CMD_PROMPT_RE.fullmatch(self._line)
+            visible = m.group(1) if m else self._line
+            self._shown = len(visible)
+            return visible
 
     def rest(self):
         """What is still held back when the stream ends."""
@@ -1448,8 +1538,8 @@ class ShellSession:
                     text = self._echo.feed(text)
                     if not data:
                         text += self._echo.rest()
-                if text and self.on_output:
-                    self.on_output(text)
+                if self.on_output and (text or (self._echo and self._echo.holding)):
+                    self.on_output(text)   # may be empty: then something is held back
                 if not data:
                     break
         except Exception:
@@ -1459,13 +1549,19 @@ class ShellSession:
             if self.on_exit:
                 self.on_exit()
 
-    def send(self, command, shown=False):
+    def send(self, command, shown=False, at_prompt=True):
         """Send a command (or several lines) to the shell. shown=True: the app has already
-        written the first line behind cmd's prompt, so cmd's echo of it is left out."""
-        lines = command.split("\n")
+        written it on the screen, so cmd's echo of it is left out."""
         if self._echo and shown:
-            self._echo.expect(lines[0])
-        self.send_raw("".join(line + "\r\n" for line in lines))
+            self._echo.expect(command, at_prompt)
+        self.send_raw("".join(line + "\r\n" for line in command.split("\n")))
+
+    def held_back(self):
+        """A marker for output that is waiting (0: none), see release_held()."""
+        return self._echo.holding if self._echo else 0
+
+    def release_held(self):
+        return self._echo.release() if self._echo else ""
 
     def send_raw(self, text):
         try:

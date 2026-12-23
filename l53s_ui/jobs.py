@@ -5,6 +5,16 @@ import time
 from collections import deque
 
 
+class Cancelled(Exception):
+    """Raised by a job that stopped because the user asked for it."""
+
+
+def check_cancel(cancel):
+    """Raise Cancelled if the job's cancel event (or None) is set."""
+    if cancel is not None and cancel.is_set():
+        raise Cancelled
+
+
 class CallQueue:
     """Calls posted from any thread, handed out in order by next()."""
 

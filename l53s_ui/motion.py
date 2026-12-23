@@ -1,0 +1,85 @@
+"""Animation math (GUI-free): easing, interpolation, tweens, and the bookkeeping of page
+switches. widgets.Animator drives it with Tk's timer."""
+from .colors import mix
+
+SPEEDS = {"fast": 0.7, "normal": 1.0, "relaxed": 1.3, "off": 0.0}
+
+
+def ease_out_cubic(t):
+    return 1 - (1 - t) ** 3
+
+
+def ease_in_out_cubic(t):
+    return 4 * t ** 3 if t < 0.5 else 1 - (-2 * t + 2) ** 3 / 2
+
+
+def ease_out_back(t):
+    """Overshoots the target by just under 4 % before it settles."""
+    c = 1.02
+    return 1 + (c + 1) * (t - 1) ** 3 + c * (t - 1) ** 2
+
+
+def lerp_time(t):
+    """No easing."""
+    return t
+
+
+def lerp(a, b, t):
+    return a + (b - a) * t
+
+
+def lerp_color(hex_a, hex_b, t):
+    return mix(hex_a, hex_b, max(0.0, min(1.0, t)))
+
+
+def duration(ms, speed):
+    """Milliseconds for the chosen speed setting; 0 means: jump to the end."""
+    return ms * SPEEDS.get(speed, 1.0)
+
+
+class Tween:
+    """A value on its way from start to end. Depends only on the time passed in, so a slow
+    frame skips ahead instead of stretching the animation. duration is in seconds."""
+
+    def __init__(self, start, end, duration, easing=ease_out_cubic, start_time=0.0):
+        self.start, self.end, self.duration = start, end, duration
+        self.easing, self.start_time = easing, start_time
+
+    def _t(self, now):
+        if self.duration <= 0:
+            return 1.0
+        return max(0.0, min(1.0, (now - self.start_time) / self.duration))
+
+    def value(self, now):
+        t = self._t(now)
+        return self.end if t >= 1 else lerp(self.start, self.end, self.easing(t))
+
+    def done(self, now):
+        return self._t(now) >= 1
+
+
+class ViewSwitch:
+    """Which view is on screen while the user may switch faster than the transition runs.
+    request() starts a switch; its commit() only works for the newest one and names every
+    view that has to go, so no half-placed view can remain."""
+
+    def __init__(self):
+        self.target = None
+        self.placed = set()
+        self._token = 0
+
+    def request(self, view):
+        self.target = view
+        self._token += 1
+        return self._token
+
+    def current(self, token):
+        return token == self._token
+
+    def commit(self, token):
+        """Returns the views to hide, or None if a newer switch has taken over."""
+        if token != self._token:
+            return None
+        gone = self.placed - {self.target}
+        self.placed = {self.target}
+        return gone

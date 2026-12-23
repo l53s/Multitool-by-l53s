@@ -8,10 +8,12 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from core import CREATE_NO_WINDOW, silent_unlink
 from l53s_ui.i18n import t
+from l53s_ui.jobs import Cancelled, check_cancel
 
 
 def _base_dir():
@@ -52,8 +54,9 @@ def ytdlp_version():
         return None
 
 
-def _hook_factory(on_line):
+def _hook_factory(on_line, cancel=None):
     def hook(d):
+        check_cancel(cancel)
         status = d.get("status")
         if status == "downloading":
             pct = (d.get("_percent_str") or "").strip()
@@ -73,10 +76,11 @@ class NeedFfmpeg(Exception):
     """Raised when the download can't be assembled without ffmpeg."""
 
 
-def download(url, fmt, quality, out_dir, on_line, cookies_browser=None, audio_bitrate="192"):
+def download(url, fmt, quality, out_dir, on_line, cookies_browser=None, audio_bitrate="192", cancel=None):
     """fmt: 'mp3' or 'mp4'. quality: max height for mp4 (int) or None. on_line(tag, text).
     cookies_browser: a browser name (e.g. 'chrome') to borrow cookies from, or None.
-    audio_bitrate: kbps for mp3 (e.g. '320', '192')."""
+    audio_bitrate: kbps for mp3 (e.g. '320', '192'). cancel: threading.Event; raises
+    Cancelled soon after it is set (the .part file stays, so a new try continues it)."""
     import yt_dlp
 
     out_dir = Path(out_dir)
@@ -87,7 +91,8 @@ def download(url, fmt, quality, out_dir, on_line, cookies_browser=None, audio_bi
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
-        "progress_hooks": [_hook_factory(on_line)],
+        "progress_hooks": [_hook_factory(on_line, cancel)],
+        "postprocessor_hooks": [lambda d: check_cancel(cancel)],
         "restrictfilenames": False,
     }
     if ffmpeg:
@@ -131,12 +136,19 @@ def download(url, fmt, quality, out_dir, on_line, cookies_browser=None, audio_bi
                 or "confirm you" in m and "bot" in m or "use --cookies" in m)
 
     def _run(o):
-        with yt_dlp.YoutubeDL(o) as ydl:
-            return ydl.extract_info(url, download=True)
+        check_cancel(cancel)
+        try:
+            with yt_dlp.YoutubeDL(o) as ydl:
+                return ydl.extract_info(url, download=True)
+        except Exception:
+            check_cancel(cancel)            # yt-dlp may wrap our exception in one of its own
+            raise
 
     on_line("info", t("m_fetching", url))
     try:
         info = _run(opts)
+    except Cancelled:
+        raise
     except Exception as e:
         msg = str(e).lower()
         if _is_botcheck(msg):
@@ -151,6 +163,8 @@ def download(url, fmt, quality, out_dir, on_line, cookies_browser=None, audio_bi
             opts2["format"] = "bv*+ba/b/bv+ba"
             try:
                 info = _run(opts2)
+            except Cancelled:
+                raise
             except Exception as e2:
                 m2 = str(e2).lower()
                 if _is_botcheck(m2):
@@ -178,7 +192,7 @@ def _extract_hint(err):
     return base + detail
 
 
-def to_mp3(input_path, out_dir, bitrate, on_line):
+def to_mp3(input_path, out_dir, bitrate, on_line, cancel=None, limit=1800):
     """Convert a local audio/video file to MP3 with ffmpeg. bitrate like '192k'."""
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
@@ -195,16 +209,24 @@ def to_mp3(input_path, out_dir, bitrate, on_line):
         i += 1
     on_line("info", t("m_converting", src.name))
     cmd = [ffmpeg, "-y", "-i", str(src), "-vn", "-b:a", bitrate, "-ar", "44100", str(dest)]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", creationflags=CREATE_NO_WINDOW, timeout=1800)
-    except subprocess.TimeoutExpired:
-        silent_unlink(dest)
-        raise RuntimeError(t("ff_timeout"))
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                            text=True, encoding="utf-8", errors="replace", creationflags=CREATE_NO_WINDOW)
+    deadline = time.monotonic() + limit
+    while True:
+        try:
+            _, stderr = proc.communicate(timeout=0.2)
+            break
+        except subprocess.TimeoutExpired:
+            stopped = cancel is not None and cancel.is_set()
+            if stopped or time.monotonic() > deadline:
+                proc.kill()
+                proc.communicate()
+                silent_unlink(dest)
+                raise Cancelled if stopped else RuntimeError(t("ff_timeout"))
     if proc.returncode != 0:
         silent_unlink(dest)
         # ffmpeg's last line is usually just "Conversion failed!"; show the last few
         # meaningful lines so the real reason is visible
-        lines = [ln.strip() for ln in (proc.stderr or "").strip().splitlines() if ln.strip()]
+        lines = [ln.strip() for ln in (stderr or "").strip().splitlines() if ln.strip()]
         raise RuntimeError(" | ".join(lines[-3:]) or t("ff_failed"))
     return dest

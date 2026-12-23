@@ -46,24 +46,73 @@ def read_json_dict(path):
 # Favorites, shortcuts and the like belong to a single tool and live in its own
 # <tool>_settings.json, so uninstalling that tool can remove them completely.
 SHARED_SETTINGS = "settings.json"
-TOOL_DEFAULTS = {"startup_update_check": True, "favorites": [], "shortcuts": []}
+# Kept separate: only these keys were ever stored in the shared settings.json.
+LEGACY_KEYS = ("startup_update_check", "favorites", "shortcuts")
+TOOL_DEFAULTS = {
+    "startup_update_check": True, "favorites": [], "shortcuts": [],
+    "motion": "normal", "start_page": "last", "last_page": "",
+    "confirm_recycle": True, "confirm_temp": True, "confirm_sort": True,
+    "notify_done": "flash", "clock": "24h",
+    "term_keep_output": False, "term_default_shell": "cmd", "term_history": True, "term_history_items": [],
+    "prebuild_pages": True, "remember_window": True, "window": {},
+    "sidebar_compact": False, "tooltips": True,
+    "collapsed_groups": [], "recent_folders": {}, "launches": 0,
+}
+_CHOICES = {"motion": ("normal", "fast", "relaxed", "off"), "notify_done": ("off", "flash", "flash_sound"),
+            "clock": ("24h", "12h", "off"), "term_default_shell": ("cmd", "powershell")}
+MAX_RECENT, MAX_HISTORY = 8, 200
 
 
-def _clean_tool_value(key, value):
-    """A validated copy of a stored value, or None if it is unusable."""
-    if key == "startup_update_check":
-        return value if isinstance(value, bool) else None
-    if not isinstance(value, list):
-        return None
-    if key == "favorites":
-        return [k for k in value if isinstance(k, str)]
-    clean = []                                              # shortcuts
+def _strings(value):
+    return [v for v in value if isinstance(v, str) and v.strip()]
+
+
+def _unique(items):
+    return list(dict.fromkeys(items))
+
+
+def _clean_window(value):
+    keys = ("x", "y", "w", "h")
+    if not all(type(value.get(k)) is int and abs(value[k]) < 100000 for k in keys) \
+            or value["w"] < 1 or value["h"] < 1:
+        return {}
+    return {**{k: value[k] for k in keys}, "maximized": value.get("maximized") is True}
+
+
+def _clean_shortcuts(value):
+    clean = []
     for sc in value:
         if isinstance(sc, dict) and isinstance(sc.get("name"), str) and isinstance(sc.get("commands"), list):
             cmds = [c for c in sc["commands"] if isinstance(c, str)]
             if sc["name"].strip() and cmds:
                 clean.append({"name": sc["name"], "commands": cmds})
     return clean
+
+
+def _clean_history(value):
+    items = _strings(value)
+    return [c for i, c in enumerate(items) if i == 0 or c != items[i - 1]][-MAX_HISTORY:]
+
+
+def _clean_recent(value):
+    return {k: _unique(_strings(v))[:MAX_RECENT] for k, v in value.items()
+            if isinstance(k, str) and isinstance(v, list)}
+
+
+def _clean_tool_value(key, value):
+    """A validated copy of a stored value, or None if it is unusable."""
+    default = TOOL_DEFAULTS[key]
+    if key in _CHOICES:
+        return value if isinstance(value, str) and value in _CHOICES[key] else None
+    if type(value) is not type(default):           # bool is not an int here
+        return None
+    if key == "launches":
+        return min(max(value, 0), 1000)
+    if key in ("favorites", "collapsed_groups"):
+        return _unique(_strings(value))
+    special = {"shortcuts": _clean_shortcuts, "window": _clean_window,
+               "term_history_items": _clean_history, "recent_folders": _clean_recent}.get(key)
+    return special(value) if special else value
 
 
 def tool_slug(tool):
@@ -80,6 +129,8 @@ class ToolSettings(dict):
 
     def __init__(self, tool):
         super().__init__(copy.deepcopy(TOOL_DEFAULTS))
+        self.stored = set()                # the keys that were really in the file
+        self.locked = False                # True after an uninstall: never write the file again
         self.file = data_file(tool_settings_name(tool))
 
     def load(self, migrate=False):
@@ -88,6 +139,7 @@ class ToolSettings(dict):
         remove them from the shared file."""
         self.clear()
         self.update(copy.deepcopy(TOOL_DEFAULTS))
+        self.stored = set()
         if migrate and not self.file.exists():
             return self._migrate()
         self._take(read_json_dict(self.file) or {})
@@ -96,17 +148,25 @@ class ToolSettings(dict):
         for key in TOOL_DEFAULTS:
             if key in data and (value := _clean_tool_value(key, data[key])) is not None:
                 self[key] = value
+                self.stored.add(key)
 
     def _migrate(self):
         shared = read_json_dict(self.file.with_name(SHARED_SETTINGS)) or {}
-        if not any(key in shared for key in TOOL_DEFAULTS):
+        if not any(key in shared for key in LEGACY_KEYS):
             return
-        self._take(shared)
+        self._take({key: shared[key] for key in LEGACY_KEYS if key in shared})
         if self.save():                    # only clean up once the new file is safely written
             drop_legacy_keys(self.file.with_name(SHARED_SETTINGS))
 
+    def remember_folder(self, page, folder):
+        """Put a folder on top of the page's recently used ones."""
+        self["recent_folders"] = _clean_recent(
+            {**self["recent_folders"], page: [folder, *self["recent_folders"].get(page, [])]})
+
     def save(self):
         """Store the settings. Returns False if they could not be written."""
+        if self.locked:
+            return True
         try:
             atomic_write(self.file, json.dumps(self, ensure_ascii=False, indent=2))
             return True
@@ -117,9 +177,9 @@ class ToolSettings(dict):
 def drop_legacy_keys(shared_file):
     """Remove the tool-specific keys that older versions stored in the shared settings.json."""
     data = read_json_dict(shared_file)
-    if data is None or not any(key in data for key in TOOL_DEFAULTS):
+    if data is None or not any(key in data for key in LEGACY_KEYS):
         return
     try:
-        atomic_write(shared_file, json.dumps({k: v for k, v in data.items() if k not in TOOL_DEFAULTS}))
+        atomic_write(shared_file, json.dumps({k: v for k, v in data.items() if k not in LEGACY_KEYS}))
     except OSError:
         pass

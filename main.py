@@ -1,10 +1,9 @@
-import os
 import webbrowser
 from pathlib import Path
 
 import core
 import strings  # noqa: F401  (registers the texts)
-from l53s_ui import BrandApp, t
+from l53s_ui import BrandApp
 from pages import PAGES
 
 
@@ -17,11 +16,16 @@ class Multitool(BrandApp):
     MIGRATE_SETTINGS = True      # older versions: favorites/shortcuts in the shared settings.json
 
     def status_items(self):
+        items = []
+        load = core.cpu_load("status bar")
+        if load is not None:
+            items.append(f"CPU {load:.0f}%")
         try:
             used, total = core.ram()
-            return [f"RAM {used / total * 100:.0f}%", t("cpu_threads", os.cpu_count())]
+            items.append(f"RAM {used / total * 100:.0f}%")
         except Exception:
-            return []
+            pass
+        return items
 
     # ── settings hooks used by the shell (Windows features) ──
     def autostart_state(self):
@@ -31,10 +35,7 @@ class Multitool(BrandApp):
             return None
 
     def set_autostart(self, on):
-        try:
-            core.set_autostart(on)
-        except Exception:
-            pass
+        core.set_autostart(on)
 
     def check_update(self):
         return core.check_update(self.VERSION)
