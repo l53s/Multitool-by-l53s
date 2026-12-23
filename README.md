@@ -20,7 +20,7 @@
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-b26bff?style=for-the-badge&logo=windows&logoColor=white)
 ![Python](https://img.shields.io/badge/python-3.9%2B-b26bff?style=for-the-badge&logo=python&logoColor=white)
-![Version](https://img.shields.io/badge/version-1.4.1-b26bff?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-1.4-b26bff?style=for-the-badge)
 ![License](https://img.shields.io/badge/license-MIT-b26bff?style=for-the-badge)
 
 [**⬇ Download**](../../releases/latest) · [Features](#-features) · [Get started](#-get-started) · [Safety](#-safe-by-design)
@@ -168,7 +168,7 @@ For the Media module you also need `ffmpeg` on your PATH (or next to the script)
 | | |
 |---|---|
 | 🔒 **Local only** | No account, no telemetry, no ads, no background services. The only automatic network call is a quick **update check** a moment after start — turn it off with "Check for updates on start" in Settings. Actually **installing** an update only ever happens when you press the button |
-| 🌐 **Internet on connect** | The app goes online for: the startup **update check** (on by default, switchable in Settings), and when you press a button — **Network** (`api.ipify.org`, `speed.cloudflare.com`, fallbacks `proof.ovh.net` / `speedtest.tele2.net`), **IP lookup** (`ip-api.com`), **Proxy checker** (tests the proxies you paste), **Media download** (yt-dlp fetches the link you paste) and **Update** (downloads the verified new version after you confirm) |
+| 🌐 **When it goes online** | The app goes online for: the startup **update check** (on by default, switchable in Settings), and when you press a button — **Network** (`api.ipify.org`, `speed.cloudflare.com`, fallbacks `proof.ovh.net` / `speedtest.tele2.net`), **IP lookup** (`ip-api.com`), **Proxy checker** (tests the proxies you paste), **Media download** (yt-dlp fetches the link you paste) and **Update** (downloads the verified new version after you confirm) |
 | 🛡️ **Link scanner stays quiet** | By default it only analyses the URL and **never opens the link**, so a targeted phishing link can't confirm you looked. Following redirects (which does open the link) is opt-in and clearly warned |
 | ✅ **Verified updates** | The one-click update downloads the new `.exe` and checks its **SHA256** against the checksum published with the release. No match, no checksum → it won't install and sends you to the release page instead |
 | 🖥️ **Terminal is yours** | The in-app terminal runs only the commands **you** type; Administrator mode is off until you turn it on and confirm the Windows prompt |

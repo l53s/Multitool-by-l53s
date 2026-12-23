@@ -26,7 +26,7 @@ class VersionCompare(unittest.TestCase):
     def test_trailing_zeros(self):
         self.assertEqual(core._ver_tuple("v1.4.0"), core._ver_tuple("1.4"))
         self.assertEqual(core._ver_tuple("1.4.0.0"), core._ver_tuple("1.4"))
-        self.assertGreater(core._ver_tuple("1.4.1"), core._ver_tuple("1.4"))
+        self.assertGreater(core._ver_tuple("1.5.1"), core._ver_tuple("1.5"))
         # the bug this guards against: a 1.4.0 release must not look newer than 1.4
         self.assertFalse(core._ver_tuple("1.4.0") > core._ver_tuple("1.4"))
 

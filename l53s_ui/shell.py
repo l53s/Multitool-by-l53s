@@ -190,7 +190,7 @@ class BrandApp(ctk.CTk):
         self.contentwrap = ctk.CTkFrame(self, fg_color="transparent")
         self.contentwrap.grid(row=0, column=1, sticky="nsew", padx=32, pady=(24, 12))
         self._banner_host = ctk.CTkFrame(self.contentwrap, fg_color="transparent")
-        self._banner_host.pack(fill="x")
+        # packed only while a banner is shown: an empty CTkFrame would still take 200 px
         self.content = ctk.CTkFrame(self.contentwrap, fg_color="transparent")
         self.content.pack(fill="both", expand=True)
         self._update_banner = None
@@ -427,7 +427,7 @@ class BrandApp(ctk.CTk):
         label(head, f"// {t('wn_sub2')}", muted=True, size=12).pack(anchor="w", pady=(2, 0))
         box = ScrollFrame(container, fg_color="transparent")
         box.pack(fill="both", expand=True)
-        versions = [("v1.4.1", "cl_v141"), ("v1.4", "cl_v14"), ("v1.3", "cl_v13"),
+        versions = [("v1.4", "cl_v14"), ("v1.3", "cl_v13"),
                     ("v1.2", "cl_v12"), ("v1.1", "cl_v11"), ("v1.0", "cl_v10")]
         if not hasattr(self, "_wn_open"):
             self._wn_open = {"v" + self.VERSION}      # only current version expanded by default
@@ -829,12 +829,14 @@ class BrandApp(ctk.CTk):
             return
         bar = ctk.CTkFrame(host, fg_color=C.tint, border_width=1, border_color=C.accent)
         bar.pack(fill="x", pady=(0, 10))
+        host.pack(fill="x", before=self.content)
         self._banner_label = label(bar, "⬆  " + t("update_banner", latest), color=C.accent, bold=True, size=13)
         self._banner_label.pack(side="left", padx=12, pady=8)
 
         def dismiss():
             self._update_dismissed = True
             bar.destroy()
+            host.pack_forget()
         ctk.CTkButton(bar, text="✕", width=30, height=28, fg_color="transparent", hover_color=C.hover,
                       text_color=C.muted, command=dismiss).pack(side="right", padx=(0, 6), pady=6)
         self._banner_btn = button(bar, t("update_now"), self._banner_update, height=28, width=150)

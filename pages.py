@@ -120,14 +120,14 @@ class SystemPage(Page):
             load = core.cpu_load()
             if isinstance(load, (int, float)):
                 self.cpuload.set(load, 100, f"{int(load)} %")
-        self.later(1500, self._cpu_tick)
+        self.later(1500 if self._visible() else 300, self._cpu_tick)
 
     # ── drives: disk_usage can block on network/removable drives → off the UI thread ──
     def _refresh_drives(self):
         if not self.winfo_exists():
             return
         if not self._visible():
-            return self.later(2000, self._refresh_drives)
+            return self.later(300, self._refresh_drives)
         self._drives_data = None
         threading.Thread(target=self._load_drives, daemon=True).start()
         self.later(300, self._poll_drives)
@@ -153,7 +153,7 @@ class SystemPage(Page):
         if not self.winfo_exists():
             return
         if not self._visible():
-            return self.later(3000, self._refresh_sensors)
+            return self.later(300, self._refresh_sensors)
         self._sensors = None
         threading.Thread(target=self._load_sensors, daemon=True).start()
         self.later(300, self._poll_sensors)
@@ -210,7 +210,7 @@ class SystemPage(Page):
                 self.uptime.configure(text=t("uptimef", *core.uptime()))
             except Exception:
                 pass
-        self.later(2000, self.refresh)
+        self.later(2000 if self._visible() else 300, self.refresh)
 
 
 class SortPage(Page):

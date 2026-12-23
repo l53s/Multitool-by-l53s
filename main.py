@@ -10,7 +10,7 @@ from pages import PAGES
 
 class Multitool(BrandApp):
     NAME = "MULTITOOL"
-    VERSION = "1.4.1"
+    VERSION = "1.4"
     ICON = str(Path(__file__).parent / "icon.ico")
     WEBSITE = "https://github.com/l53s/Multitool-by-l53s"
     PAGES = PAGES

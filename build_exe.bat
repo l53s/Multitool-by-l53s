@@ -127,13 +127,17 @@ goto build
 :ffverify
 rem  Verify the download against BtbN's published checksum. If the published hash
 rem  is unavailable we proceed (best effort); only a real MISMATCH aborts ffmpeg.
-curl -L --fail -s -o "%FFSUMS%" "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/%FFNAME%.sha256"
+curl -L --fail -s -o "%FFSUMS%" "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/checksums.sha256"
 if errorlevel 1 (
   echo  [*] No published checksum reachable - skipping ffmpeg verification.
   goto ffextract
 )
 set "FFEXPECT="
-for /f "usebackq tokens=1" %%H in ("%FFSUMS%") do if not defined FFEXPECT set "FFEXPECT=%%H"
+for /f "usebackq tokens=1,2" %%H in ("%FFSUMS%") do if /i "%%I"=="%FFNAME%" set "FFEXPECT=%%H"
+if not defined FFEXPECT (
+  echo  [*] ffmpeg is not listed in the checksum file - skipping verification.
+  goto ffextract
+)
 set "FFGOT="
 for /f "skip=1 tokens=* delims=" %%H in ('certutil -hashfile "%FFZIP%" SHA256') do if not defined FFGOT set "FFGOT=%%H"
 set "FFGOT=%FFGOT: =%"
