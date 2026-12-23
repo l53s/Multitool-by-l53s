@@ -1,0 +1,43 @@
+name: ui-check
+
+# Looks at the real screen of a Windows runner: is anything torn while scrolling, is a page
+# complete once it is open? Start it by hand: Actions -> ui-check -> Run workflow. A push to a
+# branch called ui-check/… starts it as well. The pictures are kept as an artifact.
+on:
+  workflow_dispatch:
+  push:
+    branches: ["ui-check/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  look:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install customtkinter yt-dlp
+      - name: A larger screen
+        shell: pwsh
+        continue-on-error: true
+        run: Set-DisplayResolution -Width 1920 -Height 1080 -Force
+      - name: Check
+        shell: cmd
+        run: python tools\ui_check.py
+      - name: Report
+        if: always()
+        shell: bash
+        run: cat tools/ui_check_report.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui-check
+          path: |
+            tools/ui_check_report.txt
+            tools/ui_check_images
