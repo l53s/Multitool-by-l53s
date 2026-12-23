@@ -121,6 +121,7 @@ def _libs():
                 (g.CreateDIBSection, p, (p, p, ctypes.c_uint, p, p, ctypes.c_uint32)), (g.SelectObject, p, (p, p)),
                 (g.BitBlt, i, (p, i, i, i, i, p, i, i, ctypes.c_uint32)), (g.DeleteObject, i, (p,)), (g.DeleteDC, i, (p,)),
                 (g.CreateRectRgn, p, (i, i, i, i)), (g.CombineRgn, i, (p, p, p, i)), (u.SetWindowRgn, i, (p, p, i)),
+                (u.RedrawWindow, i, (p, p, p, ctypes.c_uint)), (u.SendMessageW, p, (p, ctypes.c_uint, ctypes.c_size_t, p)),
                 (u.GetWindowLongW, ctypes.c_long, (p, i)), (u.SetWindowLongW, ctypes.c_long, (p, i, ctypes.c_long))):
             f.restype, f.argtypes = restype, argtypes
         _libs.both = u, g
@@ -184,12 +185,23 @@ def cut_holes(hwnd, w, h, holes):
         pass
 
 
-def paint_now(hwnd):
-    """Let a window and everything in it paint what is still missing, instead of when Windows
-    finds the time for it."""
+def repaint(hwnd):
+    """Declare everything a window and its children show invalid and have Windows ask for it
+    now. The program still has to answer (see widgets.paint_now). False if not on Windows."""
     try:
-        ctypes.windll.user32.RedrawWindow(ctypes.c_void_p(hwnd), None, None, 0x100 | 0x80)     # UPDATENOW, ALLCHILDREN
-    except Exception:
+        u, _ = _libs()
+        return bool(u.RedrawWindow(hwnd, None, None, 0x1 | 0x4 | 0x80 | 0x100))   # INVALIDATE, ERASE, ALLCHILDREN, UPDATENOW
+    except (AttributeError, OSError):
+        return False
+
+
+def drawing(hwnd, on):
+    """Turn drawing for a window off or on (WM_SETREDRAW). While it is off, moving what is in
+    it doesn't copy the old picture along."""
+    try:
+        u, _ = _libs()
+        u.SendMessageW(hwnd, 0xB, 1 if on else 0, None)
+    except (AttributeError, OSError):
         pass
 
 

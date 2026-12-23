@@ -1,12 +1,9 @@
 name: ui-check
 
 # Looks at the real screen of a Windows runner: is anything torn while scrolling, is a page
-# complete once it is open? Start it by hand: Actions -> ui-check -> Run workflow. A push to a
-# branch called ui-check/… starts it as well. The pictures are kept as an artifact.
+# complete once it is open? Start it by hand: Actions -> ui-check -> Run workflow.
 on:
   workflow_dispatch:
-  push:
-    branches: ["ui-check/**"]
 
 permissions:
   contents: read

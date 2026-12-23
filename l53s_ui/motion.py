@@ -90,6 +90,27 @@ def wheel_pixels(units, per_notch):
     return units / 3 * per_notch
 
 
+class ScrollTarget:
+    """Where a view is to be scrolled. Everything that comes in while a step is being painted
+    only changes the target, so however fast the wheel turns there is one step at a time, and
+    it goes to the newest target. Positions are whole pixels."""
+
+    def __init__(self):
+        self.target = None
+
+    def by(self, pixels, now, most):
+        """Further by so many pixels, counted from where it is already heading."""
+        self.to((now if self.target is None else self.target) + pixels, most)
+
+    def to(self, y, most):
+        self.target = round(max(0, min(y, most)))
+
+    def take(self):
+        """The position for the next step, or None if there is nothing to do."""
+        target, self.target = self.target, None
+        return target
+
+
 class Settled:
     """Decides when a layout stands still: the same signature in two rounds in a row with no
     layout job open — or the time is up, so that a restless page can't hold up the switch."""

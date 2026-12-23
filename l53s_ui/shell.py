@@ -14,7 +14,7 @@ from .i18n import t
 from .settings_view import SettingsView
 from .storage import ToolSettings
 from .widgets import (Animator, ScrollFrame, UiJobs, Veil, ask, auto_wrap, button, font, label, page_title, toast, tooltip,
-                      when_settled)
+                      paint_now, painting, when_settled)
 
 HERE = Path(__file__).parent
 BLANK_ICON = str(HERE / "blank.ico")
@@ -169,6 +169,7 @@ class BrandApp(UiJobs, ctk.CTk):
         self._history = []                 # previously shown views, for Alt+←
         self._save_job = None
         self.veil = None
+        self._painting, self._after_paint = False, None        # see widgets.paint_now
         self._prebuild_job = None
         self._last_input = 0.0             # when the user last pressed a key or used the mouse
         self._collapsed = {cat: True for cat in self.tool_settings["collapsed_groups"]}
@@ -705,6 +706,9 @@ class BrandApp(UiJobs, ctk.CTk):
         The newest switch always wins."""
         if name == self.current:
             return
+        if painting(self):                 # clicked while something is being painted: in a moment
+            self._after_paint = lambda: self._go(name, remember)
+            return
         before, first = self.current, self.current is None
         if remember and not first:
             self._history = (self._history + [before])[-20:]
@@ -727,6 +731,13 @@ class BrandApp(UiJobs, ctk.CTk):
                 self._mark_view()
                 raise
             view.place(x=0, y=0, relwidth=1, relheight=1)
+            if covered:
+                swap(view)
+            else:                          # it gets ready behind the old one
+                view.lower()
+            when_settled(view, lambda: ready(view))
+
+        def swap(view):
             view.lift()
             for w in map(self._view, self._switch.commit(token)):
                 if w is self._live:
@@ -734,18 +745,17 @@ class BrandApp(UiJobs, ctk.CTk):
                     getattr(w, "on_hidden", lambda: None)()
                 if w.winfo_exists():
                     w.place_forget()
-            when_settled(view, lambda: self._switch.current(token) and painted(view))
 
-        def painted(view):
-            if not self.veil.visible:
-                return reveal(view)
-            # all of the page is painted before the fade, or that work would delay its frames
-            winapi.paint_now(view.winfo_id())
-
-            def go():
-                self.update_idletasks()
+        def ready(view):
+            if not self._switch.current(token):
+                if not self._placed(view) and self._view(self.current) is not view:
+                    view.place_forget()    # never came to the front
+                return
+            if not covered:
+                swap(view)
+            paint_now(view)                # all of it, before anyone sees it
+            if self._switch.current(token):
                 reveal(view)
-            self.after(1, lambda: self._switch.current(token) and go())
 
         def reveal(view):
             self._bar_hold = False
@@ -760,7 +770,8 @@ class BrandApp(UiJobs, ctk.CTk):
         covered = not first and self.anim.enabled and not any(isinstance(w, Splash) for w in self.winfo_children())
         if covered:
             self.update_idletasks()        # paints the highlight
-            self.veil.show()
+            covered = self.veil.show()
+        if covered:
             self.after(1, enter)           # after the veil has been painted
         else:
             self.veil.drop()

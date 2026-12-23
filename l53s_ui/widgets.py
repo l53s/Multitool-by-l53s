@@ -1,4 +1,5 @@
 """Branded building blocks for l53s tool pages."""
+import _tkinter
 import re
 import subprocess
 import textwrap
@@ -16,7 +17,7 @@ from . import brand, motion, tokens, winapi
 from .brand import C
 from .errors import error_detail, error_key
 from .i18n import t
-from .jobs import CallQueue, Cancelled
+from .jobs import CallQueue, Cancelled, swapped
 
 HOST = "l53s"
 
@@ -43,12 +44,38 @@ def no_flush(widget):
 @contextmanager
 def building():
     """The same for everything that is created meanwhile: widgets already flush while they are
-    being made."""
-    ctk.CTkCanvas.update_idletasks = lambda self: None
-    try:
+    being made. Can be nested."""
+    with swapped(ctk.CTkCanvas, "update_idletasks", lambda self: None):
         yield
+
+
+def paint_now(widget, limit=0.2):
+    """Paint everything the widget shows and come back when it is on the screen. Tk usually
+    draws whenever Windows gets round to asking for it; here Windows has to ask at once, and
+    the answers are waited for. (update_idletasks() doesn't deal with these requests.)
+
+    Clicks and wheel turns may arrive meanwhile. What must not start in the middle of it looks
+    at painting(): scrolling is timed for later anyway, page changes wait in _after_paint."""
+    app = widget._root()
+    if painting(app):
+        return
+    app._painting = True
+    try:
+        widget.update_idletasks()              # a move that is still pending comes first
+        if winapi.repaint(widget.winfo_id()):
+            end = time.perf_counter() + limit
+            while time.perf_counter() < end and app.tk.dooneevent(
+                    _tkinter.WINDOW_EVENTS | _tkinter.IDLE_EVENTS | _tkinter.DONT_WAIT):
+                pass
     finally:
-        del ctk.CTkCanvas.update_idletasks
+        app._painting = False
+        waiting, app._after_paint = getattr(app, "_after_paint", None), None
+        if waiting:
+            app.after(1, waiting)
+
+
+def painting(app):
+    return getattr(app, "_painting", False)
 
 
 def bracket(text):
@@ -390,7 +417,9 @@ class Veil:
                 self._make()
             start = time.perf_counter()
             image = self._picture(rect)
-            self._label.configure(image=image or "")
+            if image is None:              # an empty area instead would look like a flash
+                return False
+            self._label.configure(image=image)
             old, self._image, self._rect, self._holes = self._image, image, rect, []
             del old                        # only now: the label doesn't show it any more
             win = self._win
@@ -399,8 +428,7 @@ class Veil:
             win.deiconify()
             win.lift(self.app)
             win.update_idletasks()         # draws the picture before anyone sees the window
-            if image:
-                self._budget.note(w * h, time.perf_counter() - start)
+            self._budget.note(w * h, time.perf_counter() - start)
             self._hwnd = int(win.wm_frame(), 16)
             winapi.let_through(self._hwnd)
             self._cut_out(fresh=True)
@@ -591,6 +619,7 @@ def ask(app, title, text, buttons=(("yes", "primary"), ("no", "ghost")), danger=
             except tk.TclError:            # not on screen yet
                 dlg.after(30, ready)
     dlg.after(30, ready)
+    app._painting = False                  # the click may have come while something was painted
     app.wait_window(dlg)
     return result["key"]
 
@@ -1159,22 +1188,23 @@ class ScrollFrame(ctk.CTkScrollableFrame):
 
     def __init__(self, parent, **kw):
         self._bar_shown = True
-        self._target = self._scroll_job = None     # where the running scroll ends, its timer
-        self._glide = False
+        self._goal = motion.ScrollTarget()
+        self._step_job = self._last_job = self._size = None
         super().__init__(parent, **kw)
         no_flush(self._scrollbar)
         self._parent_canvas.configure(yscrollincrement=1)
         self._scrollbar.configure(command=self._bar_moved)
-        for widget in (self, self._parent_canvas):
-            widget.bind("<Configure>", lambda e: _layout_soon(self, self.decide_bar), add="+")
+        # instead of customtkinter's own, which redraws the canvas for every move as well
+        tk.Misc.bind(self, "<Configure>", self._resized)
+        self._parent_canvas.bind("<Configure>", lambda e: _layout_soon(self, self.decide_bar), add="+")
         ScrollFrame.every.add(self)
 
     # ── scrolling ──
-    # The content is one tall window. Moving it again before the last strip was painted leaves
-    # torn and doubled rows behind, so however fast the wheel turns: one move, then the
-    # painting, then the next move.
+    # The content is one tall window full of other windows. When it moves, Windows copies what
+    # is on the screen and only asks for the rest to be painted; another move before that is
+    # done copies the gaps and the old rows along. So there is no glide in here: one jump to
+    # the newest target, everything painted, and only then the next one.
     WHEEL_PX = 60              # per notch
-    FRAME_MS = 10
 
     def _mouse_wheel_all(self, event):
         inside = getattr(self, "_check_if_valid_scroll", None) or self.check_if_master_is_canvas
@@ -1184,43 +1214,67 @@ class ScrollFrame(ctk.CTkScrollableFrame):
             notches = {4: 1, 5: -1}.get(event.num) or event.delta / 120
             self.scroll_by(-notches * self._apply_widget_scaling(self.WHEEL_PX))
 
-    def _height(self):
-        return max(1, self.winfo_height())
+    def _most(self):
+        return self.winfo_height() - self._parent_canvas.winfo_height()
 
     def scroll_by(self, pixels):
-        """Glide by so many pixels; further calls while it moves add up."""
-        start = self._parent_canvas.canvasy(0) if self._target is None else self._target
-        self._scroll_to(start + pixels, glide=animator(self).enabled)
+        """Scroll by so many pixels; what comes in during a step adds up."""
+        self._goal.by(pixels, self._parent_canvas.canvasy(0), self._most())
+        self._step_soon()
 
-    def _scroll_to(self, y, glide=False):
-        self._target = max(0, min(y, self._height() - self._parent_canvas.winfo_height()))
-        self._glide = glide
-        if self._scroll_job is None:
-            self._scroll_step()
+    def scroll_to(self, y):
+        self._goal.to(y, self._most())
+        self._step_soon()
 
-    def _scroll_step(self):
-        self._scroll_job = None
-        if self._target is None or not self.winfo_exists():
-            return
+    def _step_soon(self):
+        # a timer: it comes after the events that are waiting already, and never within paint_now()
+        if self._step_job is None:
+            self._step_job = self.after(1, self._step)
+
+    def _step(self):
+        self._step_job = None
+        y = self._goal.take() if self.winfo_exists() else None
         canvas = self._parent_canvas
-        now = canvas.canvasy(0)
-        left = self._target - now
-        if self._glide and abs(left) > 2:
-            most = canvas.winfo_height() * 0.4     # so that a part of the old picture stays in view
-            left = max(-most, min(most, left * 0.4 if abs(left) > 6 else left))
-        canvas.yview_moveto(round(now + left) / self._height())
-        if abs(self._target - canvas.canvasy(0)) < 1 or canvas.canvasy(0) == now:
-            self._target = None
+        if y is None or y == (now := round(canvas.canvasy(0))):
             return
-        # after_idle: only once everything the last move uncovered has been painted
-        self._scroll_job = self.after(self.FRAME_MS, lambda: self.winfo_exists() and self.after_idle(self._scroll_step))
+        view = canvas.winfo_id()
+        winapi.drawing(view, False)
+        try:
+            canvas.yview_scroll(y - now, "units")      # one unit is one pixel
+            canvas.update_idletasks()                  # only this really moves the content
+        finally:
+            winapi.drawing(view, True)
+        paint_now(canvas)
+        if self._goal.target is not None:
+            self._step_soon()
+        if self._last_job is not None:
+            self.after_cancel(self._last_job)
+        self._last_job = self.after(80, self._once_more)
+
+    def destroy(self):
+        for job in (self._step_job, self._last_job):
+            if job is not None:
+                self.after_cancel(job)
+        super().destroy()
+
+    def _once_more(self):
+        """A safety net once the scrolling is over."""
+        self._last_job = None
+        paint_now(self._parent_canvas)
 
     def _bar_moved(self, how, amount, *_):
         """The scrollbar was dragged ("moveto", 0…1) or the wheel was turned over it."""
         if how == "moveto":
-            self._scroll_to(float(amount) * self._height())
+            self.scroll_to(float(amount) * self.winfo_height())
         else:
             self.scroll_by(motion.wheel_pixels(float(amount), self._apply_widget_scaling(self.WHEEL_PX)))
+
+    def _resized(self, event):
+        """The content has another size. (A mere move, i.e. scrolling, arrives here as well.)"""
+        if event.widget is self and (event.width, event.height) != self._size:
+            self._size = event.width, event.height
+            self._parent_canvas.configure(scrollregion=self._parent_canvas.bbox("all"))
+            _layout_soon(self, self.decide_bar)
 
     def _create_grid(self):
         super()._create_grid()

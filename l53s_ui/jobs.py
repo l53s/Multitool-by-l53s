@@ -3,6 +3,7 @@ without tkinter). widgets.UiJobs runs what comes out of it."""
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 
 
 class Cancelled(Exception):
@@ -13,6 +14,21 @@ def check_cancel(cancel):
     """Raise Cancelled if the job's cancel event (or None) is set."""
     if cancel is not None and cancel.is_set():
         raise Cancelled
+
+
+@contextmanager
+def swapped(owner, name, value):
+    """Replace an attribute for a while. Nested uses put back what each of them has found."""
+    missing = object()
+    before = vars(owner).get(name, missing)
+    setattr(owner, name, value)
+    try:
+        yield
+    finally:
+        if before is missing:
+            delattr(owner, name)
+        else:
+            setattr(owner, name, before)
 
 
 class CallQueue:

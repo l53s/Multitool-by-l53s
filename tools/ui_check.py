@@ -44,11 +44,19 @@ class Screen:
                 (self.g, "GetDeviceCaps", i, p, i), (self.u, "RedrawWindow", i, p, p, p, u), (self.u, "SetCursorPos", i, i, i)):
             f = getattr(lib, name)
             f.restype, f.argtypes = restype, args
-        try:
-            self.flush = ctypes.WinDLL("dwmapi").DwmFlush
-        except (OSError, AttributeError):
-            self.flush = lambda: 0
+        self.wine = hasattr(ctypes.WinDLL("ntdll"), "wine_get_version")
         self._size = None
+
+    def flush(self):
+        """Wait until everything drawn so far is really on the screen (one refresh)."""
+        self.g.GdiFlush()
+        try:
+            ctypes.windll.dwmapi.DwmFlush()
+        except (OSError, AttributeError):
+            pass
+        if self.wine:                          # hands its pictures over only when it waits
+            self.u.MsgWaitForMultipleObjects(0, None, 0, 5, 0)
+            time.sleep(0.005)
 
     def _prepare(self, w, h):
         if self._size == (w, h):
@@ -73,6 +81,7 @@ class Screen:
     def picture(self, area):
         """What is on the screen now, 4 bytes per pixel (blue, green, red, –)."""
         x, y, w, h = area
+        self.flush()
         self._prepare(w, h)
         self.g.BitBlt(self.mem, 0, 0, w, h, self.dc, x, y, 0x00CC0020)
         self.g.GdiFlush()
@@ -186,7 +195,8 @@ class Surface:
 
 # ───────────────────────── one run
 class Check:
-    def __init__(self, root, out, mode, scale, size, what):
+    def __init__(self, root, out, mode, scale, size, what, pictures):
+        self.pictures = pictures
         self.out, self.what, self.name = Path(out), what, f"{mode} {scale} % {size}"
         self.tag = f"{mode}{scale}"
         self.errors, self.lines, self.failed = [], [], False
@@ -220,6 +230,9 @@ class Check:
         guard.memory = lambda: (9 << 30, 5 << 30, 32 << 30)
         guard.connections, guard.device_use = (lambda: []), (lambda: [])
         import main
+        if self.pictures:                      # also where the app would find it too slow
+            from l53s_ui import motion
+            motion.PictureBudget.SECONDS = 99
         self.main = main
         self.app = app = main.Multitool()
         app.report_callback_exception = lambda *a: self.errors.append("".join(traceback.format_exception(*a)))
@@ -553,7 +566,7 @@ def one(args):
     mode, scale, size, what = args.one.split(",")
     check, lines = None, []
     try:
-        check = Check(Path(args.app).resolve(), args.out, mode, int(scale), size, what)
+        check = Check(Path(args.app).resolve(), args.out, mode, int(scale), size, what, args.pictures)
         info = about(check.app)
         check.run(args.quick)
         lines = info + check.lines
@@ -572,6 +585,7 @@ def main():
     p.add_argument("--app", default=HERE.parent, help="folder with the source to check")
     p.add_argument("--out", default=HERE, help="folder for the report and the pictures")
     p.add_argument("--quick", action="store_true", help="only one color mode and size, shorter")
+    p.add_argument("--pictures", action="store_true", help="page changes with the still picture, however slow it is")
     p.add_argument("--one", help=argparse.SUPPRESS)
     p.add_argument("--part", help=argparse.SUPPRESS)
     args = p.parse_args()
@@ -589,7 +603,7 @@ def main():
         part.unlink(missing_ok=True)
         print(f"\n── {mode}, {scale} %, {size}", flush=True)
         subprocess.run([sys.executable, str(Path(__file__).resolve()), "--app", args.app, "--out", args.out, "--part", str(part),
-                        "--one", f"{mode},{scale},{size},{what}", *(["--quick"] if args.quick else [])], timeout=1500)
+                        "--one", f"{mode},{scale},{size},{what}", *(["--quick"] if args.quick else []), *(["--pictures"] if args.pictures else [])], timeout=1500)
         try:
             result = json.loads(part.read_text(encoding="utf-8"))
         except (OSError, ValueError):
