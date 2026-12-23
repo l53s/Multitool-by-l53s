@@ -66,3 +66,35 @@ class CallQueue:
         """True if there is nothing left, not even a waiting throttled call."""
         with self._lock:
             return not self._calls and not self._late
+
+
+class Repeat:
+    """A check that runs again and again, `every()` ms after the last one has finished.
+    check(finished, wanted) starts it and has to call finished() at its end; wanted() is False
+    if it was switched off meanwhile. Every start has a number, so a check that is still
+    running when the user switches off and on again doesn't start a second chain."""
+    FIRST_MS = 100
+
+    def __init__(self, after, cancel, every, check):
+        self._after, self._cancel, self._every, self._check = after, cancel, every, check
+        self._run, self._job, self.on = 0, None, False
+
+    def start(self):
+        self.stop()
+        self.on = True
+        self._job = self._after(self.FIRST_MS, self._go, self._run)
+
+    def stop(self):
+        self._run += 1
+        self.on = False
+        if self._job is not None:
+            self._cancel(self._job)
+            self._job = None
+
+    def _go(self, run):
+        self._job = None
+        self._check(lambda: self._finished(run), lambda: run == self._run)
+
+    def _finished(self, run):
+        if run == self._run:
+            self._job = self._after(self._every(), self._go, run)

@@ -11,7 +11,8 @@ import sys
 import time
 from pathlib import Path
 
-from core import CREATE_NO_WINDOW, silent_unlink
+from core import silent_unlink
+from l53s_ui.winapi import CREATE_NO_WINDOW
 from l53s_ui.i18n import t
 from l53s_ui.jobs import Cancelled, check_cancel
 

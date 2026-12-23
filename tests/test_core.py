@@ -665,6 +665,13 @@ class Colors(unittest.TestCase):
                     self.assertGreaterEqual(colors.contrast_ratio(color, pal["term"]), 4.5, (mode, scheme, code))
 
 
+    def test_scheme_chips_are_readable_in_both_modes(self):
+        for name in colors.SCHEMES:
+            for light in (False, True):
+                c = colors.scheme_display(name, light)
+                self.assertGreaterEqual(colors.contrast_ratio(colors.readable(c["accent"], c["tint"]), c["tint"]), 4.5)
+
+
 class Motion(unittest.TestCase):
     def test_easing(self):
         for ease in (motion.ease_out_cubic, motion.ease_in_out_cubic, motion.ease_out_back):
@@ -691,12 +698,84 @@ class Motion(unittest.TestCase):
 
     def test_only_the_newest_switch_counts(self):
         sw = motion.ViewSwitch()
-        sw.request()
-        self.assertEqual(sw.commit("a"), set())
-        tokens_ = {view: sw.request() for view in "bcd"}           # three quick clicks
-        self.assertEqual([v for v, token in tokens_.items() if sw.current(token)], ["d"])
-        self.assertEqual(sw.commit("d"), {"a"})
+        self.assertEqual(sw.commit(sw.request("a")), set())
+        old, new = sw.request("b"), sw.request("c")
+        self.assertIsNone(sw.commit(old))
+        self.assertEqual(sw.commit(new), {"a"})
+        self.assertEqual(sw.placed, {"c"})
+
+
+class PageSwitch(unittest.TestCase):
+    """The parts of a page switch that need no window."""
+
+    def test_three_quick_clicks(self):
+        sw = motion.ViewSwitch()
+        sw.commit(sw.request("a"))
+        tokens_ = [sw.request(v) for v in "bcd"]
+        self.assertEqual([sw.commit(token) for token in tokens_], [None, None, {"a"}])
         self.assertEqual(sw.placed, {"d"})
+
+    def test_settled(self):
+        s = motion.Settled(0.150, now=10.0)
+        self.assertFalse(s.look((1, 2), False, 10.00))
+        self.assertFalse(s.look((1, 3), False, 10.01))      # still moving
+        self.assertFalse(s.look((1, 3), True, 10.02))       # the same, but there is a job left
+        self.assertTrue(s.look((1, 3), False, 10.03))
+
+    def test_a_restless_page_runs_into_the_limit(self):
+        s = motion.Settled(0.150, now=0.0)
+        self.assertEqual([s.look(i, True, i * 0.05) for i in range(4)], [False, False, False, True])
+
+    def test_picture(self):
+        blue_green_red_white = bytes([255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 255, 255, 255, 0])
+        self.assertEqual(winapi.bgra_to_ppm(blue_green_red_white, 2, 2),
+                         b"P6\n2 2\n255\n" + bytes([0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255]))
+
+    def test_slow_pictures_are_given_up(self):
+        full, budget = 1920 * 1080, motion.PictureBudget()
+        budget.note(full, 0.5)
+        self.assertTrue(budget.allowed())                    # one slow start means nothing
+        budget.note(full // 2, 0.010)
+        budget.note(full, 0.5)
+        self.assertTrue(budget.allowed())
+        for _ in range(4):
+            budget.note(full, 0.050)
+        self.assertFalse(budget.allowed())
+
+    def test_wheel_over_the_scrollbar(self):
+        self.assertEqual(motion.wheel_pixels(3, 60), 60)     # three units are one notch
+        self.assertEqual(motion.wheel_pixels(-6, 75), -150)
+
+
+class RepeatedChecks(unittest.TestCase):
+    def setUp(self):
+        self.timers, self.running, self.n = {}, [], 0
+
+        def after(ms, func, *args):
+            self.n += 1
+            self.timers[self.n] = (ms, lambda: func(*args))
+            return self.n
+        self.watch = jobs.Repeat(after, self.timers.pop, lambda: 2000, lambda finished, wanted: self.running.append((finished, wanted)))
+
+    def fire(self):
+        (job, (_, func)), = self.timers.items()
+        del self.timers[job]
+        func()
+
+    def test_off_and_on_during_a_check_leaves_one_chain(self):
+        self.watch.start()
+        self.fire()
+        (finished, wanted), = self.running
+        self.watch.stop()
+        self.assertFalse(wanted())
+        self.watch.start()
+        finished()                                           # the old check ends only now
+        self.assertEqual(len(self.timers), 1)
+        self.fire()
+        self.running[1][0]()
+        self.assertEqual([ms for ms, _ in self.timers.values()], [2000])
+        self.watch.stop()
+        self.assertEqual(self.timers, {})
 
 
 class Hover(unittest.TestCase):
@@ -951,7 +1030,7 @@ class StringsIntegrity(unittest.TestCase):
     SOURCES = ["main.py", "media.py", "pages.py", "guard.py", "guard_pages.py", "l53s_ui/shell.py", "l53s_ui/widgets.py",
                "l53s_ui/settings_view.py", "l53s_ui/errors.py", "l53s_ui/keys.py"]
     # these are put together from a prefix and a value
-    DYNAMIC = re.compile(r"(cat|d|sc|v|c|cl|density|motion|notify|clock|age|cam|tw)_")
+    DYNAMIC = re.compile(r"(cat|d|sc|v|c|cl|density|motion|notify|clock|age|cam|tw|tc_r)_")
 
     def test_no_text_is_left_over(self):
         source = ""

@@ -5,6 +5,7 @@ Windows is asked through its own functions, never by reading translated program 
 Every decision (what is suspicious, what is outdated, …) is a plain function on plain
 data, so it can be tested anywhere."""
 import ctypes
+import functools
 import hashlib
 import io
 import ipaddress
@@ -23,8 +24,8 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 from l53s_ui.jobs import check_cancel
+from l53s_ui.winapi import CREATE_NO_WINDOW
 
-CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 u32, u16, u64, ptr = ctypes.c_uint32, ctypes.c_uint16, ctypes.c_uint64, ctypes.c_void_p
 
 
@@ -32,12 +33,16 @@ class GuardError(RuntimeError):
     """A problem with a text of its own; str(error) is the text key."""
 
 
+@functools.lru_cache(maxsize=None)
 def _dll(name):
     return ctypes.WinDLL(name, use_last_error=True)
 
 
+@functools.lru_cache(maxsize=None)
 def _func(dll, name, restype, *argtypes):
-    f = getattr(dll, name)
+    """A Windows function with its signature, made once. dll[name] is an object of its own for
+    every signature, so no thread can change the one another thread is using."""
+    f = dll[name]
     f.restype, f.argtypes = restype, argtypes
     return f
 
@@ -159,15 +164,21 @@ def outgoing(conns):
                   key=lambda x: (-len(x[1]), x[0].lower()))
 
 
+DYNAMIC_PORTS = 49152
+
+
 def listening(conns):
-    """Open ports: [(port, proto, program, reachable from the network)] sorted by port."""
+    """Open ports as [(port, proto, program, reach)], sorted by port. reach: True for other
+    devices, False for this PC only, None for a UDP socket that most likely just sends: browsers
+    and chat programs open them on the ports Windows gives out at random. Those come last."""
     found = {}
     for c in conns:
         if c["proto"] == "tcp" and c["state"] != "LISTEN":
             continue
         a, key = _ip(c["local"]), (c["lport"], c["proto"], c["program"])
         found[key] = found.get(key, False) or not a.is_loopback
-    return [(*key, reach) for key, reach in sorted(found.items(), key=lambda x: (x[0][0], x[0][1], x[0][2].lower()))]
+    rows = [(*key, None if reach and key[1] == "udp" and key[0] >= DYNAMIC_PORTS else reach) for key, reach in found.items()]
+    return sorted(rows, key=lambda r: (r[3] is None, r[0], r[1], r[2].lower()))
 
 
 # ── memory ──
@@ -249,9 +260,14 @@ def parse_driver_list(xml):
             words = (e.get("FriendlyName") or "").replace("\\", " ").replace("/", " ").split()
             hashes[e.get("Hash").strip().upper()] = next((w for w in words if ".sys" in w.lower()), words[0] if words else "")
         elif name and name != "*":
+            # Microsoft's documentation ("App Control for Business file rule levels"): with both
+            # limits a Deny rule means the range between them. A single limit is turned around
+            # compared to an Allow rule: only a minimum blocks this version and everything BELOW,
+            # only a maximum blocks this version and everything ABOVE. The list consists of Deny
+            # rules and of FileAttrib entries that its denied signers refer to, so it holds for both.
             low, high = e.get("MinimumFileVersion"), e.get("MaximumFileVersion")
-            if tag == "Deny" and low and not high:      # old spelling: everything up to this version
-                low, high = None, low
+            if not (low and high):
+                low, high = high, low
             names.setdefault(name, []).append((_version(low, (0,) * 4), _version(high, _MAX_VERSION)))
     if not hashes and not names:
         raise GuardError("drv_badlist")
@@ -581,15 +597,17 @@ class _Wlan:
             self._free(p)
 
 
-def scan_wifi(cancel=None, wait=4.0):
-    """Every access point in range, after a fresh scan."""
+def scan_wifi(cancel=None, wait=4.0, fresh=True):
+    """Every access point in range. fresh=False only reads the list Windows has anyway: a real
+    scan leaves the channel for a moment, and games and calls notice that."""
     with _Wlan() as w:
         cards = w.interfaces()
         if not cards:
             raise GuardError("wifi_none")
-        for guid, _, _ in cards:
-            w.scan(guid)
-        end = time.monotonic() + wait      # Windows allows four seconds for a scan
+        if fresh:
+            for guid, _, _ in cards:
+                w.scan(guid)
+        end = time.monotonic() + (wait if fresh else 0)      # Windows allows four seconds for a scan
         while time.monotonic() < end:
             check_cancel(cancel)
             time.sleep(0.1)
@@ -714,36 +732,41 @@ def open_in_sandbox(path, internet=False):
     return config
 
 
-_MENU_KEY = r"Software\Classes\SystemFileAssociations\.exe\shell\l53s.multitool.sandbox"
+def _menu_key(ext):
+    return rf"Software\Classes\SystemFileAssociations\{ext}\shell\l53s.multitool.sandbox"
 
 
 def sandbox_menu_enabled():
+    """True if the entry is there for all SANDBOX_TYPES."""
     try:
         import winreg
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _MENU_KEY + r"\command"):
-            return True
+        for ext in SANDBOX_TYPES:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _menu_key(ext) + r"\command"):
+                pass
+        return True
     except (ImportError, OSError):
         return False
 
 
 def set_sandbox_menu(on, launch="", text=""):
-    """Add or remove the entry in the right-click menu of .exe files (only for this user).
+    """Add or remove the entry in the right-click menu of SANDBOX_TYPES (only for this user).
     launch: the command line that starts the Multitool."""
     import winreg
-    if on:
-        icon = sandbox_exe()
-        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, _MENU_KEY) as k:
+    icon = sandbox_exe()
+    for key in map(_menu_key, SANDBOX_TYPES):
+        if not on:
+            for part in (key + r"\command", key):
+                try:
+                    winreg.DeleteKey(winreg.HKEY_CURRENT_USER, part)
+                except FileNotFoundError:
+                    pass
+            continue
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key) as k:
             winreg.SetValueEx(k, "", 0, winreg.REG_SZ, text)
             if icon:
                 winreg.SetValueEx(k, "Icon", 0, winreg.REG_SZ, str(icon))
-        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, _MENU_KEY + r"\command") as k:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key + r"\command") as k:
             winreg.SetValueEx(k, "", 0, winreg.REG_SZ, f'{launch} --sandbox "%1"')
-        return
-    for key in (_MENU_KEY + r"\command", _MENU_KEY):
-        try:
-            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
-        except FileNotFoundError:
-            pass
 
 
 # ── camera and microphone ──
@@ -868,25 +891,36 @@ class _OVERLAPPED(ctypes.Structure):
 
 class _AddressChange:
     """Waits until Windows reports a change of the network addresses, or the time is up."""
-    _kept = []                             # Windows may still write to these after a cancel
+    _kept = {}                             # what Windows may still write to; see close()
+    _PENDING, _OK = 997, 0
 
     def __init__(self):
-        self.k32, self.ip = _dll("kernel32"), _dll("iphlpapi")
-        self.event = _func(self.k32, "CreateEventW", ptr, ptr, ctypes.c_int, ctypes.c_int, ctypes.c_wchar_p)(None, 0, 0, None)
-        self.over = _OVERLAPPED(event=self.event)
-        self.handle = ptr()
-        self._kept.append((self.over, self.handle))
+        k32, ip = _dll("kernel32"), _dll("iphlpapi")
+        self._wait = _func(k32, "WaitForSingleObject", u32, ptr, u32)
+        self._close = _func(k32, "CloseHandle", ctypes.c_int, ptr)
+        self._notify = _func(ip, "NotifyAddrChange", u32, ptr, ptr)
+        self._cancel = _func(ip, "CancelIPChangeNotify", ctypes.c_int, ptr)
+        self.event = _func(k32, "CreateEventW", ptr, ptr, ctypes.c_int, ctypes.c_int, ctypes.c_wchar_p)(None, 0, 0, None)
+        self.over, self.handle = _OVERLAPPED(event=self.event), ptr()
         self._ask()
 
     def _ask(self):
-        _func(self.ip, "NotifyAddrChange", u32, ptr, ptr)(ctypes.byref(self.handle), ctypes.byref(self.over))
+        self._kept[id(self)] = self.over, self.handle
+        self.open = self._notify(ctypes.byref(self.handle), ctypes.byref(self.over)) in (self._PENDING, self._OK)
 
     def __call__(self, seconds):
-        if _func(self.k32, "WaitForSingleObject", u32, ptr, u32)(self.event, int(seconds * 1000)) == 0:
+        if self._wait(self.event, int(seconds * 1000)) == 0:
             self._ask()
 
     def close(self):
-        _func(self.ip, "CancelIPChangeNotify", ctypes.c_int, ptr)(ctypes.byref(self.over))
+        """Give everything back, but only once the last request has certainly ended: until then
+        Windows may write to that memory. Otherwise the few bytes are kept for good."""
+        if self.open:
+            self._cancel(ctypes.byref(self.over))
+            self.open = self._wait(self.event, 1000) != 0          # a cancelled request signals as well
+        if not self.open:
+            self._close(self.event)
+            self._kept.pop(id(self), None)
 
 
 def adapter_up(adapter_id):
@@ -955,6 +989,21 @@ class KillSwitch:
         with self._lock:
             self._run += 1
             self.state = "off"
+
+
+def uninstall(switch, settings, remove, elevate=False):
+    """Give the internet back, then remove(). If the block can't be removed, nothing else is
+    touched and the reason is raised: the program is the only easy way to get rid of it."""
+    try:
+        switch.disarm()                    # or it could still block in the last moment
+        if switch.state == "blocked" or internet_blocked():
+            switch.release(elevate)
+            if internet_blocked():
+                raise GuardError("ks_release_fail")
+    except Exception:
+        settings.locked = False            # the app goes on and has to save its settings again
+        raise
+    remove()
 
 
 def cleanup():

@@ -56,27 +56,45 @@ class _NOTIFYICON(ctypes.Structure):
                 ("info_flags", ctypes.c_uint32), ("guid", ctypes.c_ubyte * 16), ("big_icon", ctypes.c_void_p)]
 
 
-_notify_uid = 0
+class Notifier:
+    """Windows notifications of the app. They need a symbol in the corner of the taskbar: there
+    is one for all of them, from the first message until close()."""
+    _ADD, _MODIFY, _DELETE = 0, 1, 2
 
+    def __init__(self, icon=None):
+        self._path, self._icon, self._symbol = icon, None, None
 
-def notify(hwnd, title, text, icon=None, warning=False):
-    """Show a Windows notification. Returns a function that takes it away again (call it
-    after a while, it also removes the symbol from the taskbar corner), or None."""
-    global _notify_uid
-    try:
-        _notify_uid += 1
-        load = ctypes.windll.user32.LoadImageW
+    def _load(self):
+        load = ctypes.WinDLL("user32").LoadImageW
         load.restype = ctypes.c_void_p
         load.argtypes = (ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_uint)
-        n = _NOTIFYICON(cbSize=ctypes.sizeof(_NOTIFYICON), hwnd=hwnd, uid=1000 + _notify_uid, flags=0x2 | 0x4 | 0x10,
-                        icon=load(None, icon, 1, 0, 0, 0x10 | 0x40) if icon else None, tip=title[:127],
-                        text=text[:255], title=title[:63], info_flags=2 if warning else 1)
-        shell = ctypes.windll.shell32.Shell_NotifyIconW
-        if not shell(0, ctypes.byref(n)):
-            return None
-        return lambda: shell(2, ctypes.byref(n))
-    except Exception:
-        return None
+        return load(None, self._path, 1, 0, 0, 0x10 | 0x40) if self._path else None
+
+    def show(self, hwnd, title, text, warning=False):
+        """Show a message. False if Windows doesn't take it."""
+        try:
+            tell = ctypes.windll.shell32.Shell_NotifyIconW
+            if self._symbol is None:
+                self._icon = self._icon or self._load()
+            n = _NOTIFYICON(cbSize=ctypes.sizeof(_NOTIFYICON), hwnd=hwnd, uid=1000, flags=0x2 | 0x4 | 0x10, icon=self._icon,
+                            tip=title[:127], text=text[:255], title=title[:63], info_flags=2 if warning else 1)
+            # after a restart of Explorer the symbol is gone and has to be added again
+            shown = bool(self._symbol and tell(self._MODIFY, ctypes.byref(n))) or bool(tell(self._ADD, ctypes.byref(n)))
+            self._symbol = n if shown else self._symbol
+            return shown
+        except Exception:
+            return False
+
+    def close(self):
+        """Take the symbol away: Windows would leave it there when the app ends."""
+        try:
+            if self._symbol is not None:
+                ctypes.windll.shell32.Shell_NotifyIconW(self._DELETE, ctypes.byref(self._symbol))
+            if self._icon:
+                ctypes.windll.user32.DestroyIcon(ctypes.c_void_p(self._icon))
+        except Exception:
+            pass
+        self._symbol = self._icon = None
 
 
 # ── the picture of the page that is being left ──

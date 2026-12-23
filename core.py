@@ -15,16 +15,22 @@ import subprocess
 import heapq
 import ctypes
 import re
+import stat
+import errno
+import tempfile
+import uuid
 import ipaddress
 import urllib.request
 import urllib.parse
 import urllib.error
+from dataclasses import dataclass, field
 from pathlib import Path
 from collections import defaultdict, deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 # l53s_ui.storage / .i18n are GUI-free, so the logic here stays testable without tkinter
 from l53s_ui.jobs import Cancelled, check_cancel
+from l53s_ui.winapi import CREATE_NO_WINDOW
 from l53s_ui.storage import (DATA_DIR, LEGACY_KEYS, SHARED_SETTINGS, atomic_write, data_file,
                              drop_legacy_keys, tool_settings_name, tool_slug)
 
@@ -32,8 +38,6 @@ TOOL_NAME = "MULTITOOL"         # the only place: main.py and all file names use
 
 HOME = Path.home()
 DOWNLOADS = HOME / "Downloads"
-
-CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 
 def human(n):
@@ -126,20 +130,42 @@ $o | ConvertTo-Json -Depth 4 -Compress
 """
 
 
-class _DISPLAY(ctypes.Structure):
-    _fields_ = [("cb", ctypes.c_uint32), ("name", ctypes.c_wchar * 32), ("text", ctypes.c_wchar * 128),
-                ("flags", ctypes.c_uint32), ("id", ctypes.c_wchar * 128), ("key", ctypes.c_wchar * 128)]
+class _DEVINFO(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_uint32), ("guid", ctypes.c_uint32 * 4), ("instance", ctypes.c_uint32),
+                ("reserved", ctypes.c_void_p)]
 
 
-def _present_gpus():
-    """Names of the graphics cards that are really in the PC now."""
-    names, i, d = [], 0, _DISPLAY()
-    d.cb = ctypes.sizeof(d)
-    while ctypes.windll.user32.EnumDisplayDevicesW(None, i, ctypes.byref(d), 0):
-        if d.text and not d.flags & 0x8 and d.text not in names:        # 0x8: a mirroring helper
-            names.append(d.text)
-        i += 1
-    return names
+_DISPLAY_CLASS = "{4d36e968-e325-11ce-bfc1-08002be10318}"
+
+
+def _graphics_cards():
+    """The graphics cards that are in the PC now, as [(name, registry key of the driver)]. From
+    the device list, because the list of screens leaves out a second card without a screen of
+    its own — the fast one in many laptops. Purely virtual adapters don't count."""
+    api = ctypes.WinDLL("setupapi")
+    ptr, u32 = ctypes.c_void_p, ctypes.c_uint32
+    open_, step, read, close = (api.SetupDiGetClassDevsW, api.SetupDiEnumDeviceInfo,
+                                api.SetupDiGetDeviceRegistryPropertyW, api.SetupDiDestroyDeviceInfoList)
+    open_.restype, open_.argtypes = ptr, (ptr, ctypes.c_wchar_p, ptr, u32)
+    step.argtypes, close.argtypes = (ptr, u32, ptr), (ptr,)
+    read.argtypes = (ptr, ptr, u32, ptr, ptr, u32, ptr)
+    guid = (ctypes.c_ubyte * 16)(*uuid.UUID(_DISPLAY_CLASS).bytes_le)
+    devices = open_(guid, None, None, 0x2)             # DIGCF_PRESENT
+    if devices in (None, ctypes.c_void_p(-1).value):
+        return []
+
+    def text(info, prop):
+        buf = ctypes.create_unicode_buffer(512)
+        ok = read(devices, ctypes.byref(info), prop, None, buf, ctypes.sizeof(buf) - 2, None)
+        return buf.value if ok else ""
+    try:
+        found, info = [], _DEVINFO(size=ctypes.sizeof(_DEVINFO))
+        while step(devices, len(found), ctypes.byref(info)):
+            # SPDRP_DEVICEDESC, SPDRP_DRIVER, SPDRP_ENUMERATOR_NAME
+            found.append((text(info, 0x0), text(info, 0x9), text(info, 0x16)))
+        return [(name, driver) for name, driver, bus in found if name and driver and bus.upper() not in ("ROOT", "SWD")]
+    finally:
+        close(devices)
 
 
 def _iso_date(text):
@@ -180,25 +206,17 @@ def hardware_fast():
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
             cpu = " ".join(winreg.QueryValueEx(k, "ProcessorNameString")[0].split())
             mhz = winreg.QueryValueEx(k, "~MHz")[0]
-        drivers = {}
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Class"
-                            r"\{4d36e968-e325-11ce-bfc1-08002be10318}") as cls:
-            for i in range(winreg.QueryInfoKey(cls)[0]):
-                try:
-                    with winreg.OpenKey(cls, winreg.EnumKey(cls, i)) as k:
-                        drivers[winreg.QueryValueEx(k, "DriverDesc")[0]] = (
-                            _reg_text(k, "DriverVersion"), _iso_date(_reg_text(k, "DriverDate")))
-                except OSError:
-                    pass                   # "Properties" and unused entries
-        gpus = _present_gpus()
-        if not cpu or not gpus or any(g not in drivers for g in gpus):
+        gpus = []
+        for name, driver in _graphics_cards():
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Class" + "\\" + driver) as k:
+                gpus.append({"name": name, "driver": _reg_text(k, "DriverVersion"), "date": _iso_date(_reg_text(k, "DriverDate"))})
+        if not cpu or not gpus:
             return None
         cores = _physical_cores()
     except (ImportError, OSError, AttributeError):
         return None
     parts = [cpu, f"{cores}C / {os.cpu_count()}T" if cores else f"{os.cpu_count()}T", f"{mhz / 1000:.1f} GHz"]
-    return {"cpu": "  ·  ".join(parts),
-            "gpus": [{"name": g, "driver": drivers[g][0], "date": drivers[g][1]} for g in gpus]}
+    return {"cpu": "  ·  ".join(parts), "gpus": gpus}
 
 
 def hardware():
@@ -698,7 +716,7 @@ def remove_folders(folders):
     n = 0
     for f in sorted(folders, key=lambda p: len(Path(p).parts), reverse=True):
         try:
-            Path(f).rmdir()
+            os.rmdir(_long(f))
             n += 1
         except OSError:
             pass
@@ -706,53 +724,338 @@ def remove_folders(folders):
 
 
 def temp_dir():
-    return Path(os.environ.get("TEMP") or os.environ.get("TMP") or HOME)
+    """The user's temp folder. Never the home folder, whatever is missing: everything in here
+    may be deleted."""
+    for name in ("TEMP", "TMP"):
+        if value := os.environ.get(name):
+            return Path(value)
+    if local := os.environ.get("LOCALAPPDATA"):
+        return Path(local) / "Temp"
+    return Path(tempfile.gettempdir())
+
+
+def _personal_folders():
+    """Folders that are certainly no temp folder: the user's own ones and those of Windows."""
+    found = [HOME, *(HOME / n for n in ("Documents", "Desktop", "Downloads", "Pictures", "Music", "Videos", "OneDrive"))]
+    found += [os.environ[n] for n in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial", "APPDATA", "LOCALAPPDATA",
+                                      "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "SystemRoot") if os.environ.get(n)]
+    try:                                   # where they really are, e.g. moved to OneDrive
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as k:
+            for i in range(winreg.QueryInfoKey(k)[1]):
+                value = winreg.EnumValue(k, i)[1]
+                if isinstance(value, str) and value:
+                    found.append(os.path.expandvars(value))
+    except (ImportError, OSError):
+        pass
+    return found
+
+
+def _real(path):
+    """Where a path really is, without links, in one spelling."""
+    return os.path.normcase(os.path.realpath(path))
+
+
+def _within(path, folder):
+    """True for the folder itself and everything below it (both in the same spelling)."""
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def _inside_check(root):
+    """A function that tells whether a file still lies in root: below it, and no folder on the
+    way has been exchanged for a link since the scan."""
+    def spelled(path):
+        return os.path.normcase(os.path.abspath(path))
+    root = spelled(root)
+    known = {root: True}
+
+    def real_folder(folder):
+        if folder not in known:
+            known[folder] = _within(folder, root) and real_folder(os.path.dirname(folder)) and \
+                not _is_reparse_point(_long(folder))
+        return known[folder]
+    return lambda path: real_folder(os.path.dirname(spelled(path)))
+
+
+def is_safe_temp(path):
+    """False for a drive, the home folder, Windows, Documents, Desktop, … and everything above
+    them: TEMP can point anywhere, and then cleaning up would delete the user's own files."""
+    if not str(path).strip() or not os.path.isabs(path):
+        return False
+    real = _real(path)
+    if os.path.dirname(real) == real or any(_within(_real(p), real) for p in _personal_folders()):
+        return False
+    windows = os.environ.get("SystemRoot")
+    return not windows or not _within(real, _real(windows)) or _within(real, _real(os.path.join(windows, "Temp")))
+
+
+class UnsafeTemp(RuntimeError):
+    """The temp folder isn't one; str(error) is the folder."""
+
+
+def _safe_temp():
+    root = temp_dir()
+    if not is_safe_temp(root):
+        raise UnsafeTemp(str(root))
+    return root
 
 
 # how old a temp file must be, in hours; "all" takes the new ones as well
 TEMP_AGES = {"1h": 1, "24h": 24, "7d": 7 * 24, "30d": 30 * 24, "all": 0}
+_DAY = 86400
+# what this or another Multitool may still be using, and for how long that is assumed:
+# unpacked programs, the files of an open sandbox, the batch of a running update or uninstall
+_IN_USE_FOR = {"_MEI": _DAY, "l53s_sandbox_": _DAY, "l53s_update.bat": 3600, "l53s_uninstall.bat": 3600}
+
+
+def _cutoff(age):
+    hours = TEMP_AGES[age]
+    return time.time() - hours * 3600 if hours else float("inf")
+
+
+def _long(path):
+    """The spelling in which Windows also accepts paths of more than 260 characters."""
+    path = str(path)
+    if os.name != "nt" or len(path) < 240 or path.startswith("\\\\?\\"):
+        return path
+    path = os.path.abspath(path)
+    return "\\\\?\\UNC\\" + path[2:] if path.startswith("\\\\") else "\\\\?\\" + path
+
+
+def _walk_temp(root, cancel=None):
+    """The temp folder and everything below it as (folder, its time, [(path, stat)] of the
+    files, [subfolders], whether something was left out). Left out are links to other places
+    and what is protected by _IN_USE_FOR."""
+    now, own = time.time(), _real(sys._MEIPASS) if hasattr(sys, "_MEIPASS") else None
+
+    def used(name, st):
+        return any(name.startswith(n) and st.st_mtime > now - age for n, age in _IN_USE_FOR.items())
+    todo = [(str(root), 0.0)]
+    while todo:
+        folder, changed = todo.pop()
+        check_cancel(cancel)
+        files, subs, skipped = [], [], False
+        try:
+            with os.scandir(_long(folder)) as entries:
+                for e in entries:
+                    try:
+                        path, st = os.path.join(folder, e.name), e.stat(follow_symlinks=False)
+                        folder_here = e.is_dir(follow_symlinks=False)
+                        link = _is_reparse_point(path) if folder_here else _is_link_entry(e) and e.is_dir()
+                        if used(e.name, st) or link:           # (a link to a single file is a file)
+                            skipped = True
+                        elif not folder_here:
+                            files.append((Path(path), st))
+                        elif own and e.name.startswith("_MEI") and _real(path) == own:
+                            skipped = True
+                        else:
+                            subs.append((path, st.st_mtime))
+                    except OSError:
+                        skipped = True
+        except OSError:
+            skipped = True
+        todo += subs
+        yield folder, changed, files, [path for path, _ in subs], skipped
 
 
 def old_temp_files(age="24h", cancel=None):
-    """The temp files older than `age` (a key of TEMP_AGES). The files of the running
-    Multitool are never listed, nor those another program of this kind unpacked in the last
-    24 hours (_MEI…): it may still be running and need them."""
-    now, hours = time.time(), TEMP_AGES[age]
-    cutoff = now - hours * 3600 if hours else float("inf")
-    root = temp_dir()
-    own = os.path.normcase(os.path.abspath(getattr(sys, "_MEIPASS", ""))) if hasattr(sys, "_MEIPASS") else None
+    """The temp files older than `age` (a key of TEMP_AGES) as [(path, size)]."""
+    cutoff = _cutoff(age)
+    return [(p, st.st_size) for _, _, files, _, _ in _walk_temp(_safe_temp(), cancel)
+            for p, st in files if st.st_mtime < cutoff]
 
-    def keep(path):
-        if own and os.path.normcase(os.path.abspath(path)) == own:
-            return False
+
+def old_empty_folders(age="24h", emptied=(), cancel=None):
+    """Folders in the temp folder that hold no file at all, deepest first: those older than
+    `age` and those in `emptied`. A folder with something left out in it isn't empty."""
+    root, cutoff, emptied, gone = str(_safe_temp()), _cutoff(age), {str(f) for f in emptied}, {}
+    found = [f for f in _walk_temp(root, cancel) if f[0] != root]
+    for folder, changed, files, subs, skipped in reversed(found):          # children come after their parent
+        if not files and not skipped and all(s in gone for s in subs) and \
+                (folder in emptied or changed < cutoff) and not _is_protected_dir(Path(folder)):
+            gone[folder] = True
+    return [Path(f) for f in sorted(gone, key=lambda f: -f.count(os.sep))]
+
+
+@dataclass
+class Deleted:
+    """What delete_files() has done. left: [(path, size, "in_use" | "denied" | "other")] that
+    couldn't be deleted; rest: [(path, size)] that weren't tried any more after a cancel."""
+    freed: int = 0
+    deleted: int = 0
+    left: list = field(default_factory=list)
+    rest: list = field(default_factory=list)
+    folders: int = 0
+    users: list = field(default_factory=list)          # programs that hold the files in use
+
+
+_ACCESS_DENIED, _IN_USE = 5, (32, 33)
+_RETRY_WAIT, _RETRIES = 0.15, 2
+
+
+def _why(error):
+    code = getattr(error, "winerror", None)
+    if code is None:
+        code = {errno.EACCES: 5, errno.EPERM: 5, errno.EBUSY: 32}.get(error.errno)
+    return "in_use" if code in _IN_USE else "denied" if code == _ACCESS_DENIED else "other"
+
+
+def _unlink(path):
+    """Delete one file or link. A read-only file isn't locked: Windows just wants to be asked
+    twice. Returns None or the reason why it is still there; missing files raise."""
+    name = _long(path)
+    try:
+        return os.unlink(name)
+    except FileNotFoundError:
+        raise
+    except OSError as e:
+        reason = _why(e)
+        # not for links: chmod would change the file they point to
+        if reason != "denied" or os.path.islink(name):
+            return reason
+    try:
+        mode = os.stat(name).st_mode
+        if mode & stat.S_IWRITE:
+            return "denied"
+        os.chmod(name, stat.S_IWRITE)
         try:
-            return not os.path.basename(path).startswith("_MEI") or os.stat(path).st_mtime < now - 86400
-        except OSError:
-            return False
-    files = []
-    for r, dirs, fs in _walk(root):
-        check_cancel(cancel)
-        dirs[:] = [d for d in dirs if keep(os.path.join(r, d))]
-        for name in fs:
-            p = Path(r) / name
-            try:
-                st = p.stat()
-                if st.st_mtime < cutoff:
-                    files.append((p, st.st_size))
-            except OSError:
-                pass
-    return files
+            return os.unlink(name)
+        except OSError as e:
+            os.chmod(name, mode)
+            return _why(e)
+    except FileNotFoundError:
+        raise
+    except OSError:
+        return "denied"
 
 
-def delete_files(files):
-    freed = 0
-    for p, s in files:
+def delete_files(files, progress=None, cancel=None):
+    """Delete temp files for good: [(path, size)] → Deleted. progress(done, total) is called
+    for each. Nothing outside the temp folder is touched. A cancel stops it and returns what
+    was done so far."""
+    inside, result, files = _inside_check(_safe_temp()), Deleted(), list(files)
+
+    def one(path, size):
         try:
-            p.unlink()
-            freed += s
+            reason = _unlink(path) if inside(path) else "other"
+        except FileNotFoundError:
+            return None                    # somebody else was faster
+        if reason is None:
+            result.deleted += 1
+            result.freed += size
+        return reason
+
+    def stopped():
+        return cancel is not None and cancel.is_set()
+    busy = []
+    for i, (path, size) in enumerate(files):
+        if stopped():
+            result.rest = files[i:]
+            break
+        reason = one(path, size)
+        if reason == "in_use":
+            busy.append((path, size))
+        elif reason:
+            result.left.append((path, size, reason))
+        if progress:
+            progress(i + 1, len(files))
+    # virus scanners and the search index hold a file only for a moment
+    for _ in range(_RETRIES):
+        if not busy or stopped():
+            break
+        time.sleep(_RETRY_WAIT)
+        again, busy = busy, []
+        for path, size in again:
+            reason = one(path, size)
+            if reason == "in_use":
+                busy.append((path, size))
+            elif reason:
+                result.left.append((path, size, reason))
+    result.left += [(path, size, "in_use") for path, size in busy]
+    result.left.sort(key=lambda f: -f[1])
+    return result
+
+
+def clean_temp(files, age, progress=None, cancel=None):
+    """Delete the files, then the folders that are empty now or have been for long, and find
+    out who holds the rest."""
+    root = str(_safe_temp())
+    result = delete_files(files, progress, cancel)
+    if cancel is not None and cancel.is_set():
+        return result
+    left, emptied = {str(p) for p, _, _ in result.left}, set()
+    for path, _ in files:
+        if str(path) not in left:
+            folder = os.path.dirname(str(path))
+            while len(folder) > len(root) and folder not in emptied:
+                emptied.add(folder)
+                folder = os.path.dirname(folder)
+    result.folders = remove_folders(old_empty_folders(age, emptied))
+    # a program or library that is running is "denied" as well; that has nothing to do with rights
+    for i, (path, size, reason) in enumerate(result.left):
+        if reason == "denied" and i < 50 and file_users([path]):
+            result.left[i] = (path, size, "in_use")
+    result.users = file_users([p for p, _, reason in result.left if reason == "in_use"])
+    return result
+
+
+class _RM_PROCESS(ctypes.Structure):
+    _fields_ = [("pid", ctypes.c_uint32), ("start", ctypes.c_uint32 * 2), ("name", ctypes.c_wchar * 256),
+                ("service", ctypes.c_wchar * 64), ("type", ctypes.c_int), ("status", ctypes.c_uint32),
+                ("session", ctypes.c_uint32), ("restartable", ctypes.c_int)]
+
+
+def file_users(paths):
+    """Names of the programs that have these files open, from Windows' Restart Manager (at most
+    500 files). It is only asked, never told to close anything. [] if it doesn't know."""
+    paths = [str(p) for p in paths][:500]
+    if not paths:
+        return []
+    try:
+        rm = ctypes.WinDLL("rstrtmgr")
+        session, key = ctypes.c_uint32(), ctypes.create_unicode_buffer(33)
+        if rm.RmStartSession(ctypes.byref(session), 0, key):
+            return []
+        try:
+            names = (ctypes.c_wchar_p * len(paths))(*paths)
+            if rm.RmRegisterResources(session, len(paths), names, 0, None, 0, None):
+                return []
+            needed, reasons, count = ctypes.c_uint(), ctypes.c_uint32(), ctypes.c_uint(16)
+            for _ in range(5):             # programs may start between two calls
+                found = (_RM_PROCESS * count.value)()
+                code = rm.RmGetList(session, ctypes.byref(needed), ctypes.byref(count), found, ctypes.byref(reasons))
+                if code != 234:            # ERROR_MORE_DATA
+                    break
+                count = ctypes.c_uint(needed.value + 4)
+            if code:
+                return []
+            return sorted({p.name or p.service or f"PID {p.pid}" for p in found[:count.value]}, key=str.lower)
+        finally:
+            rm.RmEndSession(session)
+    except (AttributeError, OSError):
+        return []
+
+
+def delete_at_restart(files):
+    """Have Windows delete these files while it starts (needs administrator rights). Only
+    files older than a day: a newer one may belong to an installation that goes on after the
+    restart. Returns (marked, refused by Windows, too new)."""
+    inside = _inside_check(_safe_temp())
+    move = ctypes.WinDLL("kernel32", use_last_error=True).MoveFileExW
+    move.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32)
+    done = failed = young = 0
+    for path, _ in files:
+        try:
+            if os.lstat(_long(path)).st_mtime > time.time() - _DAY:
+                young += 1
+            elif inside(path) and move(_long(path), None, 4):   # DELAY_UNTIL_REBOOT
+                done += 1
+            else:
+                failed += 1
         except OSError:
-            pass
-    return freed
+            failed += 1
+    return done, failed, young
 
 
 # ── notes ──
@@ -942,7 +1245,7 @@ def _pythonw():
     return exe
 
 
-def _launch_cmd():
+def launch_command():
     if getattr(sys, "frozen", False):
         return f'"{sys.executable}"'
     script = str(Path(__file__).resolve().parent / "main.py")
@@ -963,7 +1266,7 @@ def set_autostart(on):
     import winreg
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
         if on:
-            winreg.SetValueEx(k, _RUN_NAME, 0, winreg.REG_SZ, _launch_cmd())
+            winreg.SetValueEx(k, _RUN_NAME, 0, winreg.REG_SZ, launch_command())
         else:
             try:
                 winreg.DeleteValue(k, _RUN_NAME)

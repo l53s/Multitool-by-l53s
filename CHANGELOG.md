@@ -23,11 +23,14 @@ The same texts as in the app (🔔 next to the title).
 - Cleanup: choose how old temp files must be, or take all
 - Contact button next to the bell
 - System info opens complete instead of filling in piece by piece
-- Smooth scrolling without torn rows, calmer page changes
+- Smooth scrolling without torn rows; pages change with a soft fade once they are complete
 
 ### Fixed
 
 - Error "Failed to load Python DLL" when restarting after an update
+- Cleanup also deletes read-only temp files and the empty folders left behind, and names the programs that use the rest
+- Cleanup refuses to work if the temp folder is set to a personal folder
+- System info also shows a second graphics card without a screen of its own
 
 ## [1.4](https://github.com/l53s/windows-multitool/releases/tag/v1.4) — 2026-12-23
 

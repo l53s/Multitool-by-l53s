@@ -15,7 +15,7 @@ from l53s_ui import brand, motion, tokens, widgets
 from l53s_ui.brand import C
 from l53s_ui.widgets import animator, auto_wrap, copyable, smooth_set, tooltip
 from guard_pages import (CameraPage, ConnectionsPage, DriversPage, FolderSizePage, KillSwitchPage, RamPage,
-                         SandboxPage, WifiPage)
+                         SandboxPage, WifiPage, restart_as_admin)
 
 
 class SystemPage(Page):
@@ -669,14 +669,15 @@ class CleanupPage(Page):
     ALWAYS_ASK = 1 << 30           # deleting this much for good is confirmed whatever the settings say
 
     def build(self):
-        p = self.panel()
+        box = self._box = self.scroll_panels()
+        p = self.panel(box)
         section(p, t("emptyf")).pack(anchor="w", padx=tokens.SPACE_L, pady=(tokens.SPACE_M, 0))
         self.folder = self.folder_row(p)
         _, (self.scan_btn, self.remove_btn) = self.action_row(
             (t("scan"), self.scan_empty), danger=[(t("remove"), self.remove_empty)], parent=p)
         self.on_enter(self.scan_btn, self.folder.entry)
 
-        p = self.panel()
+        p = self.panel(box)
         section(p, t("tempf")).pack(anchor="w", padx=tokens.SPACE_L, pady=(tokens.SPACE_M, 0))
         self.note_line(p, str(core.temp_dir()), (tokens.SPACE_XS, 0))
         self.note_line(p, t("temp_note"), (2, 0), color=C.warn)
@@ -689,9 +690,16 @@ class CleanupPage(Page):
         self.age.pack(side="left")
         _, (self.tscan_btn, self.clean_btn) = self.action_row(
             (t("scan"), self.scan_temp), danger=[(t("clean"), self.clean_temp)], parent=p)
+        # only there while files are left that couldn't be deleted
+        self.rest_row = ctk.CTkFrame(p, fg_color="transparent")
+        self.retry_btn = button(self.rest_row, t("tc_retry"), self.retry)
+        self.retry_btn.pack(side="left")
+        self.admin_btn = button(self.rest_row, t("as_admin"), lambda: restart_as_admin(self), kind="ghost")
+        self.reboot_btn = button(self.rest_row, t("tc_reboot"), self.delete_at_restart, kind="danger")
         self.term = self.terminal()
         self.empty_state(self.term, "e_cleanup")
-        self.empty, self.temp = [], []
+        self.empty, self.left = [], []
+        self.temp = None                   # (files, empty folders) of the last scan
 
     def scan_empty(self):
         folder = self.get_folder(self.folder)
@@ -718,13 +726,20 @@ class CleanupPage(Page):
     def _age_changed(self, name):
         self.settings["temp_age"] = self.ages[name]
         self._root().save_soon()
-        self.temp = []                     # the old list belongs to the old choice
+        self.temp = None                   # the old list belongs to the old choice
+        self._show_rest([])
 
     def _age_args(self):
         age = self.settings["temp_age"]
         return "%TEMP% --all" if age == "all" else f"%TEMP% --older-than {age}"
 
+    def _temp_failed(self, error):
+        if isinstance(error, core.UnsafeTemp):
+            return self.say(self.term.err, t("tc_unsafe", error))
+        self._job_failed(error)
+
     def scan_temp(self):
+        self._show_rest([])
         self.term.run("find " + self._age_args())
         age = self.settings["temp_age"]
         if age == "all":
@@ -733,28 +748,104 @@ class CleanupPage(Page):
         def done(res):
             if age != self.settings["temp_age"]:
                 return                     # changed while it was looking
-            self.temp = res
+            self.temp = files, folders = res
             limit = 40
-            for p, s in res[:limit]:
+            for p, s in files[:limit]:
                 self.term.out(f"    {human(s):>9}  {p}")
-            if len(res) > limit:
-                self.term.out(f"    {t('temp_more', len(res) - limit)}", "dim")
-            self.term.ok(t("tempinfo", len(res), human(sum(s for _, s in res))))
-        self.bg(lambda cancel: core.old_temp_files(age, cancel), done, self.clean_btn, busy=self.tscan_btn,
-                cancel=threading.Event(), cancelled=self.cancelled)
+            if len(files) > limit:
+                self.term.out(f"    {t('temp_more', len(files) - limit)}", "dim")
+            self.term.ok(t("tempinfo", len(files), human(sum(s for _, s in files)), len(folders)))
+        self.bg(lambda cancel: (core.old_temp_files(age, cancel), core.old_empty_folders(age, cancel=cancel)), done,
+                self.clean_btn, busy=self.tscan_btn, cancel=threading.Event(), cancelled=self.cancelled,
+                failed=self._temp_failed)
 
     def clean_temp(self):
-        if not self.temp:
+        if not self.temp or not any(self.temp):
             return self.scan_temp()
-        size = sum(s for _, s in self.temp)
+        files, _ = self.temp
+        size = sum(s for _, s in files)
         # without a minimum age the files may still be needed, so that is always asked as well
         if self.settings["confirm_temp"] or size > self.ALWAYS_ASK or self.settings["temp_age"] in ("all", "1h"):
-            if not self.confirm(t("temp_q", len(self.temp), human(size)), danger=True):
+            if not self.confirm(t("temp_q", len(files), human(size)), danger=True):
                 return
-        files, self.temp = self.temp, []
+        self.temp = None
         self.term.run("rm " + self._age_args())
-        self.bg(lambda: core.delete_files(files), lambda freed: self.term.ok(t("freed", human(freed))),
-                self.tscan_btn, busy=self.clean_btn)
+        self._delete(files, self.clean_btn, self.retry_btn)
+
+    def retry(self):
+        """Once more, but only the files that were left."""
+        self.term.run("rm --left-over")
+        self._delete(self.left, self.retry_btn, self.clean_btn)
+
+    def _delete(self, files, b, other):
+        age = self.settings["temp_age"]
+
+        def show(n, total):
+            self.term.progress(t("tc_progress", n, total))
+            self.job_progress(b, n / total)
+        progress = self.throttled(show)
+        self.bg(lambda cancel: core.clean_temp(files, age, progress, cancel), self._deleted, self.tscan_btn, other,
+                self.reboot_btn, busy=b, cancel=threading.Event(), failed=self._temp_failed)
+
+    def _deleted(self, res):
+        """Say what is gone, and explain what isn't."""
+        groups = {reason: [f for f in res.left if f[2] == reason] for reason in ("in_use", "denied", "other")}
+        if res.deleted or res.folders:
+            self.say(self.term.ok, t("tc_done", res.deleted, human(res.freed), res.folders))
+        elif res.left:
+            self.term.warn(t("tc_nothing"))
+        else:
+            self.term.ok(t("tc_gone"))
+        if res.rest:
+            self.term.warn(f"{t('cancelled')}: {t('tc_rest', len(res.rest))}")
+
+        def total(files):
+            return len(files), human(sum(f[1] for f in files))
+        if used := groups["in_use"]:
+            names = ", ".join(res.users[:8]) + (" …" if len(res.users) > 8 else "")
+            self.say(self.term.warn, t("tc_used", *total(used)) + (f": {names}" if names else ""))
+            self.say(self.term.info, t("tc_close"))
+        if groups["denied"]:
+            self.say(self.term.warn, t("tc_denied" if core.is_admin() else "tc_need_admin", *total(groups["denied"])))
+        if groups["other"]:
+            self.term.warn(t("tc_other", *total(groups["other"])))
+        for path, size, reason in res.left[:20]:
+            self.term.out(f"    {human(size):>9}  {t('tc_r_' + reason):<{self.REASON_W}}  {path}", "dim")
+        if len(res.left) > 20:
+            self.term.out(f"    {t('temp_more', len(res.left) - 20)}", "dim")
+        self.term.to_run()                 # what counts is at the top
+        self._show_rest([f[:2] for f in res.left] + res.rest, bool(groups["in_use"]), bool(groups["denied"]))
+
+    REASON_W = 16
+
+    def _show_rest(self, files, used=False, denied=False):
+        self.left = files
+        for w in (self.admin_btn, self.reboot_btn, self.rest_row):
+            w.pack_forget()
+        if not files:
+            return
+        self.rest_row.pack(fill="x", padx=tokens.SPACE_L, pady=(0, tokens.SPACE_L))
+        if denied and not core.is_admin():
+            self.admin_btn.pack(side="left", padx=(tokens.SPACE_S, 0))
+        if used and core.is_admin():
+            self.reboot_btn.pack(side="right")
+        self.later(50, self._box.scroll_by, 1 << 20)       # the row may be below the edge
+
+    def delete_at_restart(self):
+        files = self.left
+        if not self.confirm(t("tc_reboot_q", len(files)), danger=True):
+            return
+        self.term.run("rm --at-next-restart")
+
+        def done(res):
+            marked, failed, young = res
+            if marked:
+                self.term.ok(t("tc_reboot_done", marked))
+            if young:
+                self.say(self.term.info, t("tc_reboot_young", young))
+            if failed:
+                self.term.warn(t("tc_reboot_fail", failed))
+        self.bg(lambda: core.delete_at_restart(files), done, self.retry_btn, busy=self.reboot_btn, failed=self._temp_failed)
 
 
 class NotesPage(Page):

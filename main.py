@@ -21,6 +21,7 @@ import core  # noqa: E402
 import strings  # noqa: E402,F401  (registers the texts)
 from guard_pages import Guards, confirm_close  # noqa: E402
 from l53s_ui import BrandApp, t  # noqa: E402
+from l53s_ui.widgets import ask, copy_text  # noqa: E402
 from pages import PAGES  # noqa: E402
 
 
@@ -106,14 +107,25 @@ class Multitool(BrandApp):
         return core.uninstall_info()
 
     def uninstall_app(self):
-        if self.guards.blocked:            # don't leave the PC without internet
-            try:
-                self.guards.switch.release(elevate=not core.is_admin())
-            except Exception:
-                pass
-        guard.cleanup()
-        core.uninstall()
-        self.quit()
+        """In the background: giving the internet back can take ten seconds."""
+        def remove():
+            guard.cleanup()
+            core.uninstall()
+
+        def stopped(error):
+            if self.tool_settings.locked:              # the internet is free, something else went wrong
+                self.tool_settings.locked = False
+                return self._job_failed(error)
+            self.guards.changed("killswitch")
+            reason = t(str(error)) if isinstance(error, guard.GuardError) else str(error)
+            command = f'netsh advfirewall firewall delete rule name="{guard.RULE}"'
+            if ask(self, t("uninstall"), t("un_stopped", reason, command),
+                   (("un_copy", "primary"), ("close", "ghost"))) == "un_copy":
+                copy_text(self, command)
+        self.guards.disarm()
+        self.toast(t("working"), "info", 10000)
+        self.bg(lambda: guard.uninstall(self.guards.switch, self.tool_settings, remove, not core.is_admin()),
+                lambda _: self.quit(), failed=stopped)
 
 
 if __name__ == "__main__":

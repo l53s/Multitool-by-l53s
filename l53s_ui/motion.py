@@ -60,25 +60,34 @@ class Tween:
 
 class ViewSwitch:
     """Which view is on screen while the user may switch faster than the transition runs.
-    request() starts a switch and makes every older one stale (see current()). commit()
-    names every view that has to go, so no half-placed view can remain."""
+    request() starts a switch; its commit() only works for the newest one and names every
+    view that has to go, so no half-placed view can remain."""
 
     def __init__(self):
+        self.target = None
         self.placed = set()
         self._token = 0
 
-    def request(self):
+    def request(self, view):
+        self.target = view
         self._token += 1
         return self._token
 
     def current(self, token):
         return token == self._token
 
-    def commit(self, view):
-        """This view has been placed. Returns the views to hide."""
-        gone = self.placed - {view}
-        self.placed = {view}
+    def commit(self, token):
+        """Returns the views to hide, or None if a newer switch has taken over."""
+        if token != self._token:
+            return None
+        gone = self.placed - {self.target}
+        self.placed = {self.target}
         return gone
+
+
+def wheel_pixels(units, per_notch):
+    """customtkinter's scrollbar reports 3 "units" for one notch of the wheel → pixels."""
+    return units / 3 * per_notch
 
 
 class Settled:

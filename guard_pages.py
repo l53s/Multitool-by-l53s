@@ -1,7 +1,7 @@
 """The modules around security and monitoring, and the watchers behind them that go on
 working while another page is shown."""
+import os
 import subprocess
-import textwrap
 import threading
 import time
 from pathlib import Path
@@ -15,6 +15,8 @@ from core import human
 from l53s_ui import Meter, Page, button, font, label, section, t
 from l53s_ui import tokens
 from l53s_ui.brand import C
+from l53s_ui.errors import error_detail
+from l53s_ui.jobs import Repeat
 from l53s_ui.widgets import ask, auto_wrap
 
 
@@ -29,11 +31,15 @@ class Guards:
         self.blocked_before = False        # a block of an earlier run is still active
         self.active = None                 # camera/microphone users, None before the first look
         self.warned = set()                # Wi-Fi findings that were already reported
-        self._jobs = {}
+        self.wifi_problem = None           # why the Wi-Fi check doesn't work (text key, detail)
         self.listeners = {}
+        # by the name of their setting; the times are read when they are needed
+        self.watches = {
+            "cam_watch": Repeat(app.after, app.after_cancel, lambda: self.CAMERA_EVERY, self._look_camera),
+            "wifi_watch": Repeat(app.after, app.after_cancel, lambda: self.WIFI_EVERY, self._look_wifi)}
 
     def start(self):
-        for name, func in (("cam_watch", self._look_camera), ("wifi_watch", self._look_wifi)):
+        for name in self.watches:
             if self.app.tool_settings[name]:
                 self.watch(name, True)
         self.app.bg(guard.internet_blocked, self._found_block, failed=lambda e: None)
@@ -51,34 +57,52 @@ class Guards:
 
     def watch(self, name, on):
         """Start or stop cam_watch / wifi_watch."""
-        if name in self._jobs:
-            self.app.after_cancel(self._jobs.pop(name))
-        if on:
-            self.active = None if name == "cam_watch" else self.active
-            self._jobs[name] = self.app.after(100, {"cam_watch": self._look_camera, "wifi_watch": self._look_wifi}[name])
+        if name == "cam_watch":
+            self.active = None
+        else:
+            self._set_wifi_problem(None)
+        self.watches[name].start() if on else self.watches[name].stop()
 
-    def _again(self, name, ms, func):
-        if name in self._jobs:
-            self._jobs[name] = self.app.after(ms, func)
-
-    def _look_camera(self):
+    def _look_camera(self, finished, wanted):
         def done(uses):
+            if not wanted():
+                return
             first = self.active is None
             self.active, new = guard.newly_active(self.active or set(), uses)
             if not first:
                 for device, _, app in sorted(new):
                     self.app.notify_user(t("cam_" + device), t("cam_started", app), True)
-        self.app.bg(guard.device_use, done, failed=lambda e: None,
-                    always=lambda: self._again("cam_watch", self.CAMERA_EVERY, self._look_camera))
+        self.app.bg(guard.device_use, done, failed=lambda e: None, always=finished)
 
-    def _look_wifi(self):
+    def _look_wifi(self, finished, wanted):
         def done(networks):
+            if not wanted():
+                return
+            self._set_wifi_problem(None)
             for level, reason, ssid, _ in guard.evil_twins(networks):
                 if level != "low" and (ssid, reason) not in self.warned:
                     self.warned.add((ssid, reason))
                     self.app.notify_user(t("wifi"), t("tw_" + reason, ssid), True)
-        self.app.bg(guard.scan_wifi, done, failed=lambda e: None,
-                    always=lambda: self._again("wifi_watch", self.WIFI_EVERY, self._look_wifi))
+
+        def failed(error):
+            if wanted():
+                known = {"wifi_location": "tw_blind_location", "wifi_none": "tw_blind_none"}.get(str(error))
+                self._set_wifi_problem((known, "") if known else ("tw_blind_other", error_detail(error)))
+        # only what Windows knows anyway: a real scan every minute would disturb games and calls
+        self.app.bg(lambda: guard.scan_wifi(fresh=False), done, failed=failed, always=finished)
+
+    def _set_wifi_problem(self, problem):
+        """A watcher that can't see anything has to say so: once as a message, and on its page
+        as long as it lasts."""
+        before, self.wifi_problem = self.wifi_problem, problem
+        if problem and not before:
+            self.app.notify_user(t("wifi"), self.wifi_problem_text(), True)
+        if problem != before:
+            self.changed("wifi")
+
+    def wifi_problem_text(self):
+        key, detail = self.wifi_problem
+        return t(key) + (f" ({detail})" if detail else "")
 
     # ── kill switch ──
     def arm(self, adapter):
@@ -122,9 +146,8 @@ class Guards:
         self.app.bg(lambda: self.switch.release(elevate), finished, busy=busy, failed=failed)
 
     def stop(self):
-        for job in self._jobs.values():
-            self.app.after_cancel(job)
-        self._jobs.clear()
+        for watch in self.watches.values():
+            watch.stop()
         self.switch.disarm()
 
 
@@ -169,28 +192,18 @@ class GuardPage(Page):
         return sw
 
     def admin_line(self, parent, key):
-        """A hint with a button, only without administrator rights. Returns True if shown."""
-        if core.is_admin():
-            return False
-        self.hint_row(parent, key, "as_admin", lambda: restart_as_admin(self))
-        return True
+        """A hint with a button, only without administrator rights."""
+        if not core.is_admin():
+            self.hint_row(parent, t(key), "as_admin", lambda: restart_as_admin(self))
 
-    def hint_row(self, parent, key, button_key, command):
+    def hint_row(self, parent, text, button_key, command):
         """A warning with the button that helps next to it."""
         r = self.row(parent, (tokens.SPACE_XS, tokens.SPACE_M))
         b = button(r, t(button_key), command, kind="ghost", height=tokens.H_SMALL)
         b.pack(side="right")
-        auto_wrap(label(r, "[!] " + t(key), color=C.warn, size=tokens.FONT_SMALL, anchor="w"),
+        auto_wrap(label(r, "[!] " + text, color=C.warn, size=tokens.FONT_SMALL, anchor="w"),
                   b.cget("width") + tokens.SPACE_XL).pack(side="left")
-
-    def say(self, show, text):
-        """A longer text in the terminal, which doesn't wrap by itself: show is term.warn, …"""
-        width = self.term.winfo_width() / ctk.ScalingTracker.get_widget_scaling(self.term)
-        columns = int(width / max(1, self.term.cget("font").measure("0"))) - 9      # [!], margins, scrollbar
-        first, *rest = textwrap.wrap(text, max(40, min(columns, 110))) or [""]
-        show(first)
-        for line in rest:
-            self.term.out("    " + line)
+        return r
 
     def fail(self, error):
         """Errors of guard.py carry their own text key."""
@@ -216,7 +229,7 @@ class RamPage(GuardPage):
         self.head(p, "ram_now")
         self.used = Meter(p, t("ram_used"))
         self.used.pack(fill="x", padx=tokens.SPACE_L, pady=(0, tokens.SPACE_S))
-        self.cached = Meter(p, t("ram_cached"))
+        self.cached = Meter(p, t("ram_cached"), color=C.accent)       # a full cache is nothing bad
         self.cached.pack(fill="x", padx=tokens.SPACE_L, pady=(0, tokens.SPACE_S))
         self.note_line(p, "// " + t("ram_note"), (tokens.SPACE_XS, tokens.SPACE_S))
         _, (self.btn,) = self.action_row((t("ram_clear"), self.clear), parent=p)
@@ -232,7 +245,6 @@ class RamPage(GuardPage):
             return
         self.used.set(used, total, t("used_of", human(used), human(total)))
         self.cached.set(cached, total, human(cached))
-        self.cached.bar.configure(progress_color=C.accent)       # a full cache is nothing bad
 
     def clear(self):
         if not core.is_admin():
@@ -375,9 +387,10 @@ class ConnectionsPage(GuardPage):
 
     def _ports(self, data):
         for port, proto, program, reach in data:
-            line = f"  {port:>5}/{proto}  {program:<32} {t('cn_reach' if reach else 'cn_local')}"
-            self.term.out(line, None if reach else "dim")
-        self.term.ok(t("cn_count", len(data)))
+            text = t({True: "cn_reach", False: "cn_local", None: "cn_udp"}[reach])
+            self.term.out(f"  {port:>5}/{proto}  {program:<32} {text}", None if reach else "dim")
+        sending = sum(1 for row in data if row[3] is None)
+        self.term.ok(t("cn_count", len(data) - sending) + (f"  ·  {t('cn_udp_count', sending)}" if sending else ""))
 
 
 # ── security ──
@@ -441,6 +454,8 @@ class WifiPage(GuardPage):
         self.head(p, "tw_title")
         self.note_line(p, "// " + t("tw_note"), (0, tokens.SPACE_S))
         self.switch_row(p, "tw_watch", self.settings["wifi_watch"], self._watch, (0, 0))
+        self._blind = ctk.CTkFrame(p, fg_color="transparent", height=1)      # why the watcher sees nothing
+        self._blind.pack(fill="x", padx=2)     # leaves the border of the panel free
         _, (self.btn,) = self.action_row((t("tw_scan"), self.scan), parent=p)
 
         p = self.panel()
@@ -448,10 +463,13 @@ class WifiPage(GuardPage):
         self.note_line(p, "// " + t("mac_note"), (0, tokens.SPACE_XS))
         self.mac = self.note_line(p, "…", (0, tokens.SPACE_XS), color=C.text)
         r, (self.on_btn, self.off_btn, _win) = self.action_row(
-            (t("mac_on"), lambda: self.set_mac(True)),
-            [(t("mac_off"), lambda: self.set_mac(False)), (t("mac_settings"), self.open_settings)], parent=p)
+            (t("turn_on"), lambda: self.set_mac(True)),
+            [(t("turn_off"), lambda: self.set_mac(False)), (t("mac_settings"), self.open_settings)], parent=p)
         self.term = self.terminal()
         self.empty_state(self.term, "e_wifi")
+        self._mac_box, self._mac_admin = p, None
+        self.guards.listeners["wifi"] = self
+        self.refresh()
         self.cards = []
         self.load_cards()
 
@@ -459,6 +477,19 @@ class WifiPage(GuardPage):
         self.settings["wifi_watch"] = on
         self._root().save_soon()
         self.guards.watch("wifi_watch", on)
+
+    def refresh(self):
+        """Show or hide the reason why the watcher can't check anything."""
+        for w in self._blind.winfo_children():
+            w.destroy()
+        problem = self.guards.wifi_problem
+        if problem is None:
+            return self._blind.configure(height=1)       # an emptied frame would keep its old height
+        text = self.guards.wifi_problem_text()
+        if problem[0] == "tw_blind_location":
+            self.hint_row(self._blind, text, "tw_privacy", lambda: self._open_uri("ms-settings:privacy-location"))
+        else:
+            self.note_line(self._blind, "[!] " + text, (tokens.SPACE_XS, tokens.SPACE_M), color=C.warn)
 
     def scan(self):
         self.term.run("wifi --scan")
@@ -499,14 +530,23 @@ class WifiPage(GuardPage):
             self.load_cards()
 
         def failed(e):
-            self.term.error(e)
-            self.say(self.term.info, t("mac_fail"))
+            # Windows' own words come last, they are rarely of any help
+            if core.is_admin():
+                self.say(self.term.warn, t("mac_fail"))
+            else:
+                self.say(self.term.warn, t("mac_fail_rights"))
+                if self._mac_admin is None:
+                    self._mac_admin = self.hint_row(self._mac_box, t("mac_admin"), "as_admin", lambda: restart_as_admin(self))
+            self.term.info(error_detail(e))
         self.bg(lambda: [guard.set_random_mac(n, on) for n in names], done, busy=self.on_btn if on else self.off_btn,
                 failed=failed)
 
     def open_settings(self):
+        self._open_uri("ms-settings:network-wifi")
+
+    def _open_uri(self, uri):
         try:
-            subprocess.Popen(["explorer", "ms-settings:network-wifi"])
+            subprocess.Popen(["explorer", uri])
         except OSError as e:
             self._job_failed(e)
 
@@ -531,7 +571,7 @@ class SandboxPage(GuardPage):
         self.on_enter(self.btn, self.file)
         if not there:
             self.btn.configure(state="disabled")
-            self.hint_row(p, "sbx_missing", "sbx_features", self.features)
+            self.hint_row(p, t("sbx_missing"), "sbx_features", self.features)
 
         p = self.panel()
         self.head(p, "sbx_menu_title")
@@ -558,14 +598,14 @@ class SandboxPage(GuardPage):
 
     def features(self):
         try:
-            subprocess.Popen(["explorer", str(Path(core.os.environ.get("SystemRoot", r"C:\Windows"))
-                                              / "System32" / "OptionalFeatures.exe")])
+            subprocess.Popen(["explorer", str(Path(os.environ.get("SystemRoot", r"C:\Windows"))
+                                         / "System32" / "OptionalFeatures.exe")])
         except OSError as e:
             self._job_failed(e)
 
     def set_menu(self, on):
         try:
-            guard.set_sandbox_menu(on, core._launch_cmd(), t("sbx_menu_text"))
+            guard.set_sandbox_menu(on, core.launch_command(), t("sbx_menu_text"))
             self.toast(t("sbx_menu_on" if on else "sbx_menu_off"))
         except Exception as e:
             self.menu.deselect() if on else self.menu.select()
@@ -633,8 +673,8 @@ class KillSwitchPage(GuardPage):
         button(r, t("refresh"), self.load, kind="ghost", height=tokens.H_CONTROL).pack(side="left", padx=(tokens.SPACE_S, 0))
         self.note_line(p, "// " + t("ks_pick"), (0, 0))
         _, (self.arm_btn, self.off_btn, self.free_btn) = self.action_row(
-            (t("ks_arm"), self.arm), [(t("ks_disarm"), self.disarm)], [(t("ks_release"), self.release)], parent=p)
-        self.need_admin = self.admin_line(p, "ks_admin")
+            (t("turn_on"), self.arm), [(t("turn_off"), self.disarm)], [(t("ks_release"), self.release)], parent=p)
+        self.admin_line(p, "ks_admin")
         self.note_line(p, "// " + t("ks_note"), (0, tokens.SPACE_XS))
         self.note_line(p, "// " + t("ks_rescue"), (0, tokens.SPACE_M))
         self.term = self.terminal()

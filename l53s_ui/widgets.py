@@ -1,6 +1,7 @@
 """Branded building blocks for l53s tool pages."""
 import re
 import subprocess
+import textwrap
 import threading
 import time
 import tkinter as tk
@@ -807,6 +808,7 @@ class Terminal(ctk.CTkTextbox):
         self._ansi_buf = ""
         self._progress_active = False
         self._interactive = False
+        self._links, self._link_no = {}, 0     # tag → [(event, Tcl command)] of the links on screen
         self.configure(state="disabled")
         no_flush(self._y_scrollbar)
         no_flush(self._x_scrollbar)
@@ -873,6 +875,7 @@ class Terminal(ctk.CTkTextbox):
             total = int(self.index("end-1c").split(".")[0])
             if total > self.MAX_LINES + 200:
                 self.delete("1.0", f"{total - self.MAX_LINES}.0")
+                self._drop_links([name for name in self._links if not self.tag_ranges(name)])
         except tk.TclError:
             pass
 
@@ -916,14 +919,26 @@ class Terminal(ctk.CTkTextbox):
 
     def out_link(self, before, value, command, after="", tag=None):
         """A line in which a click on `value` runs command()."""
-        self._links = getattr(self, "_links", 0) + 1
-        name = f"link{self._links}"
-        self.tag_bind(name, "<Enter>", lambda e: (self.configure(cursor="hand2"), self.tag_config(name, underline=True)))
-        self.tag_bind(name, "<Leave>", lambda e: (self.configure(cursor="xterm"), self.tag_config(name, underline=False)))
-        self.tag_bind(name, "<Button-1>", lambda e: self.after_idle(command))
+        self._link_no += 1
+        name = f"link{self._link_no}"
+
+        def look(cursor, underline):
+            return lambda e: (self.configure(cursor=cursor), self.tag_config(name, underline=underline))
+        self._links[name] = [(event, self._textbox.tag_bind(name, event, func)) for event, func in (
+            ("<Enter>", look("hand2", True)), ("<Leave>", look("xterm", False)),
+            ("<Button-1>", lambda e: self.after_idle(command)))]
         self._put(before, tag)
         self._put(value, (name, tag) if tag else name)
         self._put(after + "\n", tag)
+
+    def _drop_links(self, names):
+        """The text stays, the link goes, with its Tcl commands: they would pile up otherwise."""
+        for name in names:
+            for event, command in self._links.pop(name):
+                self._textbox.tag_unbind(name, event, command)
+            self._textbox.tag_delete(name)
+        if names:
+            self.configure(cursor="xterm")     # the pointer may still be on one of them
 
     def _copy_clicked(self, event):
         found = self.tag_prevrange("copy", f"@{event.x},{event.y} + 1c")
@@ -1003,13 +1018,22 @@ class Terminal(ctk.CTkTextbox):
         """Show a prompt line with the command in an empty terminal, or below a separator
         if the user wants to keep the output of earlier runs."""
         keep = self._root().tool_settings["term_keep_output"] and self.compare("end-1c", ">", "1.0")
+        self._drop_links(list(self._links))
         if keep:
             self.jump_to_end()
             self._put(f"\n── {time.strftime('%H:%M:%S')} ──\n", "dim")
         else:
             self.clear()
+        self.mark_set("run", "end-1c")
+        self.mark_gravity("run", "left")
         self._put(f"{self.host}@{brand_tool()}:~$ ", "prompt")
         self._put(command + "\n", "hl")
+
+    def to_run(self):
+        """Scroll to where the output of the last run() starts."""
+        self.update_idletasks()
+        self._textbox.yview("run")
+        self._scrolled()
 
     def out(self, text="", tag=None):
         self._put(text + "\n", tag)
@@ -1020,6 +1044,7 @@ class Terminal(ctk.CTkTextbox):
 
     def clear(self):
         self._drop_hint()
+        self._drop_links(list(self._links))
         self.configure(state="normal")
         self.delete("1.0", "end")
         self._progress_active = False
@@ -1191,11 +1216,11 @@ class ScrollFrame(ctk.CTkScrollableFrame):
         self._scroll_job = self.after(self.FRAME_MS, lambda: self.winfo_exists() and self.after_idle(self._scroll_step))
 
     def _bar_moved(self, how, amount, *_):
-        """The scrollbar was dragged ("moveto", 0…1) or its wheel was turned."""
+        """The scrollbar was dragged ("moveto", 0…1) or the wheel was turned over it."""
         if how == "moveto":
             self._scroll_to(float(amount) * self._height())
         else:
-            self.scroll_by(float(amount))
+            self.scroll_by(motion.wheel_pixels(float(amount), self._apply_widget_scaling(self.WHEEL_PX)))
 
     def _create_grid(self):
         super()._create_grid()
@@ -1297,6 +1322,25 @@ class Page(UiJobs, ctk.CTkFrame):
         p = ctk.CTkFrame(parent or self, border_width=1)
         p.pack(fill="both" if expand else "x", expand=expand, pady=(0, tokens.SPACE_M))
         return p
+
+    def scroll_panels(self, keep=150):
+        """A parent for panels that scrolls once the window is too low for them, so that at
+        least `keep` stays for the output below. Only as high as its content otherwise."""
+        box = ScrollFrame(self, fg_color="transparent", corner_radius=0, height=1)
+        box.pack(fill="x")
+
+        def fit():
+            f = ctk.ScalingTracker.get_widget_scaling(self)
+            head = self.winfo_children()[0]
+            room = self.winfo_height() - head.winfo_reqheight() - (keep + tokens.SPACE_L) * f
+            height = max(120 * f, min(box.winfo_reqheight(), room))
+            if abs(height - box.fitted) > 1:
+                box.fitted = height
+                box.configure(height=height / f)
+        box.fitted = 0
+        for w in (self, box):
+            tk.Misc.bind(w, "<Configure>", lambda e: e.widget in (self, box) and _layout_soon(self, fit), add="+")
+        return box
 
     def row(self, parent, pady=None, padx=None):
         r = ctk.CTkFrame(parent, fg_color="transparent")
@@ -1426,6 +1470,15 @@ class Page(UiJobs, ctk.CTkFrame):
         for f in fields:
             flag_field(f)
 
+    def say(self, show, text):
+        """A longer text in the terminal, which doesn't wrap by itself: show is term.warn, …"""
+        width = self.term.winfo_width() / ctk.ScalingTracker.get_widget_scaling(self.term)
+        columns = int(width / max(1, self.term.cget("font").measure("0"))) - 9      # [!], margins, scrollbar
+        first, *rest = textwrap.wrap(text, max(40, min(columns, 110))) or [""]
+        show(first)
+        for line in rest:
+            self.term.out("    " + line)
+
     def confirm(self, text, danger=False):
         return ask(self._root(), t("confirm"), text, danger=danger) == "yes"
 
@@ -1480,10 +1533,11 @@ class Page(UiJobs, ctk.CTkFrame):
 
 
 class Meter(ctk.CTkFrame):
-    """Label + thin bar + value text, colored by fill level."""
+    """Label + thin bar + value text, colored by fill level or always in `color`."""
 
-    def __init__(self, parent, name):
+    def __init__(self, parent, name, color=None):
         super().__init__(parent, fg_color="transparent")
+        self.color = color
         top = ctk.CTkFrame(self, fg_color="transparent")
         top.pack(fill="x")
         label(top, name, bold=True).pack(side="left")
@@ -1496,5 +1550,5 @@ class Meter(ctk.CTkFrame):
     def set(self, used, total, text, animate=True):
         frac = used / total if total else 0
         smooth_set(self.bar, frac, animate)
-        self.bar.configure(progress_color=brand.level_color(frac))
+        self.bar.configure(progress_color=self.color or brand.level_color(frac))
         self.value.configure(text=f"{text}   {frac * 100:5.1f}%")

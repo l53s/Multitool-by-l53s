@@ -56,6 +56,15 @@ class Connections(unittest.TestCase):
     def test_listening(self):
         self.assertEqual(guard.listening(self.rows()), [(99, "udp", "d.exe", False), (445, "tcp", "s.exe", True)])
 
+    def test_sockets_that_only_send(self):
+        def udp(program, local, lport, proto="udp"):
+            return dict(program=program, remote="", rport=0, state="LISTEN", proto=proto, local=local, lport=lport)
+        rows = [udp("chrome.exe", "0.0.0.0", 50001), udp("game.exe", "0.0.0.0", 49151), udp("own.exe", "127.0.0.1", 60000),
+                udp("server.exe", "0.0.0.0", 65000, "tcp"), udp("a.exe", "::", 49152)]
+        self.assertEqual(guard.listening(rows), [
+            (49151, "udp", "game.exe", True), (60000, "udp", "own.exe", False), (65000, "tcp", "server.exe", True),
+            (49152, "udp", "a.exe", None), (50001, "udp", "chrome.exe", None)])
+
 
 POLICY = """<?xml version="1.0"?><SiPolicy xmlns="urn:schemas-microsoft-com:sipolicy"><VersionEx>10.0.1.0</VersionEx><FileRules>
 <Allow ID="A" FriendlyName="all" FileName="*"/>
@@ -83,6 +92,26 @@ class Drivers(unittest.TestCase):
         self.assertEqual(m(None, "legacy.sys", (2, 9, 0, 0)), "name")      # old spelling of the rule
         self.assertIsNone(m(None, "legacy.sys", (3, 0, 0, 1)))
         self.assertIsNone(m(None, "signed.sys", None))                     # no version: no guess
+
+    def test_single_limits_of_deny_rules(self):
+        # the first two as Microsoft published them, the others with the limits its documentation describes
+        rules = guard.parse_driver_list(b"""<SiPolicy xmlns="urn:schemas-microsoft-com:sipolicy"><FileRules>
+<FileAttrib ID="ID_FILEATTRIB_CPUZ_DRIVER" FriendlyName="" FileName="cpuz.sys" MinimumFileVersion="0.0.0.0" MaximumFileVersion="1.0.4.3" />
+<FileAttrib ID="ID_FILEATTRIB_ELBY_DRIVER" FriendlyName="" FileName="ElbyCDIO.sys" MinimumFileVersion="0.0.0.0" MaximumFileVersion="6.0.3.2" />
+<Deny ID="D1" FriendlyName="" FileName="below.sys" MinimumFileVersion="3.0.0.0" />
+<Deny ID="D2" FriendlyName="" FileName="above.sys" MaximumFileVersion="3.0.0.0" />
+<FileAttrib ID="F1" FriendlyName="" FileName="attr_below.sys" MinimumFileVersion="3.0.0.0" />
+<FileAttrib ID="F2" FriendlyName="" FileName="attr_above.sys" MaximumFileVersion="3.0.0.0" />
+<Deny ID="D3" FriendlyName="" FileName="every.sys" /></FileRules></SiPolicy>""")
+
+        def hits(name):
+            return [v for v in ((1, 0, 0, 0), (3, 0, 0, 0), (7, 0, 0, 0)) if guard.match_driver(rules, None, name, v)]
+        self.assertEqual((hits("cpuz.sys"), hits("elbycdio.sys")), ([(1, 0, 0, 0)], [(1, 0, 0, 0), (3, 0, 0, 0)]))
+        for name in ("below.sys", "attr_below.sys"):
+            self.assertEqual(hits(name), [(1, 0, 0, 0), (3, 0, 0, 0)])
+        for name in ("above.sys", "attr_above.sys"):
+            self.assertEqual(hits(name), [(3, 0, 0, 0), (7, 0, 0, 0)])
+        self.assertEqual(len(hits("every.sys")), 3)
 
     def test_zip(self):
         data = io.BytesIO()
@@ -212,6 +241,40 @@ class Sandbox(unittest.TestCase):
         self.assertFalse(guard.cli(["m.exe"]))
 
 
+    def test_right_click_entry(self):
+        keys = {}
+
+        class Key:
+            def __init__(self, path):
+                self.path = path
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+        def open_key(root, path):
+            if path not in keys:
+                raise FileNotFoundError(path)
+            return Key(path)
+
+        def delete(root, path):
+            open_key(root, path)
+            del keys[path]
+        reg = mock.Mock(HKEY_CURRENT_USER=0, REG_SZ=1, OpenKey=open_key, DeleteKey=delete,
+                        CreateKey=lambda root, path: Key(path) if keys.setdefault(path, {}) is not None else None,
+                        SetValueEx=lambda k, name, _, kind, value: keys[k.path].update({name: value}))
+        with mock.patch.dict(sys.modules, {"winreg": reg}), mock.patch.object(guard, "sandbox_exe", lambda: None):
+            guard.set_sandbox_menu(True, '"m.exe"', "Open")
+            self.assertTrue(guard.sandbox_menu_enabled())
+            self.assertEqual(sum(v.get("") == '"m.exe" --sandbox "%1"' for v in keys.values()), len(guard.SANDBOX_TYPES))
+            delete(0, guard._menu_key(".bat") + r"\command")
+            self.assertFalse(guard.sandbox_menu_enabled())       # one is missing: not on
+            guard.set_sandbox_menu(False)
+            self.assertEqual(keys, {})
+
+
 class Camera(unittest.TestCase):
     def test_names_and_times(self):
         self.assertEqual(guard.app_name("C:#Program Files#Zoom#bin#Zoom.exe"), "Zoom.exe")
@@ -289,6 +352,37 @@ class KillSwitch(unittest.TestCase):
         for result, expected in (((0, f"Rule Name: {guard.RULE}"), True), ((1, "No rules match"), False), ((0, ""), False)):
             with mock.patch.object(guard, "_run", lambda *a, r=result: r):
                 self.assertEqual(guard.internet_blocked(), expected)
+
+
+class Uninstall(unittest.TestCase):
+    def setUp(self):
+        self.rule, self.log = True, []
+        p = mock.patch.object(guard, "internet_blocked", lambda: self.rule)
+        p.start()
+        self.addCleanup(p.stop)
+        self.settings = mock.Mock(locked=True)
+
+    def run_it(self, allow):
+        switch = guard.KillSwitch(is_up=lambda i: True, block=lambda: None, allow=allow, waiter=lambda: time.sleep)
+        guard.uninstall(switch, self.settings, lambda: self.log.append("removed"), elevate=True)
+
+    def test_stops_if_the_internet_stays_blocked(self):
+        def declined(elevate):
+            raise guard.GuardError("need_admin")
+        for allow in (declined, lambda elevate: None):           # refused, or the rule is simply still there
+            self.settings.locked = True
+            with self.assertRaises(guard.GuardError):
+                self.run_it(allow)
+            self.assertEqual((self.log, self.settings.locked), ([], False))
+
+    def test_gives_the_internet_back_first(self):
+        def allow(elevate):
+            self.log.append(("allow", elevate))
+            self.rule = False
+        self.run_it(allow)
+        self.assertEqual((self.log, self.settings.locked), ([("allow", True), "removed"], True))
+        self.run_it(allow)                                       # nothing is blocked: no question
+        self.assertEqual(self.log[2:], ["removed"])
 
 
 class Files(unittest.TestCase):

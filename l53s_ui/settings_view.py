@@ -4,7 +4,7 @@
   so it is collected in `pending` until APPLY."""
 import customtkinter as ctk
 
-from . import brand, i18n, keys, motion, tokens
+from . import brand, colors, i18n, keys, motion, tokens
 from .brand import C
 from .i18n import t
 from .widgets import ScrollFrame, animator, auto_wrap, building, button, font, label, no_flush, page_title, section
@@ -265,9 +265,9 @@ class SettingsView(ctk.CTkFrame):
         self._pv_text.configure(text=f"// {t('c_' + self.pending['scheme'])}", text_color=pal["muted"],
                                 fg_color=pal["panel"])
         for name, b in self._chips.items():
-            chosen, own = name == self.pending["scheme"], brand.scheme_display(name)
+            chosen, own = name == self.pending["scheme"], brand.scheme_display(name, mode)
             b.configure(text=("▌ " if chosen else "  ") + t(f"c_{name}"), fg_color=own["tint"],
-                        hover_color=own["hover"], text_color=own["accent"],
+                        hover_color=own["hover"], text_color=colors.readable(own["accent"], own["tint"]),
                         border_color=own["accent"] if chosen else own["dim"], border_width=2 if chosen else 1)
 
     def _motion(self, card):
@@ -356,7 +356,8 @@ class SettingsView(ctk.CTkFrame):
     def _keyboard(self, card):
         grid = ctk.CTkFrame(card, fg_color="transparent")
         grid.pack(fill="x", padx=tokens.SPACE_L, pady=(0, tokens.SPACE_M))
+        keep = max(font().measure(combo) for combo, _ in keys.listing()) + tokens.SPACE_XL + 12
         for i, (combo, text_key) in enumerate(keys.listing()):
             label(grid, combo, color=C.accent, anchor="w").grid(row=i, column=0, sticky="nw", pady=1)
-            label(grid, t(text_key), muted=True, anchor="w", justify="left", wraplength=480).grid(
+            auto_wrap(label(grid, t(text_key), muted=True, anchor="w"), keep).grid(
                 row=i, column=1, sticky="w", padx=(tokens.SPACE_XL, 0), pady=1)

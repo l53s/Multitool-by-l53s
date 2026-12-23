@@ -161,6 +161,7 @@ class BrandApp(UiJobs, ctk.CTk):
         gc.disable()
         self.anim = Animator(self)
         self.anim.speed = self.tool_settings["motion"]
+        self._notifier = winapi.Notifier(self.ICON)
         self.jobs_running = []             # widgets._Busy of every running job, newest last
         self._update_running = False
         self._overlay = None
@@ -286,6 +287,7 @@ class BrandApp(UiJobs, ctk.CTk):
         """Closing the window (also before an update or a restart as admin)."""
         self._remember_window()
         self.tool_settings.save()
+        self._notifier.close()
         self._ui_cancel()
         super().destroy()
 
@@ -706,7 +708,7 @@ class BrandApp(UiJobs, ctk.CTk):
         before, first = self.current, self.current is None
         if remember and not first:
             self._history = (self._history + [before])[-20:]
-        token = self._switch.request()
+        token = self._switch.request(name)
         # what was clicked answers at once; the accent bar follows together with the page
         self.current, self._bar_hold = name, not first
         self._mark_view()
@@ -726,7 +728,7 @@ class BrandApp(UiJobs, ctk.CTk):
                 raise
             view.place(x=0, y=0, relwidth=1, relheight=1)
             view.lift()
-            for w in self._switch.commit(view):
+            for w in map(self._view, self._switch.commit(token)):
                 if w is self._live:
                     self._live = None
                     getattr(w, "on_hidden", lambda: None)()
@@ -764,9 +766,12 @@ class BrandApp(UiJobs, ctk.CTk):
             self.veil.drop()
             enter()
 
+    def _placed(self, view):
+        return any(self._view(name) is view for name in self._switch.placed)
+
     def entering(self, view):
         """True while a view is placed, but its transition isn't finished yet."""
-        return view in self._switch.placed and view is not self._live
+        return view is not self._live and self._placed(view)
 
     def _mark_view(self):
         """Show in the sidebar which view is chosen."""
@@ -816,10 +821,10 @@ class BrandApp(UiJobs, ctk.CTk):
             return self._prebuild_soon(30)
 
         def laid_out():
-            if view.winfo_exists() and view not in self._switch.placed:
+            if view.winfo_exists() and not self._placed(view):
                 view.place_forget()
             self._prebuild_soon(30)
-        if view in self._switch.placed:
+        if self._placed(view):
             return self._prebuild_soon(30)
         view.place(x=0, y=0, relwidth=1, relheight=1)
         view.lower()
@@ -951,9 +956,7 @@ class BrandApp(UiJobs, ctk.CTk):
         """Tell the user something important, also while another program is in front."""
         self.toast(f"{title}: {text}", "warn" if warning else "info", 8000)
         if self.focus_displayof() is None:
-            remove = winapi.notify(int(self.wm_frame(), 16), f"l53s // {title}", text, self.ICON, warning)
-            if remove:
-                self.after(12000, remove)
+            self._notifier.show(int(self.wm_frame(), 16), f"l53s // {title}", text, warning)
 
     # ── what's-new view (bell): the changes of every version, the current one open ──
     def _render_whatsnew(self, parent):
@@ -1123,6 +1126,8 @@ class BrandApp(UiJobs, ctk.CTk):
         self._run_update_async(status)
 
     def _uninstall(self):
+        if self.tool_settings.locked:
+            return                         # already at it
         msg = t("uninstall_q")
         info = self.uninstall_info() if hasattr(self, "uninstall_info") else None
         if info:
@@ -1135,7 +1140,7 @@ class BrandApp(UiJobs, ctk.CTk):
                 msg = t("uninstall_path_q", what)
         if ask(self, t("uninstall"), msg, (("uninstall", "primary"), ("cancel", "ghost")), danger=True) == "uninstall":
             self.tool_settings.locked = True       # nothing may bring the deleted file back
-            self.uninstall_app()
+            self.uninstall_app()                   # unlocks them if it can't go through with it
 
     def reset_settings(self):
         if ask(self, t("reset"), t("reset_q"), (("reset", "primary"), ("cancel", "ghost"))) != "reset":
