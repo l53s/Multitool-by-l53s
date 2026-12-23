@@ -146,7 +146,8 @@ class Surface:
         self.text = getattr(widget, "_textbox", widget if widget.winfo_class() == "Text" else None)
         self.canvas = None if self.text is not None else getattr(widget, "_parent_canvas", None) or getattr(widget, "canvas", None)
         self.view = self.text if self.text is not None else self.canvas
-        bar = getattr(widget, "_scrollbar", None) or getattr(widget, "scrollbar", None) or getattr(widget, "_y_scrollbar", None)
+        bar = getattr(widget, "_scrollbar", None) or getattr(widget, "scrollbar", None) or getattr(widget, "_y_scrollbar", None) \
+            or getattr(widget.master, "scrollbar", None)
         self.bar = bar if bar is not None and bar.winfo_ismapped() else None
 
     def scrolls(self):
@@ -494,8 +495,8 @@ class Check:
         from l53s_ui import widgets
         kinds = [widgets.ScrollFrame]
         try:
-            from l53s_ui.canvaslist import CanvasList
-            kinds.append(CanvasList)
+            from l53s_ui.canvaslist import CanvasView
+            kinds.append(CanvasView)
         except ImportError:
             pass
 

@@ -624,6 +624,12 @@ def ask(app, title, text, buttons=(("yes", "primary"), ("no", "ghost")), danger=
     return result["key"]
 
 
+def popup(parent):
+    """An empty menu in the colors of the app."""
+    return tk.Menu(parent, tearoff=0, bg=C.panel, fg=C.text, activebackground=C.tint, activeforeground=C.accent, bd=0,
+                   font=(brand.family(), tokens.FONT_HINT - 1))
+
+
 def copy_text(widget, text, flash=None):
     """Put text on the clipboard and say so. flash: a label that lights up for a moment."""
     app = widget._root()
@@ -1488,8 +1494,7 @@ class Page(UiJobs, ctk.CTkFrame):
                 self._job_failed(e)
 
     def _recent_menu(self, var, anchor):
-        menu = tk.Menu(self, tearoff=0, bg=C.panel, fg=C.text, activebackground=C.tint, activeforeground=C.accent,
-                       bd=0, font=(brand.family(), tokens.FONT_HINT - 1))
+        menu = popup(self)
         folders = self.settings["recent_folders"].get(self.key, [])
         for f in folders:
             menu.add_command(label=f, command=lambda f=f: var.set(f))

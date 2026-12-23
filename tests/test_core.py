@@ -48,7 +48,7 @@ class NoGuiNeeded(unittest.TestCase):
     def test_logic_imports_without_customtkinter(self):
         code = ("import sys; sys.modules['customtkinter'] = sys.modules['tkinter'] = None; "
                 "import core, guard, media, strings, l53s_ui.jobs, l53s_ui.storage, l53s_ui.colors, l53s_ui.motion, "
-                "l53s_ui.tokens, l53s_ui.errors, l53s_ui.keys, l53s_ui.winapi, l53s_ui.i18n")
+                "l53s_ui.tokens, l53s_ui.rows, l53s_ui.errors, l53s_ui.keys, l53s_ui.winapi, l53s_ui.i18n")
         r = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
 
@@ -1028,7 +1028,7 @@ class StringsIntegrity(unittest.TestCase):
             self.assertFalse(used - have, f"unknown text keys in {path}")
 
     SOURCES = ["main.py", "media.py", "pages.py", "guard.py", "guard_pages.py", "l53s_ui/shell.py", "l53s_ui/widgets.py",
-               "l53s_ui/settings_view.py", "l53s_ui/textview.py", "l53s_ui/errors.py", "l53s_ui/keys.py"]
+               "l53s_ui/settings_view.py", "l53s_ui/textview.py", "l53s_ui/canvaslist.py", "l53s_ui/errors.py", "l53s_ui/keys.py"]
     # these are put together from a prefix and a value
     DYNAMIC = re.compile(r"(cat|d|sc|v|c|cl|density|motion|notify|clock|age|cam|tw|tc_r)_")
 

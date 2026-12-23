@@ -13,7 +13,8 @@ from .brand import C
 from .i18n import t
 from .settings_view import SettingsView
 from .storage import ToolSettings
-from .widgets import (Animator, ScrollFrame, UiJobs, Veil, ask, auto_wrap, button, font, label, page_title, toast, tooltip,
+from .textview import TextView
+from .widgets import (Animator, ScrollFrame, UiJobs, Veil, ask, button, font, label, page_title, toast, tooltip,
                       paint_now, painting, when_settled)
 
 HERE = Path(__file__).parent
@@ -967,52 +968,44 @@ class BrandApp(UiJobs, ctk.CTk):
         head.pack(fill="x", pady=(0, 14))
         label(head, f"> {t('whatsnew').upper()}", color=C.accent, size=22, bold=True).pack(anchor="w")
         label(head, f"// {t('wn_sub2')}", muted=True, size=12).pack(anchor="w", pady=(2, 0))
-        box = ScrollFrame(container, fg_color="transparent")
+        box = self._wn = TextView(container)
         box.pack(fill="both", expand=True)
         versions = [("v1.5", "cl_v15"), ("v1.4", "cl_v14"), ("v1.3", "cl_v13"),
                     ("v1.2", "cl_v12"), ("v1.1", "cl_v11"), ("v1.0", "cl_v10")]
         if not hasattr(self, "_wn_open"):
             self._wn_open = {"v" + self.VERSION}      # only current version expanded by default
-        self._wn_sections = {}
+        box.tag("part", size=14, bold=True, above=8, below=3, indent=18)
+        box.tag("dot", color=C.accent, size=12, bold=True, above=2, below=2, indent=18, hanging=20)
+        box.tag("item", color=C.muted, above=2, below=2, indent=18, hanging=20)
+        box.tag("gap", size=4)
         for ver, key in versions:
-            cur = (ver == "v" + self.VERSION)
-            sec = ctk.CTkFrame(box, fg_color=C.panel, corner_radius=4, border_width=1, border_color=C.line)
-            sec.pack(fill="x", pady=(0, 8))
-            hdr = ctk.CTkButton(sec, text="", anchor="w", height=42, corner_radius=0, border_width=0,
-                                fg_color="transparent", hover_color=C.tint,
-                                text_color=C.accent if cur else C.text, font=font(15, "bold"),
-                                command=lambda v=ver: self._wn_toggle(v))
-            hdr.pack(fill="x")
-            body = ctk.CTkFrame(sec, fg_color="transparent")
-            for ln in t(key).split("\n"):
-                if not ln.strip():
-                    continue
-                row = ctk.CTkFrame(body, fg_color="transparent")
-                row.pack(fill="x", padx=18, pady=3)
+            cur = ver == "v" + self.VERSION
+            box.tag("head " + ver, color=C.accent if cur else C.text, size=15, bold=True, above=11, below=11, indent=12,
+                    background=C.panel, command=lambda v=ver: self._wn_toggle(v))
+            box.write("▸", "head " + ver, "sign " + ver)
+            box.write(f"  {ver}" + (f"  ({t('wn_current')})" if cur else "") + "\n", "head " + ver)
+            body = "body " + ver
+            for ln in filter(str.strip, t(key).split("\n")):
                 if ln.lstrip().startswith("-"):
-                    label(row, "▸", color=C.accent, size=12, bold=True).pack(side="left", anchor="n", padx=(0, 8))
-                    auto_wrap(label(row, ln.lstrip()[1:].strip(), color=C.muted, anchor="w"), 40).pack(side="left", anchor="w")
+                    box.write("▸\t", "dot", body)
+                    box.write(ln.lstrip()[1:].strip() + "\n", "item", body)
                 else:
-                    auto_wrap(label(row, ln.strip(), size=14, bold=True, anchor="w"), 8).pack(side="left", anchor="w")
-            self._wn_sections[ver] = (hdr, body, cur)
+                    box.write(ln.strip() + "\n", "part", body)
+            box.write("\n", "gap")
             self._wn_set(ver)
+        box.done()
         return container
 
     def _wn_set(self, ver):
-        hdr, body, cur = self._wn_sections[ver]
-        open_ = (ver in self._wn_open)
-        marker = f"  ({t('wn_current')})" if cur else ""
-        hdr.configure(text=f"  {'▾' if open_ else '▸'}  {ver}{marker}")
-        if open_:
-            body.pack(fill="x", pady=(0, 10))
-        else:
-            body.pack_forget()
+        open_, text = ver in self._wn_open, self._wn.text
+        text.tag_configure("body " + ver, elide=not open_)
+        before = text.cget("state")
+        text.configure(state="normal")
+        text.replace(f"sign {ver}.first", f"sign {ver}.last", "▾" if open_ else "▸", ("head " + ver, "sign " + ver))
+        text.configure(state=before)
 
     def _wn_toggle(self, ver):
-        if ver in self._wn_open:
-            self._wn_open.discard(ver)
-        else:
-            self._wn_open.add(ver)
+        self._wn_open ^= {ver}
         self._wn_set(ver)
 
     # ── settings that need more than a stored value ──

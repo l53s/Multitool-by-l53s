@@ -10,10 +10,11 @@ import customtkinter as ctk
 import core
 import media
 from core import human
-from l53s_ui import Page, Meter, ScrollFrame, button, i18n, label, section, font, t
+from l53s_ui import Page, button, i18n, label, section, font, t
 from l53s_ui import brand, motion, tokens, widgets
 from l53s_ui.brand import C
-from l53s_ui.widgets import animator, auto_wrap, copyable, smooth_set, tooltip
+from l53s_ui.canvaslist import CanvasList, CardCanvas
+from l53s_ui.widgets import animator, copyable, smooth_set, tooltip
 from guard_pages import (CameraPage, ConnectionsPage, DriversPage, FolderSizePage, KillSwitchPage, RamPage,
                          SandboxPage, WifiPage, restart_as_admin)
 
@@ -24,50 +25,14 @@ class SystemPage(Page):
 
     def build(self):
         info = core.system_info()
-        scroll = ScrollFrame(self, fg_color="transparent", corner_radius=0)
-        scroll.pack(fill="both", expand=True)
-        p = self._card(scroll, t("host"))
-        grid = ctk.CTkFrame(p, fg_color="transparent")
-        grid.pack(fill="x", padx=tokens.SPACE_L, pady=(0, 10))
-        rows = [("computer", t("computer"), info["node"]),
-                ("system",   t("cat_system"), info["os"]),
-                ("cpu",      "cpu",          "…"),
-                ("gpu",      "gpu",          "…"),
-                ("driver",   t("driver"),    "…"),
-                ("uptime",   t("uptime"),    "")]
-        self.vals = {}
-        for i, (code, lab, v) in enumerate(rows):
-            label(grid, f"{lab.lower():<10}", muted=True).grid(row=i, column=0, sticky="nw", pady=2)
-            val = auto_wrap(label(grid, v, anchor="w"), 130)
-            val.grid(row=i, column=1, sticky="w", padx=(tokens.SPACE_M, 0), pady=2)
-            self.vals[code] = val
-        self.uptime = self.vals["uptime"]
-        # we can't reliably know the newest driver offline → point to the vendor app
-        self.note_line(p, "// " + t("drv_check"), (0, 10))
-
-        # live usage: CPU load + RAM
-        p = self._card(scroll, t("usage"))
-        self.cpuload = Meter(p, "cpu")
-        self.cpuload.pack(fill="x", padx=tokens.SPACE_L, pady=(0, tokens.SPACE_S))
-        self.ram = Meter(p, "mem")
-        self.ram.pack(fill="x", padx=tokens.SPACE_L, pady=(0, tokens.SPACE_L))
-
-        p = self._card(scroll, t("drives"))
-        self.drive_box = ctk.CTkFrame(p, fg_color="transparent")
-        self.drive_box.pack(fill="x", padx=tokens.SPACE_L, pady=(0, tokens.SPACE_XS))
-        self.drive_note = label(self.drive_box, "…", muted=True)
-        self.drive_note.pack(anchor="w", pady=(0, 10))
-        self.drives = {}
-
-        # temperatures (best-effort). The last card: they take a moment, and nothing below
-        # has to make room when they arrive
-        p = self._card(scroll, t("temps"))
-        self.temp_box = ctk.CTkFrame(p, fg_color="transparent")
-        self.temp_box.pack(fill="x", padx=tokens.SPACE_L, pady=(0, tokens.SPACE_XS))
-        self.temps = {}                 # sensor -> (name label, value label)
-        self.temp_wait = label(self.temp_box, "…", muted=True)
-        self.temp_wait.grid(row=0, column=0, sticky="w")
-        self.note_line(p, "// " + t("temps_note"), (0, 12))
+        self.view = CardCanvas(self)
+        self.view.pack(fill="both", expand=True)
+        self.initial_focus = self.view.canvas
+        self.drives, self.temps = (), ()       # what there is; the values are in self.view
+        for key, value in (("computer", info["node"]), ("system", info["os"]), ("cpu", "…"), ("gpu", "…"), ("driver", "…"),
+                           ("no_drives", "…"), ("no_temps", "…")):
+            self.view.fact(key, value, C.muted if key.startswith("no_") else None)
+        self._cards()
 
         # Live updates, each on its own cadence: CPU load every 1.5 s, RAM/uptime every 2 s,
         # drives every 5 s and temperatures every 20 s (both in a thread). They only run
@@ -78,6 +43,19 @@ class SystemPage(Page):
         self._sensors_at = None
         self._late = []                 # results that came while the page was fading in
         self._prepare()
+
+    def _cards(self):
+        """What the page consists of; it is only laid out again if that has changed."""
+        self.view.set([
+            # we can't reliably know the newest driver offline → point to the vendor app
+            (t("host"), [("fact", key, name) for key, name in (
+                ("computer", t("computer").lower()), ("system", t("cat_system").lower()), ("cpu", "cpu"), ("gpu", "gpu"),
+                ("driver", t("driver").lower()), ("uptime", t("uptime").lower()))], "// " + t("drv_check")),
+            (t("usage"), [("bar", "load", "cpu"), ("bar", "ram", "mem")], None),
+            (t("drives"), [("bar", "drive " + d, d) for d in self.drives] or [("fact", "no_drives", "")], None),
+            # the last card: temperatures take a moment, and nothing below has to make room
+            (t("temps"), [("fact", key, name) for key, name in self.temps] or [("fact", "no_temps", "")],
+             "// " + t("temps_note"))])
 
     def _prepare(self):
         """Fill the page before it is shown for the first time (the app builds it in the
@@ -96,11 +74,6 @@ class SystemPage(Page):
             self._late.append((func, args))
         else:
             func(*args)
-
-    def _card(self, parent, title):
-        p = self.panel(parent)
-        section(p, title).pack(anchor="w", padx=tokens.SPACE_L, pady=(tokens.SPACE_M, 6))
-        return p
 
     def on_shown(self):
         self._runs += 1
@@ -133,27 +106,27 @@ class SystemPage(Page):
             self._timers[name] = self.later(ms, func, run, *args)
 
     def _fill_hw(self, hw):
-        self.vals["cpu"].configure(text=hw.get("cpu") or "?")
+        self.view.fact("cpu", hw.get("cpu") or "?")
         gpus = hw.get("gpus") or []
-        self.vals["gpu"].configure(text="\n".join(g["name"] for g in gpus if g["name"]) or "?")
+        self.view.fact("gpu", "\n".join(g["name"] for g in gpus if g["name"]) or "?")
         lines = []
         for g in gpus:
             bit = " · ".join(x for x in (g["driver"], g["date"]) if x)
             if bit:
                 lines.append(bit)
-        self.vals["driver"].configure(text="\n".join(lines) or "?")
+        self.view.fact("driver", "\n".join(lines) or "?")
 
     def _cpu_tick(self, run, animate=True):
         load = core.cpu_load()             # cheap GetSystemTimes sample
         if isinstance(load, (int, float)):
-            self.cpuload.set(load, 100, f"{int(load)} %", animate)
+            self.view.bar("load", load, 100, f"{int(load)} %", animate)
         self._again("cpu", 1500, self._cpu_tick, run)
 
     def _show_ram(self, animate=True):
         try:
             used, total = core.ram()
-            self.ram.set(used, total, t("used_of", human(used), human(total)), animate)
-            self.uptime.configure(text=t("uptimef", *core.uptime()))
+            self.view.bar("ram", used, total, t("used_of", human(used), human(total)), animate)
+            self.view.fact("uptime", t("uptimef", *core.uptime()))
         except Exception:
             pass
 
@@ -167,22 +140,12 @@ class SystemPage(Page):
 
     def _fill_drives(self, found, animate=True):
         """Update the drive bars; plugged-in drives get a new one, removed ones disappear."""
-        roots = [d for d, _, _ in found]
-        if roots != list(self.drives):
-            for gone in [d for d in self.drives if d not in roots]:
-                self.drives.pop(gone).destroy()
-            for m in self.drives.values():
-                m.pack_forget()
-            self.drives = {d: self.drives.get(d) or Meter(self.drive_box, d) for d in roots}
-            for m in self.drives.values():
-                m.pack(fill="x", pady=(0, 10))
-            if roots:
-                self.drive_note.pack_forget()
-        if not roots:
-            self.drive_note.configure(text=t("no_drives"))
-            self.drive_note.pack(anchor="w", pady=(0, 10))
         for d, used, total in found:
-            self.drives[d].set(used, total, t("used_of", human(used), human(total)), animate)
+            self.view.bar("drive " + d, used, total, t("used_of", human(used), human(total)), animate and d in self.drives)
+        self.drives = tuple(d for d, _, _ in found)
+        if not found:
+            self.view.fact("no_drives", t("no_drives"), C.muted)
+        self._cards()
 
     def _load_sensors(self, run):
         self._sensors_at = time.monotonic()
@@ -194,26 +157,17 @@ class SystemPage(Page):
         return C.danger if c >= 85 else C.warn if c >= 70 else C.text
 
     def _fill_sensors(self, s):
-        """Update the values in place; rows are only added or removed with their sensor."""
-        rows = {"cpu": ("cpu", s.get("cpu_temp"))}
+        """Update the values; rows are only added or removed with their sensor."""
+        found = {"cpu": ("cpu", s.get("cpu_temp"))}
         gpus = s.get("gpus") or [{"name": "gpu", "temp": None}]
         for kind, items in (("gpu", gpus), ("disk", s.get("disks") or [])):
             for i, item in enumerate(items):
-                rows[f"{kind}{i}"] = (item["name"][:30].lower(), item.get("temp"))
-        self.temp_wait.grid_forget()
-        for key in [k for k in self.temps if k not in rows]:
-            for w in self.temps.pop(key):
-                w.destroy()
-        for i, (key, (name, c)) in enumerate(rows.items()):
-            if key not in self.temps:
-                self.temps[key] = (label(self.temp_box, "", muted=True), label(self.temp_box, "", anchor="w"))
-            lab, val = self.temps[key]
-            lab.configure(text=f"{name:<18}")
+                found[f"{kind}{i}"] = (item["name"][:30].lower(), item.get("temp"))
+        for key, (_, c) in found.items():
             known = isinstance(c, (int, float))
-            val.configure(text=f"{c:.0f} °C" if known else t("temp_na"),
-                          text_color=self._temp_color(c) if known else C.muted)
-            lab.grid(row=i, column=0, sticky="w", pady=1)
-            val.grid(row=i, column=1, sticky="w", padx=(tokens.SPACE_M, 0), pady=1)
+            self.view.fact("temp " + key, f"{c:.0f} °C" if known else t("temp_na"), self._temp_color(c) if known else C.muted)
+        self.temps = tuple(("temp " + key, name) for key, (name, _) in found.items())
+        self._cards()
 
 
 class SortPage(Page):
@@ -268,24 +222,17 @@ class SortPage(Page):
 
 
 class _Item:
-    """One file in the list of duplicates. The list on screen shows only a part of them."""
-    __slots__ = ("path", "size", "on", "box")
+    """One file in the list of duplicates."""
+    __slots__ = ("path", "size", "on", "first")
 
-    def __init__(self, path, size, on):
-        self.path, self.size, self.on, self.box = path, size, on, None
-
-    def set(self, on):
-        self.on = on
-        if self.box is not None:
-            self.box.select() if on else self.box.deselect()
+    def __init__(self, path, size, first):
+        self.path, self.size, self.first = path, size, first
+        self.on = not first                # everything but the oldest is preselected
 
 
 class DuplicatesPage(Page):
     key = "dupes"
     category = "files"
-    PAGE_SIZE = 50             # groups per "show more"
-    MAX_ROWS = 30              # files shown per group
-    SLICE_ROWS = 4             # rows drawn before the window gets a turn
 
     def build(self):
         p = self.panel()
@@ -303,14 +250,10 @@ class DuplicatesPage(Page):
         self.del_btn.pack(side="right", padx=(tokens.SPACE_M, 0))
         self.summary = label(r, "", muted=True)
         self.summary.pack(side="right")
-        self.shown = label(r, "", muted=True)
-        self.shown.pack(side="left")
-        self.list = ScrollFrame(self, border_width=1, fg_color=C.term)
+        self.list = CanvasList(self, self)
         self.list.pack(fill="both", expand=True)
-        self.groups = []           # [[_Item, …], …], all of them
-        self._drawn = self._limit = 0
-        self._job_draw = self.more_btn = None
-        self.empty_state(self.list, "e_dupes")
+        self.groups = []           # [[_Item, …], …]
+        self.clear(t("e_dupes"))
 
     def scan(self):
         folder = self.get_folder(self.folder)
@@ -332,90 +275,61 @@ class DuplicatesPage(Page):
         self._job_failed(error)
 
     def clear(self, message=""):
-        if self._job_draw:
-            self.cancel_later(self._job_draw)
-        self._job_draw = self.more_btn = None
-        for w in self.list.winfo_children():
-            w.destroy()
-        self.groups, self._drawn, self._limit = [], 0, 0
-        self.shown.configure(text="")
-        if message:
-            label(self.list, message, muted=True).pack(anchor="w", padx=10, pady=6)
+        self.groups = []
+        self.list.set_items([message] if message else [])
         self.update_summary()
 
     def done(self, groups):
         self.bar.set(1)
         self.clear()
         if not groups:
-            return label(self.list, f"[+] {t('nodupes')}", color=C.accent).pack(anchor="w", padx=10, pady=6)
-        # members arrive oldest first; everything but the oldest is preselected
-        self.groups = [[_Item(p, size, i > 0) for i, (p, _mtime) in enumerate(members)] for size, members in groups]
+            return self.list.set_items([f"[+] {t('nodupes')}"])
+        # members arrive oldest first
+        self.groups = [[_Item(p, size, i == 0) for i, (p, _mtime) in enumerate(members)] for size, members in groups]
         wasted = sum(g[0].size * (len(g) - 1) for g in self.groups)
-        label(self.list, f"[+] {t('wasted', len(groups), human(wasted))}", color=C.accent,
-              bold=True).pack(anchor="w", padx=10, pady=(6, 2))
+        lines = [f"[+] {t('wasted', len(groups), human(wasted))}"]
+        for n, g in enumerate(self.groups, 1):
+            lines += [f"┌─ #{n:03d}  {human(g[0].size)}  ×{len(g)}", *g]
+        self.list.set_items(lines)
         self.update_summary()
-        self.more()
 
-    # ── drawing: a few rows at a time, so the window never freezes ──
-    def more(self):
-        if self.more_btn is not None:
-            self.more_btn.destroy()
-            self.more_btn = None
-        self._limit = min(self._limit + self.PAGE_SIZE, len(self.groups))
-        self._draw_more()
+    # ── the list: a string is a heading or a message, an _Item is a file (see CanvasList)
+    def _path_lines(self, view, item):
+        text = str(item.path) + (f"   <{t('oldest')}>" if item.first else "")
+        return view.wrap(text, view.width - view.px(76), tokens.FONT_SMALL)
 
-    def _draw_more(self):
-        self._job_draw = None
-        rows = 0
-        while self._drawn < self._limit and rows < self.SLICE_ROWS:
-            rows += self._draw_group(self._drawn)
-            self._drawn += 1
-        self.shown.configure(text=t("showing", self._drawn, len(self.groups)))
-        if self._drawn < self._limit:
-            self._job_draw = self.later(5, self._draw_more)
-        elif self._drawn < len(self.groups):
-            self.more_btn = button(self.list, t("show_more"), self.more, kind="ghost")
-            self.more_btn.pack(pady=tokens.SPACE_L)
+    def row_height(self, view, item):
+        if isinstance(item, str):
+            return view.font()[2] * len(view.wrap(item, view.width - view.px(24))) + view.px(14)
+        return view.font(tokens.FONT_SMALL)[2] * len(self._path_lines(view, item)) + view.px(8)
 
-    def _draw_group(self, n):
-        items = self.groups[n]
-        label(self.list, f"┌─ #{n + 1:03d}  {human(items[0].size)}  ×{len(items)}",
-              color=C.accent).pack(anchor="w", padx=10, pady=(tokens.SPACE_M, 2))
-        box = ctk.CTkFrame(self.list, fg_color="transparent")
-        box.pack(fill="x", padx=(26, 10))
-        box.grid_columnconfigure(1, weight=1)
-        paths = []
-        small = widgets.raw_font(self, tokens.FONT_SMALL)
-        for i, item in enumerate(items[:self.MAX_ROWS]):
-            item.box = ctk.CTkCheckBox(box, text="", width=24, command=lambda it=item: self._toggled(it),
-                                       checkbox_width=18, checkbox_height=18)
-            item.box.grid(row=i, column=0, pady=2, sticky="nw")
-            if item.on:
-                item.box.select()
-            text = f"{item.path}" + (f"   <{t('oldest')}>" if i == 0 else "")
-            path = tk.Label(box, text=text, bg=C.term, fg=C.text, font=small, anchor="w", justify="left",
-                            cursor="hand2")
-            path.grid(row=i, column=1, sticky="ew", pady=2)
-            path.bind("<Button-1>", lambda e, it=item, w=path: self._copy(it, w))
-            paths.append(path)
-        if len(items) > self.MAX_ROWS:
-            label(box, t("group_more", len(items) - self.MAX_ROWS), muted=True).grid(
-                row=self.MAX_ROWS, column=1, sticky="w")
+    def draw_row(self, row, item):
+        view, px = row.view, row.view.px
+        if isinstance(item, str):
+            strong = item.startswith(("[+]", "┌"))
+            return row.text(px(12), px(10), view.wrap(item, view.width - px(24)), C.accent if strong else C.muted,
+                            bold=item.startswith("[+]"))
+        box = row.action(lambda: self._toggle(item))
+        # wider than the sign, so it is easy to hit
+        row.box(px(20), 0, px(54), px(24), C.term, "", box)
+        row.text(px(37), px(3) + view.font(tokens.FONT_SMALL)[2] / 2, "☑" if item.on else "☐", C.accent if item.on else C.muted,
+                 18, part=box, hover=C.text, anchor="center")
+        row.text(px(60), px(3), self._path_lines(view, item), C.text, tokens.FONT_SMALL,
+                 part=row.action(lambda: widgets.copy_text(self, str(item.path))), hover=C.accent)
 
-        def fit(e):
-            for w in paths:
-                w.configure(wraplength=max(100, e.width - 60))
-        tk.Misc.bind(box, "<Configure>", fit, add="+")
-        return len(paths)
+    def row_selectable(self, item):
+        return not isinstance(item, str)
 
-    def _copy(self, item, w):
-        widgets.copy_text(self, str(item.path))
-        w.configure(fg=C.accent)
-        w.after(300, lambda: w.winfo_exists() and w.configure(fg=C.text))
+    def row_key(self, item, what):
+        if what == "space":
+            self._toggle(item)
+        elif what == "enter" and not isinstance(item, str):
+            widgets.copy_text(self, str(item.path))
 
-    # ── selection: always on the data, so files that aren't drawn yet count as well ──
-    def _toggled(self, item):
-        item.on = bool(item.box.get())
+    # ── selection ──
+    def _toggle(self, item):
+        item.on = not item.on
+        self.list.redraw(item)
         self.update_summary()
 
     def selected(self):
@@ -427,14 +341,16 @@ class DuplicatesPage(Page):
 
     def select_dupes(self):
         for g in self.groups:
-            for i, it in enumerate(g):
-                it.set(i > 0)
+            for it in g:
+                it.on = not it.first
+        self.list.redraw()
         self.update_summary()
 
     def select_none(self):
         for g in self.groups:
             for it in g:
-                it.set(False)
+                it.on = False
+        self.list.redraw()
         self.update_summary()
 
     def delete(self):
@@ -856,7 +772,6 @@ class NotesPage(Page):
         self.notes = core.load_notes()
         self.editing = None
         self._exists = {}          # path -> bool, filled off-thread so the search never blocks
-        self._rows = {}            # id(note) -> (note, copy of its content, row frame, path label)
         self._search_job = None
         p = self.panel()
         section(p, t("new")).pack(anchor="w", padx=tokens.SPACE_L, pady=(tokens.SPACE_M, 0))
@@ -887,9 +802,9 @@ class NotesPage(Page):
         self.search.bind("<KeyRelease>", lambda e: self._search_changed())
         self.initial_focus = self.search
 
-        self.list = ScrollFrame(self, border_width=1, fg_color=C.term)
+        self.list = CanvasList(self, self)
         self.list.pack(fill="both", expand=True)
-        self.nothing = label(self.list, f"[*] {t('n_empty')}", muted=True)
+        self._shown_for = None             # the search the list shows
         self.render()
         self._recheck_paths()
 
@@ -913,9 +828,9 @@ class NotesPage(Page):
             return cache
 
         def done(cache):
-            self._exists = cache
-            for note, _, _, path_label in self._rows.values():
-                self._show_path(note, path_label)
+            changed, self._exists = cache != self._exists, cache
+            if changed:                    # a missing path needs more room
+                self.list.set_items(self.list.items, keep=True)
         self.bg(work, done, failed=lambda e: None)
 
     def pick_folder(self):
@@ -989,51 +904,63 @@ class NotesPage(Page):
             return self.toast(t("n_gone", n["path"]), "warn", 5000)
         core.open_in_explorer(n["path"])
 
-    # ── the list: one row per note, made once; searching only packs and unpacks them ──
+    # ── the list: a string is a message, a dict is a note (see CanvasList)
     def render(self):
-        known = {id(n) for n in self.notes}
-        for key in [k for k in self._rows if k not in known]:
-            self._rows.pop(key)[2].destroy()
         query = self.search.get().strip().lower()
         shown = [n for n in self.notes if query in (n["name"] + n["path"] + (n.get("note") or "")).lower()]
         self.count.configure(text=t("n_count", len(shown)))
-        self.nothing.pack_forget()
-        if not self.notes:
-            self.nothing.pack(anchor="w", padx=10, pady=8)
-        for _, _, row, _ in self._rows.values():
-            row.pack_forget()
-        for n in shown:
-            self._row_of(n).pack(fill="x", padx=6, pady=4)
+        keep, self._shown_for = query == self._shown_for, query
+        self.list.set_items(shown if self.notes else [f"[*] {t('n_empty')}"], keep)
 
-    def _row_of(self, n):
-        old = self._rows.get(id(n))
-        if old and old[1] == n:
-            return old[2]
-        if old:
-            old[2].destroy()
-        item = ctk.CTkFrame(self.list, border_width=1, fg_color=C.panel2)
-        buttons = ctk.CTkFrame(item, fg_color="transparent")
-        buttons.pack(side="right", padx=10, pady=8)
-        button(buttons, t("open"), lambda: self.open(n), height=tokens.H_SMALL).pack(side="left")
-        button(buttons, t("edit"), lambda: self.edit(n), kind="ghost", height=tokens.H_SMALL).pack(side="left", padx=6)
-        button(buttons, "x", lambda: self.delete(n), kind="danger", width=44, height=tokens.H_SMALL).pack(side="left")
-        info = ctk.CTkFrame(item, fg_color="transparent")
-        info.pack(side="left", fill="x", expand=True, padx=tokens.SPACE_M, pady=8)
-        label(info, f"▸ {n['name']}", color=C.accent, bold=True, size=14, anchor="w").pack(anchor="w")
-        path = auto_wrap(label(info, "", size=tokens.FONT_SMALL, anchor="w"), 8)
-        path.pack(anchor="w")
-        self._show_path(n, path)
+    def _lines(self, view, n):
+        """[(lines, color)] below the name."""
+        exists = self._exists.get(n["path"], True)     # from the cached check, never blocks here
+        room = view.width - view.px(24) - self._buttons_width(view) - view.px(tokens.SPACE_L)
+        out = [(view.wrap(n["path"] if exists else f"[-] {t('n_missing')}:  {n['path']}", room, tokens.FONT_SMALL),
+                C.muted if exists else C.danger)]
         if n.get("note"):
-            auto_wrap(label(info, f"// {n['note']}", size=tokens.FONT_SMALL, anchor="w"), 8).pack(anchor="w")
-        for w in (item, info, *info.winfo_children()):
-            w.bind("<Double-Button-1>", lambda e: self.open(n))
-        self._rows[id(n)] = (n, dict(n), item, path)
-        return item
+            out.append((view.wrap(f"// {n['note']}", room, tokens.FONT_SMALL), C.text))
+        return out
 
-    def _show_path(self, n, lab):
-        exists = self._exists.get(n["path"], True)   # from the cached check, never blocks here
-        lab.configure(text=n["path"] if exists else f"[-] {t('n_missing')}:  {n['path']}",
-                      text_color=C.muted if exists else C.danger)
+    def _buttons_width(self, view):
+        char = view.font(tokens.FONT_BODY, True)[1]
+        return round(char * (len(t("open")) + len(t("edit")) + 1 + 12)) + 3 * view.px(24) + 2 * view.px(6) + view.px(16)
+
+    def row_height(self, view, item):
+        if isinstance(item, str):
+            return view.font()[2] + view.px(18)
+        text = view.font(14, True)[2] + sum(view.font(tokens.FONT_SMALL)[2] * len(lines) + view.px(3) for lines, _ in self._lines(view, item))
+        return max(text, view.px(tokens.H_SMALL)) + view.px(24) + view.px(8)       # inside and between the frames
+
+    def draw_row(self, row, n):
+        view, px = row.view, row.view.px
+        if isinstance(n, str):
+            return row.text(px(12), px(10), n, C.muted)
+        height, right = self.row_height(view, n) - px(8), view.width - px(7)
+        row.box(px(6), px(4), right, px(4) + height, C.panel2, C.line)
+        x, y = right - px(10), px(4) + px(12)
+        for text, func, kind in (("x", self.delete, "danger"), (t("edit"), self.edit, "ghost"), (t("open"), self.open, "primary")):
+            x = row.button(x, y, text, lambda f=func: f(n), kind) - px(6)
+        y += row.text(px(18), y, f"▸ {n['name']}", C.accent, 14, True)
+        for lines, color in self._lines(view, n):
+            y += px(3)
+            y += row.text(px(18), y, lines, color, tokens.FONT_SMALL)
+
+    def row_selectable(self, item):
+        return not isinstance(item, str)
+
+    def row_key(self, item, what):
+        if what != "space" and not isinstance(item, str):
+            self.open(item)
+
+    def row_menu(self, item, event):
+        menu = widgets.popup(self)
+        for text, func in ((t("open"), self.open), (t("edit"), self.edit), (t("n_delete"), self.delete)):
+            menu.add_command(label=text, command=lambda f=func: f(item))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
 
 
 class DownloadPage(Page):
