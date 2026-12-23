@@ -4,7 +4,7 @@ from pathlib import Path
 
 import core
 import strings  # noqa: F401  (registers the texts)
-from l53s_ui import BrandApp
+from l53s_ui import BrandApp, t
 from pages import PAGES
 
 
@@ -14,11 +14,12 @@ class Multitool(BrandApp):
     ICON = str(Path(__file__).parent / "icon.ico")
     WEBSITE = "https://github.com/l53s/Multitool-by-l53s"
     PAGES = PAGES
+    MIGRATE_SETTINGS = True      # before 1.4 favorites and shortcuts were in the shared settings.json
 
     def status_items(self):
         try:
             used, total = core.ram()
-            return [f"RAM {used / total * 100:.0f}%", f"CPU {os.cpu_count()} threads"]
+            return [f"RAM {used / total * 100:.0f}%", t("cpu_threads", os.cpu_count())]
         except Exception:
             return []
 

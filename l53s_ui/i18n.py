@@ -1,7 +1,5 @@
-"""Shared language handling. Tools add their own texts with register()."""
-import os
-
-from .storage import data_file, ensure_dir
+"""Shared language handling (GUI-free). Tools add their own texts with register()."""
+from .storage import atomic_write, data_file
 
 LANGS = ["en", "de", "es", "fr"]
 NAMES = ["English", "Deutsch", "Español", "Français"]
@@ -20,20 +18,19 @@ def load():
         code = FILE.read_text(encoding="utf-8").strip()
         if code in LANGS:
             current = LANGS.index(code)
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         pass
 
 
 def set_lang(index):
+    """Switch the language. Returns False if the choice could not be saved."""
     global current
     current = index
     try:
-        ensure_dir()
-        tmp = FILE.with_name(FILE.name + ".tmp")
-        tmp.write_text(LANGS[index], encoding="utf-8")
-        os.replace(tmp, FILE)
+        atomic_write(FILE, LANGS[index])
+        return True
     except OSError:
-        pass
+        return False
 
 
 def t(key, *args):
@@ -55,6 +52,11 @@ register({
     "error":    ("Error: {}", "Fehler: {}", "Error: {}", "Erreur : {}"),
     "confirm":  ("Confirm", "Bestätigen", "Confirmar", "Confirmer"),
     "working":  ("working …", "arbeite …", "trabajando …", "en cours …"),
+    "save_fail": ("Could not save. Check that the folder %APPDATA%\\l53s is writable and the disk isn't full.",
+                  "Speichern fehlgeschlagen. Prüfe, ob der Ordner %APPDATA%\\l53s beschreibbar und die Festplatte nicht voll ist.",
+                  "No se pudo guardar. Comprueba que la carpeta %APPDATA%\\l53s permita escribir y que el disco no esté lleno.",
+                  "Enregistrement impossible. Vérifie que le dossier %APPDATA%\\l53s est accessible en écriture et que le disque n'est pas plein."),
+    "modules_n": ("{} modules", "{} Module", "{} módulos", "{} modules"),
     "c_purple":  ("Purple", "Lila", "Morado", "Violet"),
     "c_blue":    ("Blue", "Blau", "Azul", "Bleu"),
     "c_cyan":    ("Cyan", "Türkis", "Cian", "Cyan"),

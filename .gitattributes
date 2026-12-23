@@ -1,0 +1,2 @@
+# cmd.exe can miss goto/call labels in files with LF line endings
+*.bat text eol=crlf

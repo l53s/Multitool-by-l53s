@@ -173,10 +173,12 @@ For the Media module you also need `ffmpeg` on your PATH (or next to the script)
 | ✅ **Verified updates** | The one-click update downloads the new `.exe` and checks its **SHA256** against the checksum published with the release. No match, no checksum → it won't install and sends you to the release page instead |
 | 🖥️ **Terminal is yours** | The in-app terminal runs only the commands **you** type; Administrator mode is off until you turn it on and confirm the Windows prompt |
 | ✋ **Asks first** | `build_exe.bat` shows exactly what it installs and downloads and waits for **Y**. Files are only moved or deleted after a confirmation |
-| ♻️ **Recycle Bin** | Duplicates go to the Recycle Bin, and you can't select every copy of a file |
+| ♻️ **Recycle Bin** | Duplicates go to the Recycle Bin, and you can't select every copy of a file. USB sticks and network drives often have no Recycle Bin — there Windows warns you before anything is deleted for good, and saying no simply cancels |
+| 🧹 **Careful cleanup** | "Empty folders" never looks into Git repositories, dot-folders or hidden/system folders, so it can't break a project |
 | 💾 **Backup** | Export your notes and settings to a `.zip` and restore them in a new version. Restore only reads the tool's own data files — manipulated archive paths are ignored |
 | ⚙️ **Optional autostart** | Off by default. Turn it on in Settings to launch with Windows; turn it back off any time |
-| 📁 **Your data** | Settings, notes, favorites and shortcuts live in `%APPDATA%\l53s\` (shared by all l53s tools). A backup zips that folder and an update keeps it untouched, so everything carries over. **Reset** in Settings restores the appearance (your favorites and shortcuts stay). **Uninstall** removes the autostart entry and the Multitool's own data, and — only when it's a built, self-contained folder or a loose exe — the program itself; it shows the exact path first and never touches your source code or other l53s tools' data |
+| 📁 **Your data** | Everything lives in `%APPDATA%\l53s\`. Look and language (`settings.json`, `language.txt`) are shared by all l53s tools; what belongs to the Multitool has its own files: `multitool_notes.json` and `multitool_settings.json` (favorites, terminal shortcuts, update check). Settings from older versions are moved over automatically. A backup zips the whole folder and an update keeps it untouched, so everything carries over. **Reset** in Settings restores only the appearance |
+| 🗑️ **Uninstall** | Removes the autostart entry, the Multitool's own data files and the program files it put there itself (`Multitool.exe`, its checksum, the help text). It lists exactly those files first. The folder is only removed if it is **empty** afterwards, so other files next to the exe are safe. Your source code, backups and the look shared with other l53s tools are never touched |
 
 ---
 

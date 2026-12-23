@@ -4,7 +4,11 @@ Shared design kit for all l53s tools: terminal style, neon color schemes, monosp
 boot screen, sidebar, status bar, settings and four languages.
 Copy the `l53s_ui` folder next to a new tool and every tool looks the same.
 Color scheme, font, size and language are stored once in `%APPDATA%\l53s\`
-and apply to all l53s tools.
+and apply to all l53s tools. What belongs to one tool only (favorites, shortcuts, update check)
+is in its own `<tool>_settings.json`, available as `app.tool_settings`.
+
+`l53s_ui.storage` (paths, `atomic_write`) and `l53s_ui.i18n` (texts) need no customtkinter, so
+logic modules can use them and stay testable without a GUI.
 
 ## A new tool in 20 lines
 
@@ -42,7 +46,8 @@ MyTool().mainloop()
 
 | Name | What it does |
 |---|---|
-| `Page` | one sidebar module; `panel()`, `row()`, `folder_row()`, `terminal()`, `bg()` for background work, `confirm()` |
+| `Page` | one sidebar module; `panel()`, `row()`, `folder_row()`, `terminal()`, `confirm()` |
+| `bg(work, done, *buttons, always=, failed=)` | runs `work()` in a thread, then the callbacks in the main thread; on `Page` and `BrandApp`. Inside `work()` use `self.post(func, …)` for progress, never `after()` |
 | `button(parent, text, cmd, kind)` | `[ TEXT ]` button, kind = `primary`, `ghost` or `danger` |
 | `label`, `section` | text and `── HEADING` labels |
 | `Terminal` | output box: `run(cmd)`, `ok()`, `info()`, `warn()`, `err()`, `out()` |
@@ -53,7 +58,7 @@ MyTool().mainloop()
 
 ## Design rules
 
-- Dark background, one accent color per scheme, no light mode.
+- Dark background by default, one accent color per scheme, optional light mode.
 - Monospace font everywhere.
 - Square corners, thin 1 px accent borders.
 - Titles: `> TITLE_IN_CAPS`, subtitles and hints: `// lower case comment`.

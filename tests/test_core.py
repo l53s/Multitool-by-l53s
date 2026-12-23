@@ -1,21 +1,52 @@
-"""Tests for the pure logic in core.py (no GUI, no network).
+"""Tests for the logic in core.py, media.py and l53s_ui.storage (no GUI, no internet).
 
-core.py has no GUI imports, so these run with a plain Python — no tkinter needed:
+None of these modules needs customtkinter, so a plain Python without tkinter is enough:
 
     python -m unittest discover -s tests
 """
 import ast
+import ctypes
+import http.server
+import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
+import threading
+import time
+import types
 import unittest
+import zipfile
 from pathlib import Path
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 import core  # noqa: E402
+import media  # noqa: E402
+from l53s_ui import storage  # noqa: E402
+
+
+class TempDirCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def patch(self, target, name, value):
+        p = mock.patch.object(target, name, value, create=True)
+        p.start()
+        self.addCleanup(p.stop)
+
+
+class NoGuiNeeded(unittest.TestCase):
+    def test_logic_imports_without_customtkinter(self):
+        code = ("import sys; sys.modules['customtkinter'] = sys.modules['tkinter'] = None; "
+                "import core, media, strings, l53s_ui.storage, l53s_ui.i18n")
+        r = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 class VersionCompare(unittest.TestCase):
@@ -29,6 +60,12 @@ class VersionCompare(unittest.TestCase):
         self.assertGreater(core._ver_tuple("1.5.1"), core._ver_tuple("1.5"))
         # the bug this guards against: a 1.4.0 release must not look newer than 1.4
         self.assertFalse(core._ver_tuple("1.4.0") > core._ver_tuple("1.4"))
+
+    def test_prerelease_suffix_is_ignored(self):
+        self.assertEqual(core._ver_tuple("v1.5-rc2"), (1, 5))
+        self.assertEqual(core._ver_tuple("1.4b1"), (1, 4))
+        self.assertEqual(core._ver_tuple("1.5-rc.2"), (1, 5))
+        self.assertEqual(core._ver_tuple(""), (0,))
 
 
 class ParseProxies(unittest.TestCase):
@@ -46,6 +83,38 @@ class ParseProxies(unittest.TestCase):
         p = core.parse_proxies("user:pass@proxy.example.com:3128")[0]
         self.assertEqual((p["host"], p["port"], p["user"], p["pass"]), ("proxy.example.com", 3128, "user", "pass"))
 
+    def test_ipv6_in_brackets(self):
+        got = core.parse_proxies("[::1]:8080 user:pass@[2001:db8::1]:3128 http://[fe80::2]:80:bob:pw")
+        self.assertEqual([(p["host"], p["port"], p["user"], p["pass"]) for p in got],
+                         [("::1", 8080, None, None), ("2001:db8::1", 3128, "user", "pass"),
+                          ("fe80::2", 80, "bob", "pw")])
+        self.assertEqual(core._proxy_addr(got[0]), "[::1]:8080")
+        self.assertEqual(core.parse_proxies("[nonsense]:80 [::1] [::1]:x"), [])
+
+    def test_user_without_password(self):
+        p = core.parse_proxies("1.2.3.4:80:bob")[0]
+        self.assertEqual((p["host"], p["port"], p["user"], p["pass"]), ("1.2.3.4", 80, "bob", ""))
+
+    def test_check_proxy_talks_to_the_proxy(self):
+        seen = []
+
+        class Proxy(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, self.headers.get("Proxy-Authorization")))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"9.8.7.6")
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Proxy)
+        self.addCleanup(srv.server_close)
+        threading.Thread(target=srv.handle_request, daemon=True).start()
+        r = core.check_proxy(core.parse_proxies(f"127.0.0.1:{srv.server_port}:bob")[0])
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["ip"], "9.8.7.6")
+        self.assertEqual(seen, [("http://api.ipify.org", "Basic Ym9iOg==")])       # "bob:"
+
 
 class LinkScanUrlOnly(unittest.TestCase):
     def test_does_not_fetch_by_default(self):
@@ -62,12 +131,34 @@ class LinkScanUrlOnly(unittest.TestCase):
         self.assertIn("http", {f["code"] for f in core.scan_link("http://google.com")["flags"]})
 
     def test_legit_domains_clean(self):
-        for u in ["outlook.live.com", "amazon.co.uk", "steamcommunity.com",
-                  "login.microsoftonline.com", "pineapple.com", "accounts.google.com"]:
+        for u in ["outlook.live.com", "amazon.co.uk", "amazon.de", "steamcommunity.com",
+                  "login.microsoftonline.com", "pineapple.com", "accounts.google.com",
+                  "fonts.googleapis.com", "thebay.com", "www.paypal.com"]:
             self.assertEqual(core.scan_link(u)["verdict"], "clean", u)
 
-    def test_phishing_still_flagged(self):
-        self.assertIn("brand", {f["code"] for f in core.scan_link("paypal-login.xyz")["flags"]})
+    def test_brand_lookalikes_flagged(self):
+        for u in ["paypal-login.xyz", "paypalsecure.com", "microsoftsupport.net", "appleid-verify.com",
+                  "login-microsoftonline.com", "paypal.com.evil.net", "pineapple-appleid.com",
+                  "paypal.s3.amazonaws.com"]:
+            d = core.scan_link(u)
+            self.assertIn("brand", {f["code"] for f in d["flags"]}, u)
+            self.assertIn(d["verdict"], ("med", "high"), u)       # never just "low risk"
+
+    def test_every_allowlist_entry_is_needed(self):
+        # outlook is the brand in the subdomain (outlook.live.com), the others are in the domain
+        for brand, domains in core._BRAND_ALLOW.items():
+            for dom in domains:
+                host = dom if brand in dom else f"{brand}.{dom}"
+                self.assertIsNone(core._brand_lookalike(host, core._registrable(host)), host)
+                without = {**core._BRAND_ALLOW, brand: domains - {dom}}
+                with mock.patch.object(core, "_BRAND_ALLOW", without):
+                    self.assertEqual(core._brand_lookalike(host, core._registrable(host)), brand, host)
+
+    def test_ip_short_hex_and_octal_forms(self):
+        for host in ["127.1", "0x7f000001", "0177.0.0.1", "0x7f.1", "1.2.3.4", "3232235777", "[::1]"]:
+            self.assertIn("ip", {f["code"] for f in core.scan_link(f"http://{host}/")["flags"]}, host)
+        for host in ["1.2.3.4.com", "0x7f.example.com", "cafe.de", "123.de", "1and1.com"]:
+            self.assertNotIn("ip", {f["code"] for f in core.scan_link(f"http://{host}/")["flags"]}, host)
 
     def test_raw_and_decimal_ip(self):
         self.assertIn("ip", {f["code"] for f in core.scan_link("http://1.2.3.4/x")["flags"]})
@@ -119,6 +210,16 @@ class EmptyFolders(unittest.TestCase):
             self.assertEqual(n, 2)
             self.assertFalse((root / "x").exists())
 
+    def test_repositories_and_dot_folders_are_left_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "proj" / ".git" / "refs" / "tags").mkdir(parents=True)
+            (root / "lib" / "node_modules" / ".cache" / "x").mkdir(parents=True)
+            (root / "really" / "empty").mkdir(parents=True)
+            self.assertEqual({p.name for p in core.empty_folders(root)}, {"really", "empty"})
+            # not even when someone picks the inside of a repository
+            self.assertEqual(core.empty_folders(root / "proj" / ".git"), [])
+
 
 class SortPlanSafety(unittest.TestCase):
     def test_skips_partial_and_system_files(self):
@@ -142,12 +243,24 @@ class SortPlanSafety(unittest.TestCase):
             target = next(t for f, t in plan if f.name == "pic.png")
             self.assertEqual(target.name, "Bilder")             # reused, not a second "Images"
 
+    def test_current_language_folder_wins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pic.png").write_text("x")
+            (root / "Images").mkdir()
+            (root / "Bilder").mkdir()
+            aliases = {"c_img": ["Images", "Bilder", "Imágenes"]}
+            for current in ("Bilder", "Images"):
+                plan = core.sort_plan(root, lambda c: current, aliases)
+                self.assertEqual([t.name for _, t in plan], [current])
+
 
 class UninstallTarget(unittest.TestCase):
     def test_source_mode_deletes_nothing(self):
         # not frozen → never touch program files
         self.assertEqual(core._program_target(), ("none", None))
-        self.assertEqual(core.uninstall_info()["kind"], "none")
+        self.assertEqual(core.uninstall_info(), {"kind": "none", "files": [], "folder": None})
+        self.assertIsNone(core._uninstall_plan())
 
     def test_frozen_loose_exe_targets_only_exe(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -188,6 +301,205 @@ class UninstallTarget(unittest.TestCase):
                 sys.executable = orig_exe
 
 
+class UninstallPlan(TempDirCase):
+    def setUp(self):
+        super().setUp()
+        self.dir = self.tmp / "100% Tools"
+        self.dir.mkdir()
+        self.exe = self.dir / "Multitool.exe"
+        for name in ("Multitool.exe", "Multitool.exe.sha256", core._MULTITOOL_MARK, "my thesis.docx"):
+            (self.dir / name).write_text("x")
+        self.patch(sys, "frozen", True)
+        self.patch(sys, "executable", str(self.exe))
+
+    def test_foreign_files_are_never_part_of_it(self):
+        plan = core._uninstall_plan()
+        self.assertEqual({f.name for f in plan["files"]},
+                         {"Multitool.exe", "Multitool.exe.sha256", core._MULTITOOL_MARK})
+        self.assertEqual(plan["folder"], self.dir)
+        bat = core._uninstall_batch(plan)
+        self.assertNotIn("thesis", bat)
+        self.assertNotIn("rmdir /s", bat.lower())
+        self.assertIn(f'rmdir "{self.dir}"'.replace("%", "%%"), bat)
+
+    def test_dialog_describes_the_plan(self):
+        info = core.uninstall_info()
+        self.assertEqual(info["files"], [str(f) for f in core._uninstall_plan()["files"]])
+        self.assertEqual(info["folder"], str(self.dir))
+
+    def test_no_rmdir_without_marker(self):
+        (self.dir / core._MULTITOOL_MARK).unlink()
+        plan = core._uninstall_plan()
+        self.assertIsNone(plan["folder"])
+        self.assertNotIn("rmdir", core._uninstall_batch(plan))
+
+
+class OwnData(TempDirCase):
+    """Settings files: broken ones don't stop the app, old ones are migrated, and
+    uninstall removes exactly what belongs to the Multitool."""
+    OLD = {"scheme": "red", "favorites": ["dupes"], "startup_update_check": False,
+           "shortcuts": [{"name": "x", "commands": ["dir"]}]}
+
+    def setUp(self):
+        super().setUp()
+        self.patch(storage, "DATA_DIR", self.tmp)
+        self.patch(core, "DATA_DIR", self.tmp)
+        self.patch(core, "NOTES_FILE", self.tmp / "multitool_notes.json")
+        self.shared = self.tmp / "settings.json"
+        self.own = self.tmp / "multitool_settings.json"
+
+    def load(self):
+        ts = storage.ToolSettings("MULTITOOL")
+        ts.load(migrate=True)
+        return ts
+
+    def test_broken_notes_are_ignored(self):
+        for text in ('{"a": 1}', '"x"', "123", "not json", '[{"name": 5, "path": "x"}]', '[{"name": "a", "path": null}, 7]'):
+            core.NOTES_FILE.write_text(text)
+            self.assertEqual(core.load_notes(), [], text)
+        core.NOTES_FILE.write_text('[{"name": "a", "path": "C:/x", "note": null}, {"name": 5, "path": "x"}]')
+        self.assertEqual(core.load_notes(), [{"name": "a", "path": "C:/x", "note": ""}])
+
+    def test_broken_settings_fall_back_to_defaults(self):
+        for text in ("[]", '"x"', "123", "{", '{"favorites": 5, "shortcuts": [1, {"name": 2}], "startup_update_check": "no"}'):
+            self.own.write_text(text)
+            self.assertEqual(dict(self.load()), storage.TOOL_DEFAULTS, text)
+            self.assertIn(type(storage.read_json_dict(self.own)), (dict, type(None)))
+
+    def test_migration_moves_the_old_keys(self):
+        self.shared.write_text(json.dumps(self.OLD))
+        ts = self.load()
+        self.assertEqual((ts["favorites"], ts["startup_update_check"], ts["shortcuts"][0]["name"]),
+                         (["dupes"], False, "x"))
+        self.assertEqual(json.loads(self.shared.read_text()), {"scheme": "red"})
+        self.assertEqual(self.load(), ts)                   # and they are really stored
+
+    def test_migration_keeps_the_old_keys_if_saving_fails(self):
+        self.shared.write_text(json.dumps(self.OLD))
+        with mock.patch.object(storage, "atomic_write", side_effect=OSError):
+            self.assertEqual(self.load()["favorites"], ["dupes"])
+        self.assertEqual(json.loads(self.shared.read_text()), self.OLD)
+
+    def test_failed_save_is_reported_and_leaves_the_old_file(self):
+        ts = self.load()
+        self.assertTrue(ts.save())
+        before = self.own.read_text()
+        with mock.patch.object(storage.os, "replace", side_effect=PermissionError):
+            self.assertFalse(ts.save())
+        self.assertEqual(self.own.read_text(), before)
+        self.assertEqual([f.name for f in self.tmp.iterdir()], [self.own.name])      # no .tmp left
+
+    def test_restoring_an_old_backup_brings_its_favorites_back(self):
+        z = self.tmp / "old.zip"
+        with zipfile.ZipFile(z, "w") as f:
+            f.writestr(core._MANIFEST, "{}")
+            f.writestr("settings.json", json.dumps(self.OLD))
+        ts = self.load()
+        ts["favorites"] = ["sort"]
+        ts.save()
+        core.restore_backup(z)
+        self.assertEqual(self.load()["favorites"], ["dupes"])
+
+    def test_uninstall_removes_own_data_only(self):
+        self.shared.write_text(json.dumps(self.OLD))
+        for name in ("multitool_notes.json", "multitool_settings.json", "language.txt", "l53s-multitool-backup-1.zip"):
+            (self.tmp / name).write_text("x")
+        core.uninstall()
+        self.assertEqual({f.name for f in self.tmp.iterdir()},
+                         {"settings.json", "language.txt", "l53s-multitool-backup-1.zip"})
+        self.assertEqual(json.loads(self.shared.read_text()), {"scheme": "red"})
+
+
+class RecycleBin(TempDirCase):
+    def recycle(self, code, aborted=0, delete=0):
+        files = [self.tmp / f"{i}.txt" for i in range(3)]
+        for f in files:
+            f.write_text("x")
+
+        def fake(op):
+            op._obj.fAnyOperationsAborted = aborted
+            for f in files[:delete]:
+                f.unlink()
+            return code
+        shell32 = types.SimpleNamespace(SHFileOperationW=fake)
+        with mock.patch.object(ctypes, "windll", types.SimpleNamespace(shell32=shell32), create=True):
+            return core.to_recycle_bin(files)
+
+    def test_result(self):
+        self.assertEqual(self.recycle(0, delete=3), (3, False))
+        self.assertEqual(self.recycle(1223, delete=1), (1, True))
+        self.assertEqual(self.recycle(0, aborted=1, delete=2), (2, True))
+        with self.assertRaises(core.RecycleError) as e:
+            self.recycle(5)
+        self.assertEqual(e.exception.code, 5)
+
+
+class Drives(unittest.TestCase):
+    def test_hanging_drive_does_not_block_the_others(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        asked = []
+
+        def usage(root):
+            asked.append(root)
+            if root == "Z:\\":
+                release.wait(20)
+            if root == "E:\\":
+                raise OSError("not ready")
+            return types.SimpleNamespace(used=1, total=2)
+        with mock.patch.object(core, "_drive_letters", lambda types: ["C:\\", "E:\\", "Z:\\"]), \
+                mock.patch.object(core.shutil, "disk_usage", usage):
+            t0 = time.monotonic()
+            for _ in range(2):
+                self.assertEqual(core.drives(timeout=0.3), [("C:\\", 1, 2)])
+            self.assertLess(time.monotonic() - t0, 5)
+        self.assertEqual(asked.count("Z:\\"), 1)             # not asked again while it hangs
+
+    def test_network_drives_are_optional(self):
+        seen = []
+        with mock.patch.object(core, "_drive_letters", lambda types: seen.append(types) or []):
+            core.drives()
+            core.drives(include_network=False)
+        self.assertIn(core.DRIVE_REMOTE, seen[0])
+        self.assertNotIn(core.DRIVE_REMOTE, seen[1])
+
+
+class ShellPrompt(unittest.TestCase):
+    def sent(self, shell, command):
+        s = core.ShellSession.__new__(core.ShellSession)
+        s.shell, out = shell, []
+        s.send_raw = out.append
+        s.send(command)
+        return "".join(out)
+
+    def test_cmd_gets_one_prompt_per_block(self):
+        self.assertEqual(self.sent("cmd", "a\nb"), f"a\r\nb\r\n{core.ShellSession._CMD_PROMPT}\r\n")
+        self.assertEqual(self.sent("powershell", "a"), "a\r\n")
+
+
+class MediaOptions(TempDirCase):
+    def test_resolution_beats_codec(self):
+        used = []
+
+        class YDL:
+            def __init__(self, opts):
+                used.append(opts)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                pass
+
+            def extract_info(self, url, download):
+                return {"title": "x", "ext": "mp4"}
+        import strings  # noqa: F401  (registers the texts)
+        with mock.patch.dict(sys.modules, yt_dlp=types.SimpleNamespace(YoutubeDL=YDL)), \
+                mock.patch.object(media, "find_ffmpeg", lambda: "ffmpeg"):
+            media.download("u", "mp4", 2160, self.tmp, lambda *a: None)
+        self.assertEqual(used[0]["format_sort"][:2], ["res", "vcodec:h264"])
+
+
 class StringsIntegrity(unittest.TestCase):
     """Guard the 4-language text tables: no duplicate keys, 4 entries each, and the
     same number of {} placeholders across all four languages."""
@@ -209,6 +521,13 @@ class StringsIntegrity(unittest.TestCase):
         for path, key, _ in self._entries():
             self.assertNotIn(key, seen, f"duplicate text key '{key}' (also in {seen.get(key)})")
             seen[key] = path
+
+    def test_used_keys_exist(self):
+        have = {key for _, key, _ in self._entries()}
+        for path in ["main.py", "media.py", "pages.py", "l53s_ui/shell.py", "l53s_ui/widgets.py"]:
+            with open(os.path.join(ROOT, path), encoding="utf-8") as fh:
+                used = set(re.findall(r"""\bt\(["']([a-z0-9_]+)["'][,)]""", fh.read()))
+            self.assertFalse(used - have, f"unknown text keys in {path}")
 
     def test_four_langs_same_placeholders(self):
         for path, key, v in self._entries():

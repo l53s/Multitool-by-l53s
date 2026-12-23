@@ -1,5 +1,4 @@
-import queue
-import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox
@@ -27,7 +26,7 @@ class SystemPage(Page):
         grid = ctk.CTkFrame(p, fg_color="transparent")
         grid.pack(fill="x", padx=16, pady=(0, 10))
         rows = [("computer", t("computer"), info["node"]),
-                ("system",   t("system"),   info["os"]),
+                ("system",   t("cat_system"), info["os"]),
                 ("cpu",      "cpu",          "…"),
                 ("gpu",      "gpu",          "…"),
                 ("driver",   t("driver"),    "…"),
@@ -62,46 +61,54 @@ class SystemPage(Page):
 
         p = self.panel(scroll)
         section(p, t("drives")).pack(anchor="w", padx=16, pady=(12, 6))
+        self.drive_box = ctk.CTkFrame(p, fg_color="transparent")
+        self.drive_box.pack(fill="x", padx=16, pady=(0, 4))
+        self.drive_note = label(self.drive_box, "…", muted=True)
+        self.drive_note.pack(anchor="w", pady=(0, 10))
         self.drives = {}
-        for d, _, _ in core.drives():
-            m = Meter(p, d)
-            m.pack(fill="x", padx=16, pady=(0, 10))
-            self.drives[d] = m
-        # CPU/GPU/driver come from a slow PowerShell query → load off the UI thread,
-        # then fill in via the main-thread timer (safe, unlike after() from a thread).
-        self._hw = None
-        threading.Thread(target=self._load_hw, daemon=True).start()
-        self.later(150, self._poll_hw)
-        # live updates, each on its own cadence and all paused while the page is hidden:
-        #   CPU load every 1.5 s (cheap ctypes), RAM/uptime every 2 s, drives every 5 s
-        #   in a thread, temperatures every 20 s in a thread (PowerShell is slow).
-        self._drives_data = self._sensors = None
-        self._cpu_tick()
-        self.refresh()
-        self._refresh_drives()
-        self._refresh_sensors()
+        # CPU/GPU/driver come from a slow PowerShell query → load it off the UI thread
+        self.bg(core.hardware, self._fill_hw, failed=lambda e: self._fill_hw({}))
 
-    def _visible(self):
-        try:
-            return bool(self.winfo_ismapped())
-        except Exception:
-            return False
+        # Live updates, each on its own cadence: CPU load every 1.5 s, RAM/uptime every 2 s,
+        # drives every 5 s and temperatures every 20 s (both in a thread). They only run
+        # while the page is on screen: <Map> starts them, <Unmap> cancels every timer.
+        self._live = 0                  # number of the current run, 0 = page is hidden
+        self._runs = 0
+        self._timers = {}
+        self._sensors_at = None
+        # tk.Misc.bind: CTkFrame.bind would bind its inner canvas, which never gets these
+        tk.Misc.bind(self, "<Map>", lambda e: self._start_live(), add="+")
+        tk.Misc.bind(self, "<Unmap>", lambda e: self._stop_live(), add="+")
 
-    def _load_hw(self):
-        try:
-            self._hw = core.hardware()
-        except Exception:
-            self._hw = {"cpu": "", "gpus": [], "ram_total": 0}
-
-    def _poll_hw(self):
-        if self._hw is None:
-            self.later(150, self._poll_hw)
+    def _start_live(self):
+        if self._live:
+            return
+        self._runs += 1
+        run = self._live = self._runs
+        # the time since the last sample was spent hidden: take a new baseline and drop
+        # the value, or the first reading would be the average of that whole time
+        core.cpu_load()
+        self._again("cpu", 1000, self._cpu_tick, run)
+        self._ram_tick(run)
+        self._load_drives(run)
+        since = None if self._sensors_at is None else time.monotonic() - self._sensors_at
+        if since is None or since >= 20:
+            self._load_sensors(run)
         else:
-            self._fill_hw(self._hw)
+            self._again("sensors", int((20 - since) * 1000), self._load_sensors, run)
+
+    def _stop_live(self):
+        self._live = 0
+        for job in self._timers.values():
+            self.cancel_later(job)
+        self._timers.clear()
+
+    def _again(self, name, ms, func, run):
+        """Schedule the next func(run), unless the page was hidden since that run began."""
+        if run == self._live:
+            self._timers[name] = self.later(ms, func, run)
 
     def _fill_hw(self, hw):
-        if not self.winfo_exists():
-            return
         self.vals["cpu"].configure(text=hw.get("cpu") or "?")
         gpus = hw.get("gpus") or []
         self.vals["gpu"].configure(text="\n".join(g["name"] for g in gpus if g["name"]) or "?")
@@ -112,74 +119,54 @@ class SystemPage(Page):
                 lines.append(bit)
         self.vals["driver"].configure(text="\n".join(lines) or "?")
 
-    # ── CPU load: cheap GetSystemTimes sample on the UI thread, often ──
-    def _cpu_tick(self):
-        if not self.winfo_exists():
-            return
-        if self._visible():
-            load = core.cpu_load()
-            if isinstance(load, (int, float)):
-                self.cpuload.set(load, 100, f"{int(load)} %")
-        self.later(1500 if self._visible() else 300, self._cpu_tick)
+    def _cpu_tick(self, run):
+        load = core.cpu_load()             # cheap GetSystemTimes sample
+        if isinstance(load, (int, float)):
+            self.cpuload.set(load, 100, f"{int(load)} %")
+        self._again("cpu", 1500, self._cpu_tick, run)
 
-    # ── drives: disk_usage can block on network/removable drives → off the UI thread ──
-    def _refresh_drives(self):
-        if not self.winfo_exists():
-            return
-        if not self._visible():
-            return self.later(300, self._refresh_drives)
-        self._drives_data = None
-        threading.Thread(target=self._load_drives, daemon=True).start()
-        self.later(300, self._poll_drives)
-
-    def _load_drives(self):
+    def _ram_tick(self, run):
         try:
-            self._drives_data = core.drives()
+            used, total = core.ram()
+            self.ram.set(used, total, t("used_of", human(used), human(total)))
+            self.uptime.configure(text=t("uptimef", *core.uptime()))
         except Exception:
-            self._drives_data = []
+            pass
+        self._again("ram", 2000, self._ram_tick, run)
 
-    def _poll_drives(self):
-        if not self.winfo_exists():
-            return
-        if self._drives_data is None:
-            return self.later(300, self._poll_drives)
-        for d, used, total in self._drives_data:
-            if d in self.drives:
-                self.drives[d].set(used, total, t("used_of", human(used), human(total)))
-        self.later(5000, self._refresh_drives)
+    def _load_drives(self, run):
+        self.bg(core.drives, self._fill_drives, failed=lambda e: None,
+                always=lambda: self._again("drives", 5000, self._load_drives, run))
 
-    # ── temperatures: slow PowerShell query → every 20 s, in a thread, when visible ──
-    def _refresh_sensors(self):
-        if not self.winfo_exists():
-            return
-        if not self._visible():
-            return self.later(300, self._refresh_sensors)
-        self._sensors = None
-        threading.Thread(target=self._load_sensors, daemon=True).start()
-        self.later(300, self._poll_sensors)
+    def _fill_drives(self, found):
+        """Update the drive bars; plugged-in drives get a new one, removed ones disappear."""
+        roots = [d for d, _, _ in found]
+        if roots != list(self.drives):
+            for gone in [d for d in self.drives if d not in roots]:
+                self.drives.pop(gone).destroy()
+            for m in self.drives.values():
+                m.pack_forget()
+            self.drives = {d: self.drives.get(d) or Meter(self.drive_box, d) for d in roots}
+            for m in self.drives.values():
+                m.pack(fill="x", pady=(0, 10))
+        if roots:
+            self.drive_note.pack_forget()
+        else:
+            self.drive_note.configure(text=t("temp_na"))
+            self.drive_note.pack(anchor="w", pady=(0, 10))
+        for d, used, total in found:
+            self.drives[d].set(used, total, t("used_of", human(used), human(total)))
 
-    def _load_sensors(self):
-        try:
-            self._sensors = core.sensors()
-        except Exception:
-            self._sensors = {"cpu_temp": None, "gpus": [], "disks": []}
-
-    def _poll_sensors(self):
-        if not self.winfo_exists():
-            return
-        if self._sensors is None:
-            self.later(300, self._poll_sensors)
-            return
-        self._fill_sensors(self._sensors)
-        self.later(20000, self._refresh_sensors)
+    def _load_sensors(self, run):
+        self._sensors_at = time.monotonic()
+        self.bg(core.sensors, self._fill_sensors, failed=lambda e: self._fill_sensors({}),
+                always=lambda: self._again("sensors", 20000, self._load_sensors, run))
 
     @staticmethod
     def _temp_color(c):
         return C.danger if c >= 85 else (C.accent if c >= 70 else None)
 
     def _fill_sensors(self, s):
-        if not self.winfo_exists():
-            return
         for w in self.temp_box.winfo_children():
             w.destroy()
         rows = []
@@ -199,18 +186,6 @@ class SystemPage(Page):
             else:
                 label(self.temp_box, t("temp_na"), anchor="w", muted=True).grid(
                     row=i, column=1, sticky="w", padx=(12, 0), pady=1)
-
-    def refresh(self):
-        if not self.winfo_exists():
-            return
-        if self._visible():
-            try:
-                used, total = core.ram()
-                self.ram.set(used, total, t("used_of", human(used), human(total)))
-                self.uptime.configure(text=t("uptimef", *core.uptime()))
-            except Exception:
-                pass
-        self.later(2000 if self._visible() else 300, self.refresh)
 
 
 class SortPage(Page):
@@ -289,8 +264,6 @@ class DuplicatesPage(Page):
         self.list = ScrollFrame(self, border_width=1, fg_color=C.term)
         self.list.pack(fill="both", expand=True)
         self.groups = []
-        self._progress = 0.0
-        self._scanning = False
 
     def scan(self):
         folder = self.get_folder(self.folder)
@@ -298,24 +271,13 @@ class DuplicatesPage(Page):
             return
         self.bar.set(0)
         self.clear(f"[*] {t('working')}")
-        # the worker writes progress into a variable; the UI reads it on a timer, so
-        # we never flood the event queue with one after() call per file
-        self._progress, self._scanning = 0.0, True
-        self.later(120, self._poll_progress)
+        # throttled: a scan reports once per file, far too often to redraw the bar each time
+        self.bg(lambda: core.find_duplicates(folder, self.throttled(self.bar.set)), self.done,
+                self.btn, self.del_btn, always=lambda: self.bar.set(0), failed=self._scan_failed)
 
-        def prog(f):
-            self._progress = f
-        self.bg(lambda: core.find_duplicates(folder, prog), self.done, self.btn, self.del_btn)
-
-    def _poll_progress(self):
-        if not self.winfo_exists():
-            return
-        try:
-            self.bar.set(self._progress)
-        except Exception:
-            pass
-        if self._scanning:
-            self.later(120, self._poll_progress)
+    def _scan_failed(self, error):
+        self.clear()                       # drop the "working" line as well
+        self._job_failed(error)
 
     def clear(self, message=""):
         for w in self.list.winfo_children():
@@ -326,7 +288,6 @@ class DuplicatesPage(Page):
         self.update_summary()
 
     def done(self, groups):
-        self._scanning = False
         self.bar.set(1)
         self.clear()
         if not groups:
@@ -379,10 +340,15 @@ class DuplicatesPage(Page):
             return
         paths = [p for p, _ in sel]
 
-        def done(n):
-            messagebox.showinfo("l53s", t("deleted", n))
+        def done(res):
+            n, cancelled = res
+            messagebox.showinfo("l53s", t("del_partial" if cancelled else "deleted", n))
             self.scan()
-        self.bg(lambda: core.to_recycle_bin(paths), done, self.del_btn, self.btn)
+
+        def failed(error):
+            code = getattr(error, "code", None)
+            messagebox.showerror("l53s", t("recycle_fail", code) if code else self._error_text(error))
+        self.bg(lambda: core.to_recycle_bin(paths), done, self.del_btn, self.btn, failed=failed)
 
 
 class BiggestPage(Page):
@@ -448,7 +414,7 @@ class HashPage(Page):
                 row=i, column=1, sticky="ew", padx=(10, 0), pady=4)
             self.vars[name] = var
         label(grid, f"{t('expected'):<8}", muted=True).grid(row=3, column=0, sticky="w", pady=(14, 4))
-        self.expected = ctk.CTkEntry(grid, height=34, placeholder_text="paste hash …")
+        self.expected = ctk.CTkEntry(grid, height=34, placeholder_text=t("hash_ph"))
         self.expected.grid(row=3, column=1, sticky="ew", padx=(10, 0), pady=(14, 4))
         self.expected.bind("<KeyRelease>", lambda e: self.check())
         self.result = label(grid, " ", bold=True, size=15)
@@ -461,11 +427,16 @@ class HashPage(Page):
         for v in self.vars.values():
             v.set(t("working"))
 
+        def reset():                       # also after an error, or the fields stay "working …"
+            for v in self.vars.values():
+                v.set("")
+            self.result.configure(text=" ")
+
         def done(res):
             for name, h in res.items():
                 self.vars[name].set(h)
             self.check()
-        self.bg(lambda: core.hashes(p), done, self.btn)
+        self.bg(lambda: core.hashes(p), done, self.btn, always=reset)
 
     def check(self):
         exp = self.expected.get().strip().lower()
@@ -477,6 +448,7 @@ class HashPage(Page):
 
 class NetworkPage(Page):
     key = "network"
+    title_key = "cat_network"
     category = "network"
 
     def build(self):
@@ -691,12 +663,12 @@ class NotesPage(Page):
                     cache[n["path"]] = Path(n["path"]).exists()
                 except Exception:
                     cache[n["path"]] = False
+            return cache
+
+        def done(cache):
             self._exists = cache
-            try:
-                self.after(0, self.render)
-            except (RuntimeError, tk.TclError):
-                pass
-        threading.Thread(target=work, daemon=True).start()
+            self.render()
+        self.bg(work, done, failed=lambda e: None)
 
     def pick_folder(self):
         if chosen := filedialog.askdirectory():
@@ -821,7 +793,7 @@ class DownloadPage(Page):
         self.cookies.pack(side="left")
         label(r, "// " + t("login_hint"), muted=True, size=12).pack(side="left", padx=(12, 0))
 
-        self.folder = self.folder_row(p, media.DOWNLOADS)
+        self.folder = self.folder_row(p, core.DOWNLOADS)
         r = self.row(p, (0, 10))
         self.btn = button(r, t("download_now"), self.start, width=170)
         self.btn.pack(side="left")
@@ -849,7 +821,7 @@ class DownloadPage(Page):
         elif not media.find_ffmpeg():
             self.note.configure(text="[!] " + t("no_ffmpeg"), text_color=C.accent)
         else:
-            self.note.configure(text="// yt-dlp " + media.ytdlp_version() + "  ·  ffmpeg ok", text_color=C.muted)
+            self.note.configure(text="// yt-dlp " + media.ytdlp_version() + "  ·  " + t("ff_ok"), text_color=C.muted)
 
     def start(self):
         url = self.url.get().strip()
@@ -870,47 +842,24 @@ class DownloadPage(Page):
         cookies = None if browser == "off" else browser
         self.term.run(f"download --{fmt} -q {qsel} \"{url}\"")
 
-        # worker → queue → UI timer (no after() straight from the yt-dlp thread)
-        self._queue = queue.Queue()
-        self._dl_active = True
-        self.later(120, self._drain)
+        progress = self.throttled(self.term.progress)      # one live line, not thousands
+        lines = {"ok": self.term.ok, "info": self.term.info, "warn": self.term.warn}
 
-        def on_line(tag, text):
-            self._queue.put((tag, text))
-
-        def work():
-            try:
-                title = media.download(url, fmt, quality, folder, on_line, cookies, bitrate)
-                self._queue.put(("ok", t("dl_saved", title)))
-            except media.BotCheck:
-                self._queue.put(("err", t("bot_check")))
-            except media.NeedFfmpeg:
-                self._queue.put(("err", t("need_ffmpeg")))
-            except Exception as e:
-                self._queue.put(("err", str(e) or type(e).__name__))
-            finally:
-                self._queue.put(("__done__", ""))
-
-        self.bg(work, lambda _: None, self.btn)
-
-    def _drain(self):
-        if not self.winfo_exists():
-            return
-        while True:
-            try:
-                tag, text = self._queue.get_nowait()
-            except queue.Empty:
-                break
-            if tag == "__done__":
-                self._dl_active = False
-                continue
+        def on_line(tag, text):            # called from the yt-dlp thread
             if tag == "progress":
-                self.term.progress(text)       # one live line, not thousands
+                progress(text)
             else:
-                getattr(self.term, {"ok": "ok", "info": "info", "err": "err",
-                                    "warn": "warn"}.get(tag, "out"))(text)
-        if self._dl_active:
-            self.later(120, self._drain)
+                self.post(lines.get(tag, self.term.out), text)
+
+        def failed(error):
+            if isinstance(error, media.BotCheck):
+                self.term.err(t("bot_check"))
+            elif isinstance(error, media.NeedFfmpeg):
+                self.term.err(t("need_ffmpeg"))
+            else:
+                self.term.err(str(error) or type(error).__name__)
+        self.bg(lambda: media.download(url, fmt, quality, folder, on_line, cookies, bitrate),
+                lambda title: self.term.ok(t("dl_saved", title)), self.btn, failed=failed)
 
 
 class ConvertPage(Page):
@@ -963,17 +912,17 @@ class ConvertPage(Page):
         files = list(self.files)
 
         def on_line(tag, text):
-            self.after(0, lambda: self.term.info(text))
+            self.post(self.term.info, text)
 
         def work():
             done = []
             for f in files:
                 try:
                     dest = media.to_mp3(f, out, bitrate, on_line)
-                    self.after(0, lambda d=dest: self.term.ok(f"→ {d.name}"))
+                    self.post(self.term.ok, f"→ {dest.name}")
                     done.append(dest)
                 except Exception as e:
-                    self.after(0, lambda e=e, f=f: self.term.err(f"{Path(f).name}: {e}"))
+                    self.post(self.term.err, f"{Path(f).name}: {e}")
             return done
 
         def finished(done):
@@ -1044,6 +993,7 @@ class BackupPage(Page):
             i18n.load()
             app = self.winfo_toplevel()
             if hasattr(app, "_reload"):
+                app.load_tool_settings()
                 app._reload()
             else:
                 messagebox.showinfo("l53s", t("bk_restart"))
@@ -1140,15 +1090,11 @@ class ProxyCheckPage(Page):
         self.term.info(t("p_found", len(proxies)))
         if any((px.get("scheme") or "").startswith("socks") for px in proxies):
             self.term.warn(t("p_socks"))      # SOCKS are parsed but not tested
-        self._pq = queue.Queue()
-        self._p_active = True
-        self.later(150, self._p_poll)
 
         def on_result(done, total, r):
-            self._pq.put((done, total))
+            self.post(self.term.progress, t("p_progress", done, total))   # live "12/80 checked"
 
         def done(res):
-            self._p_active = False
             alive = sorted((r for r in res if r["ok"]), key=lambda r: r["ms"])
             dead = [r for r in res if not r["ok"]]
             if alive:
@@ -1163,20 +1109,6 @@ class ProxyCheckPage(Page):
             self.term.ok(t("p_summary", len(alive), len(dead), len(res)))
         self.bg(lambda: core.check_proxies(proxies, on_result=on_result), done,
                 self.check_btn, self.load_btn)
-
-    def _p_poll(self):
-        if not self.winfo_exists():
-            return
-        last = None
-        while True:
-            try:
-                last = self._pq.get_nowait()
-            except queue.Empty:
-                break
-        if last:
-            self.term.progress(t("p_progress", last[0], last[1]))   # live "12/80 checked"
-        if self._p_active:
-            self.later(200, self._p_poll)
 
 
 class LinkScanPage(Page):
@@ -1239,6 +1171,7 @@ class TerminalPage(Page):
 
     def build(self):
         self.session = None
+        self._session_id = 0
         self._hist, self._hix = [], 0
         top = self.panel()
         r = self.row(top, (12, 10))
@@ -1255,8 +1188,9 @@ class TerminalPage(Page):
         button(r, t("trm_restart"), self._restart, kind="ghost", width=130).pack(side="left", padx=10)
         button(r, t("trm_clear"), lambda: self.term.clear(), kind="ghost", width=110).pack(side="left")
         # shortcuts bar: saved multi-command macros, one click runs them all in order
+        self._settings = self.winfo_toplevel().tool_settings
         self._shortcuts = [dict(name=sc["name"], commands=list(sc["commands"]))
-                           for sc in brand.settings.get("shortcuts", [])]
+                           for sc in self._settings["shortcuts"]]
         self._sc_bar = ctk.CTkScrollableFrame(self, orientation="horizontal", height=52, fg_color="transparent")
         self._sc_bar.pack(fill="x", pady=(0, 6))
         self._render_shortcuts()
@@ -1295,27 +1229,31 @@ class TerminalPage(Page):
         else:
             self.admin_sw.deselect()
 
-    def _restart(self):
+    def _close_session(self):
         if getattr(self, "session", None):
-            try:
-                self.session.close()
-            except Exception:
-                pass
+            self.session.close()
+        self.session = None
+
+    def _restart(self):
+        self._close_session()
         self.term.clear()
         shell = self._shell()
         adm = "  (Administrator)" if core.is_admin() else ""
         self.term.write(f"[ {shell}{adm} ]\n", "dim")
+        # each session gets a number: whatever an old one still prints is ignored
+        self._session_id += 1
+        sid = self._session_id
         try:
-            self.session = core.ShellSession(shell, on_output=self._on_output)
+            self.session = core.ShellSession(
+                shell, on_output=lambda text: self.post(self._on_output, sid, text),
+                on_exit=lambda: self.post(self.ui_end))
         except Exception as e:
-            self.session = None
-            self.term.err(t("error", e))
+            return self.term.err(t("error", e))
+        self.ui_begin()                    # listen until on_exit
 
-    def _on_output(self, text):
-        try:
-            self.after(0, lambda t=text: self.term.write_ansi(t) if self.term.winfo_exists() else None)
-        except Exception:
-            pass
+    def _on_output(self, sid, text):
+        if sid == self._session_id:
+            self.term.write_ansi(text)
 
     def _run_command(self, command, echo=True):
         if not self.session or not self.session.alive:
@@ -1326,8 +1264,7 @@ class TerminalPage(Page):
         if echo:
             self.term.write(command + "\n", "hl")   # show it after the prompt
         if self.session:
-            for line in command.split("\n"):
-                self.session.send(line)
+            self.session.send(command)
 
     def _send(self):
         self._run_command(self.cmd.get(), echo=True)
@@ -1368,9 +1305,10 @@ class TerminalPage(Page):
             label(self._sc_bar, f"// {t('sk_hint')}", muted=True, size=11).pack(side="left", padx=(10, 2))
 
     def _save_shortcuts(self):
-        brand.settings["shortcuts"] = [dict(name=sc["name"], commands=list(sc["commands"]))
+        self._settings["shortcuts"] = [dict(name=sc["name"], commands=list(sc["commands"]))
                                        for sc in self._shortcuts]
-        brand.save()
+        if not self._settings.save():
+            messagebox.showerror("l53s", t("save_fail"))
 
     def _run_shortcut(self, i):
         sc = self._shortcuts[i]
@@ -1391,7 +1329,7 @@ class TerminalPage(Page):
 
     def _sc_menu(self, e, i):
         m = tk.Menu(self, tearoff=0)
-        m.add_command(label=t("sk_edit"), command=lambda: self._shortcut_dialog(i))
+        m.add_command(label=t("edit"), command=lambda: self._shortcut_dialog(i))
         m.add_command(label=t("sk_delete"), command=lambda: self._delete_shortcut(i))
         try:
             m.tk_popup(e.x_root, e.y_root)
@@ -1433,15 +1371,11 @@ class TerminalPage(Page):
             self._save_shortcuts()
             self._render_shortcuts()
             dlg.destroy()
-        button(btns, t("sk_save"), save, width=150).pack(side="right")
+        button(btns, t("save"), save, width=150).pack(side="right")
         name.focus_set()
 
     def destroy(self):
-        if getattr(self, "session", None):
-            try:
-                self.session.close()
-            except Exception:
-                pass
+        self._close_session()
         super().destroy()
 
 

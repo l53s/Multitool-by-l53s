@@ -1,15 +1,13 @@
 """l53s brand: colors, fonts and the global widget theme. Shared by every l53s tool."""
 import colorsys
-import copy
 import json
-import os
 import tkinter.font
 
 import customtkinter as ctk
 
-from .storage import data_file, ensure_dir
+from .storage import SHARED_SETTINGS, atomic_write, data_file, read_json_dict
 
-FILE = data_file("settings.json")
+FILE = data_file(SHARED_SETTINGS)
 
 # Two base palettes. Dark is the classic l53s terminal look; light is a clean white mode.
 # Text and background live here; only the per-scheme accent set changes between schemes.
@@ -38,10 +36,10 @@ SCHEMES = {
 }
 FONTS = ["Consolas", "Cascadia Mono", "Cascadia Code", "Lucida Console", "Courier New", "DejaVu Sans Mono"]
 SCALE_MIN, SCALE_MAX = 85, 120
-DEFAULTS = {"scheme": "purple", "font": "Consolas", "scale": 100, "boot": True, "mode": "dark",
-            "startup_update_check": True, "favorites": [], "shortcuts": []}
+# appearance only — what belongs to a single tool lives in storage.ToolSettings
+DEFAULTS = {"scheme": "purple", "font": "Consolas", "scale": 100, "boot": True, "mode": "dark"}
 
-settings = copy.deepcopy(DEFAULTS)   # deepcopy so the mutable favorites/shortcuts lists are our own
+settings = dict(DEFAULTS)
 
 
 class C:
@@ -107,56 +105,37 @@ def _scheme_colors():
 
 
 def load():
-    try:
-        data = json.loads(FILE.read_text(encoding="utf-8"))
-    except Exception:
+    data = read_json_dict(FILE)
+    if data is None:                       # missing, broken or not an object: keep defaults
         return
-    if data.get("scheme") in SCHEMES:
+    if data.get("scheme") in list(SCHEMES):    # list: an unhashable value must not raise
         settings["scheme"] = data["scheme"]
     if data.get("font") in FONTS:
         settings["font"] = data["font"]
-    if isinstance(data.get("scale"), int):
+    if type(data.get("scale")) is int:
         settings["scale"] = min(max(data["scale"], SCALE_MIN), SCALE_MAX)
     if isinstance(data.get("boot"), bool):
         settings["boot"] = data["boot"]
-    if isinstance(data.get("startup_update_check"), bool):
-        settings["startup_update_check"] = data["startup_update_check"]
     if data.get("mode") in ("dark", "light"):
         settings["mode"] = data["mode"]
-    if isinstance(data.get("favorites"), list):
-        settings["favorites"] = [k for k in data["favorites"] if isinstance(k, str)]
-    if isinstance(data.get("shortcuts"), list):
-        clean = []
-        for sc in data["shortcuts"]:
-            if isinstance(sc, dict) and isinstance(sc.get("name"), str) and isinstance(sc.get("commands"), list):
-                cmds = [c for c in sc["commands"] if isinstance(c, str)]
-                if sc["name"].strip() and cmds:
-                    clean.append({"name": sc["name"], "commands": cmds})
-        settings["shortcuts"] = clean
 
 
 def save():
-    """Write settings atomically (temp file + replace), so a crash mid-write can't
-    leave a truncated settings.json behind."""
+    """Store the appearance. Keys of other tools in the shared file are kept.
+    Returns False if it could not be written."""
     try:
-        ensure_dir()
-        tmp = FILE.with_name(FILE.name + ".tmp")
-        tmp.write_text(json.dumps(settings), encoding="utf-8")
-        os.replace(tmp, FILE)
+        atomic_write(FILE, json.dumps({**(read_json_dict(FILE) or {}), **settings}))
+        return True
     except OSError:
-        pass
+        return False
 
 
 def reset():
-    """Reset only the appearance settings. Favorites and shortcuts are user data and
-    are kept, so a theme reset never wipes them."""
-    keep_favorites = list(settings.get("favorites", []))
-    keep_shortcuts = copy.deepcopy(settings.get("shortcuts", []))
+    """Reset the appearance (scheme, font, scale, boot, mode) and nothing else.
+    Returns False if it could not be saved."""
     settings.clear()
-    settings.update(copy.deepcopy(DEFAULTS))
-    settings["favorites"] = keep_favorites
-    settings["shortcuts"] = keep_shortcuts
-    save()
+    settings.update(DEFAULTS)
+    return save()
 
 
 def available_fonts():

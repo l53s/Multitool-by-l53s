@@ -10,11 +10,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from core import CREATE_NO_WINDOW, silent_unlink
 from l53s_ui.i18n import t
-
-HOME = Path.home()
-DOWNLOADS = HOME / "Downloads"
-NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 
 def _base_dir():
@@ -111,9 +108,10 @@ def download(url, fmt, quality, out_dir, on_line, cookies_browser=None, audio_bi
             # bv*+ba = best video + best audio, merged by ffmpeg; /b = any single-file
             # fallback. Never relies on a muxed 'best' alone (YouTube often has none).
             opts["merge_output_format"] = "mp4"
-            # prefer H.264 + AAC so the MP4 plays everywhere (VP9/AV1 in an mp4 fails
-            # on many players, phones and TVs)
-            opts["format_sort"] = ["vcodec:h264", "res", "acodec:m4a"]
+            # resolution first, or "4K" would never be more than 1080p: YouTube has H.264
+            # only up to there. At the same resolution prefer H.264 + AAC, which plays
+            # everywhere (1440p/4K come as VP9/AV1, which some older players can't show)
+            opts["format_sort"] = ["res", "vcodec:h264", "acodec:m4a"]
             if quality:
                 q = int(quality)
                 opts["format"] = f"bv*[height<={q}]+ba/b[height<={q}]/bv*+ba/b"
@@ -148,7 +146,7 @@ def download(url, fmt, quality, out_dir, on_line, cookies_browser=None, audio_bi
                 raise NeedFfmpeg()
             # ffmpeg is here but the chosen quality had no match — retry with the
             # most permissive selector before giving up.
-            on_line("warn", "that quality was not available, retrying with best available …")
+            on_line("warn", t("m_retry"))
             opts2 = dict(opts)
             opts2["format"] = "bv*+ba/b/bv+ba"
             try:
@@ -184,7 +182,7 @@ def to_mp3(input_path, out_dir, bitrate, on_line):
     """Convert a local audio/video file to MP3 with ffmpeg. bitrate like '192k'."""
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
-        raise RuntimeError("ffmpeg is required. See the note on this page.")
+        raise RuntimeError(t("no_ffmpeg"))
     src = Path(input_path)
     if not src.is_file():
         raise FileNotFoundError(src)
@@ -199,21 +197,14 @@ def to_mp3(input_path, out_dir, bitrate, on_line):
     cmd = [ffmpeg, "-y", "-i", str(src), "-vn", "-b:a", bitrate, "-ar", "44100", str(dest)]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", creationflags=NO_WINDOW, timeout=1800)
+                              errors="replace", creationflags=CREATE_NO_WINDOW, timeout=1800)
     except subprocess.TimeoutExpired:
-        _silent_unlink(dest)
-        raise RuntimeError("ffmpeg timed out")
+        silent_unlink(dest)
+        raise RuntimeError(t("ff_timeout"))
     if proc.returncode != 0:
-        _silent_unlink(dest)
+        silent_unlink(dest)
         # ffmpeg's last line is usually just "Conversion failed!"; show the last few
         # meaningful lines so the real reason is visible
         lines = [ln.strip() for ln in (proc.stderr or "").strip().splitlines() if ln.strip()]
-        raise RuntimeError(" | ".join(lines[-3:]) or "ffmpeg failed")
+        raise RuntimeError(" | ".join(lines[-3:]) or t("ff_failed"))
     return dest
-
-
-def _silent_unlink(path):
-    try:
-        Path(path).unlink()
-    except OSError:
-        pass

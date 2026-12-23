@@ -23,25 +23,13 @@ from pathlib import Path
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+# l53s_ui.storage / .i18n are GUI-free, so the logic here stays testable without tkinter
+from l53s_ui.storage import DATA_DIR, SHARED_SETTINGS, TOOL_DEFAULTS, atomic_write, data_file, drop_legacy_keys
+
 HOME = Path.home()
 DOWNLOADS = HOME / "Downloads"
 
-# Where l53s tools keep their data. core computes this itself (no GUI import) so the
-# logic here stays testable without customtkinter/tkinter. The folder is created
-# lazily, only when something is actually written — never on import.
-DATA_DIR = Path(os.environ.get("APPDATA") or Path.home()) / "l53s"
-
-
-def data_file(name):
-    return DATA_DIR / name
-
-
-def _ensure_data_dir():
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-
-
-CREATE_NO_WINDOW = 0x08000000
-CREATE_NEW_CONSOLE = 0x00000010
+CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 
 def human(n):
@@ -57,7 +45,6 @@ def system_info():
     return {
         "node": platform.node(),
         "os": f"{platform.system()} {platform.release()}  ({platform.version()})",
-        "cpu": f"{platform.processor()}  ·  {os.cpu_count()} Threads",
     }
 
 
@@ -121,10 +108,9 @@ def _ps(script):
 _HW_PS = r"""
 $c = Get-CimInstance Win32_Processor | Select-Object -First 1
 $g = Get-CimInstance Win32_VideoController
-$r = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
 $o = [ordered]@{
   cpu = $c.Name; cores = $c.NumberOfCores; threads = $c.NumberOfLogicalProcessors
-  mhz = $c.MaxClockSpeed; ram = $r
+  mhz = $c.MaxClockSpeed
   gpus = @($g | ForEach-Object {
     $dd = ''
     if ($_.DriverDate) { $dd = $_.DriverDate.ToString('yyyy-MM-dd') }
@@ -136,9 +122,9 @@ $o | ConvertTo-Json -Depth 4 -Compress
 
 
 def hardware():
-    """CPU string, GPU list (name/driver/date) and total RAM, via one CIM query.
+    """CPU string and GPU list (name/driver/date), via one CIM query.
     Best-effort: returns a dict with empty parts if the query fails."""
-    info = {"cpu": "", "gpus": [], "ram_total": 0}
+    info = {"cpu": "", "gpus": []}
     try:
         d = json.loads(_ps(_HW_PS))
     except Exception:
@@ -154,10 +140,6 @@ def hardware():
     if mhz:
         parts.append(f"{mhz / 1000:.1f} GHz")
     info["cpu"] = "  ·  ".join(parts)
-    try:
-        info["ram_total"] = int(d.get("ram") or 0)
-    except (TypeError, ValueError):
-        pass
     gpus = d.get("gpus") or []
     if isinstance(gpus, dict):
         gpus = [gpus]
@@ -175,10 +157,12 @@ def uptime():
     return s // 86400, s % 86400 // 3600, s % 3600 // 60
 
 
-# Drive enumeration via GetLogicalDrives + GetDriveTypeW, so empty card readers and
-# disconnected network drives are never touched (no "no disk" dialog, no hang).
-DRIVE_FIXED = 3
+# Drive enumeration via GetLogicalDrives + GetDriveTypeW. Every drive is then asked for
+# its size in a thread of its own, so an empty card reader, a disk that is still spinning
+# up or a disconnected network drive can't hold up the others.
 DRIVE_REMOVABLE = 2
+DRIVE_FIXED = 3
+DRIVE_REMOTE = 4
 _SEM_FAILCRITICALERRORS = 0x0001
 
 
@@ -200,29 +184,40 @@ def _drive_letters(types=(DRIVE_FIXED,)):
     return out
 
 
-def drives():
-    """Fixed drives with (root, used, total). Removable drives are only included
-    when they are actually ready (disk_usage succeeds under a silenced error mode)."""
-    k32 = ctypes.windll.kernel32
-    try:
-        old = k32.SetErrorMode(_SEM_FAILCRITICALERRORS)   # no "no disk" popups
-    except Exception:
-        old = None
-    result = []
-    try:
-        for d in _drive_letters((DRIVE_FIXED, DRIVE_REMOVABLE)):
-            try:
-                u = shutil.disk_usage(d)
-                result.append((d, u.used, u.total))
-            except OSError:
-                pass
-    finally:
-        if old is not None:
-            try:
-                k32.SetErrorMode(old)
-            except Exception:
-                pass
-    return result
+_drive_probes = {}      # root -> thread still waiting for an answer
+
+
+def drives(include_network=True, timeout=3):
+    """Drives that are ready, as (root, used, total). A drive that doesn't answer within
+    `timeout` seconds is left out, and isn't asked again while the old request hangs."""
+    types = (DRIVE_FIXED, DRIVE_REMOVABLE) + ((DRIVE_REMOTE,) if include_network else ())
+    found = {}
+
+    def probe(root):
+        try:
+            # per thread: no "please insert a disk" popup from an empty card reader
+            ctypes.windll.kernel32.SetThreadErrorMode(_SEM_FAILCRITICALERRORS, None)
+        except Exception:
+            pass
+        try:
+            u = shutil.disk_usage(root)
+            found[root] = (root, u.used, u.total)
+        except OSError:
+            pass
+
+    roots, started = _drive_letters(types), []
+    for root in roots:
+        old = _drive_probes.get(root)
+        if old is not None and old.is_alive():
+            continue
+        # plain daemon threads: a pool would make the app wait for a hung drive on exit
+        th = _drive_probes[root] = threading.Thread(target=probe, args=(root,), daemon=True)
+        th.start()
+        started.append(th)
+    deadline = time.monotonic() + timeout
+    for th in started:
+        th.join(max(0.0, deadline - time.monotonic()))
+    return [found[root] for root in roots if root in found]
 
 
 # ── sort ──
@@ -281,11 +276,10 @@ def sort_plan(folder, name_of, aliases=None):
             continue
         cat = _cat_of(f.suffix.lower())
         target_name = name_of(cat)
-        # reuse a category folder that already exists under another language's name
-        for alias in aliases.get(cat, ()):
-            if alias != target_name and (folder / alias).is_dir():
-                target_name = alias
-                break
+        # the current language's folder wins; only when it doesn't exist yet, reuse one
+        # that is already there under another language's name
+        if not (folder / target_name).is_dir():
+            target_name = next((a for a in aliases.get(cat, ()) if (folder / a).is_dir()), target_name)
         plan.append((f, folder / target_name))
     return plan
 
@@ -366,18 +360,31 @@ class _SHFILEOP(ctypes.Structure):
 _FOF_FLAGS = 0x40 | 0x10 | 0x4 | 0x400 | 0x4000
 
 
+_CANCELLED = (1223, 0x75)      # ERROR_CANCELLED, DE_OPCANCELLED
+
+
+class RecycleError(OSError):
+    """SHFileOperation failed; .code is the Windows error code."""
+
+    def __init__(self, code):
+        super().__init__(f"SHFileOperation {code}")
+        self.code = code
+
+
 def to_recycle_bin(paths):
     """Move paths to the Recycle Bin. Uses abspath (not resolve) so a symlink/junction
-    is removed instead of its target. Returns how many are gone afterwards."""
-    paths = [p for p in paths if p]
+    is removed instead of its target. Returns (how many are gone, cancelled) — answering
+    "no" to Windows' own warning is not an error. Raises RecycleError otherwise."""
+    paths = [os.path.abspath(str(p)) for p in paths if p]
     if not paths:
-        return 0
-    joined = "\0".join(os.path.abspath(str(p)) for p in paths) + "\0\0"
-    buf = ctypes.create_unicode_buffer(joined)
+        return 0, False
+    buf = ctypes.create_unicode_buffer("\0".join(paths) + "\0\0")
     op = _SHFILEOP(wFunc=3, pFrom=ctypes.addressof(buf), fFlags=_FOF_FLAGS)
-    if code := ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op)):
-        raise OSError(f"SHFileOperation {code}")
-    return sum(not os.path.exists(os.path.abspath(str(p))) for p in paths)
+    code = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    cancelled = code in _CANCELLED or bool(op.fAnyOperationsAborted)
+    if code and not cancelled:
+        raise RecycleError(code)
+    return sum(not os.path.lexists(p) for p in paths), cancelled
 
 
 def biggest(folder, top):
@@ -458,23 +465,32 @@ def speedtest():
 
 
 # ── cleanup ──
+_VCS_DIRS = {".git", ".svn", ".hg"}
+
+
+def _is_protected_dir(path):
+    """Folders cleanup must never look into: repositories (.git needs its empty folders),
+    other dot-folders, and hidden/system folders."""
+    return path.name.startswith(".") or _is_hidden_or_system(path)
+
+
 def empty_folders(folder):
-    """All empty folders under `folder`, computed bottom-up: a folder counts as empty
-    when it holds no files and every subfolder is itself empty (so a/b/c all-empty is
-    reported whole). Unreadable folders are treated as not empty."""
+    """All empty folders under `folder`: a folder counts as empty when it holds no files
+    and every subfolder is itself empty (so a/b/c all-empty is reported whole). Protected
+    and unreadable folders are never entered and count as content, so their parents are
+    kept as well."""
     folder = Path(folder)
-    empty = set()
-    for root, dirs, files in os.walk(folder, topdown=False):
+    if any(part.lower() in _VCS_DIRS for part in folder.parts):
+        return []                                  # someone picked the inside of a repository
+    seen = []                                      # (path, subfolder names, has other content)
+    for root, dirs, files in os.walk(folder):
         r = Path(root)
-        if r == folder:
-            continue
-        try:
-            entries = os.listdir(root)
-        except OSError:
-            continue
-        has_file = bool(files)
-        subdirs_all_empty = all((r / d) in empty for d in dirs)
-        if not has_file and (not entries or subdirs_all_empty):
+        keep = [d for d in dirs if not _is_protected_dir(r / d)]
+        seen.append((r, keep, bool(files) or len(keep) < len(dirs)))
+        dirs[:] = keep
+    empty = set()
+    for r, subs, has_content in reversed(seen):    # children come after their parent
+        if r != folder and not has_content and all((r / d) in empty for d in subs):
             empty.add(r)
     # deepest first, so a parent is removed only after its children
     return sorted(empty, key=lambda p: len(p.parts), reverse=True)
@@ -525,29 +541,26 @@ def delete_files(files):
 NOTES_FILE = data_file("multitool_notes.json")
 
 
-def _atomic_write(path, text):
-    """Write text to path atomically (write a temp file, then replace). Raises on failure."""
-    _ensure_data_dir()
-    tmp = Path(path).with_name(Path(path).name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
-
-
 def load_notes():
     try:
         data = json.loads(NOTES_FILE.read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, list):
         return []
     notes = []
     for n in data:
-        if isinstance(n, dict) and n.get("name") and n.get("path"):
+        if not isinstance(n, dict):
+            continue
+        name, path = n.get("name"), n.get("path")
+        if isinstance(name, str) and isinstance(path, str) and name and path:
             n["note"] = str(n.get("note") or "")        # tolerate null/missing notes
             notes.append(n)
     return notes
 
 
 def save_notes(notes):
-    _atomic_write(NOTES_FILE, json.dumps(notes, ensure_ascii=False, indent=2))
+    atomic_write(NOTES_FILE, json.dumps(notes, ensure_ascii=False, indent=2))
 
 
 # ── backup / restore ──
@@ -556,6 +569,7 @@ def save_notes(notes):
 # zips that folder; a restore unzips it back — so new data is covered automatically.
 BACKUP_MARK = "l53s-multitool-backup"
 _MANIFEST = "l53s-backup.json"
+TOOL_SETTINGS_NAME = "multitool_settings.json"
 
 
 def backup_targets():
@@ -588,6 +602,14 @@ def make_backup(dest_dir):
     return out
 
 
+def _has_legacy_keys(zf):
+    try:
+        data = json.loads(zf.read(SHARED_SETTINGS))
+    except (KeyError, ValueError):
+        return False
+    return isinstance(data, dict) and any(key in data for key in TOOL_DEFAULTS)
+
+
 def restore_backup(zip_path):
     """Restore a backup zip into DATA_DIR. Returns how many files were restored.
     Only flat, path-free entries are extracted (protects against zip traversal)."""
@@ -599,7 +621,11 @@ def restore_backup(zip_path):
         names = zf.namelist()
         if _MANIFEST not in names:
             raise RuntimeError("bad")
-        _ensure_data_dir()
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        # a backup from before 1.4 keeps favorites and shortcuts in the shared settings.json:
+        # drop the newer file, so loading takes them over instead of ignoring them
+        if TOOL_SETTINGS_NAME not in names and _has_legacy_keys(zf):
+            silent_unlink(DATA_DIR / TOOL_SETTINGS_NAME)
         count = 0
         for name in names:
             if name == _MANIFEST:
@@ -728,94 +754,103 @@ def set_autostart(on):
 
 
 # ── uninstall ──
-# A build drops this marker file in dist\ so uninstall can recognise a folder as a
-# genuine, self-contained Multitool folder that is safe to remove whole.
+# A build drops this marker file in dist\, so uninstall knows that the folder was made for
+# the Multitool and may go too — but only if nothing else is left in it.
 _MULTITOOL_MARK = ".l53s-multitool"
-# Data files that belong only to the Multitool. The shared files settings.json /
-# language.txt may be used by other l53s tools, so they are kept.
-_OWN_DATA_PREFIXES = ("multitool_", "l53s-multitool")
+_HELP_TXT = "Pin to Start for quick access.txt"
+# Data files that belong only to the Multitool (notes, favorites, shortcuts, …). The shared
+# files settings.json / language.txt may be used by other l53s tools, so they are kept.
+_OWN_DATA_PREFIX = "multitool_"
 
 
 def _program_target():
     """What uninstall may delete on disk, as (kind, path):
       ('none', None)   — running from source: never delete any program files
-      ('exe', path)    — a loose frozen exe: delete only the exe (+ its sidecars)
-      ('folder', path) — a self-contained Multitool folder marked by .l53s-multitool
-    The parent of dist\\ is never returned."""
+      ('exe', path)    — a loose frozen exe
+      ('folder', path) — an exe in a folder marked by .l53s-multitool"""
     if not getattr(sys, "frozen", False):
         return ("none", None)
     exe = Path(sys.executable)
-    folder = exe.parent
-    if (folder / _MULTITOOL_MARK).exists():
-        return ("folder", folder)
+    if (exe.parent / _MULTITOOL_MARK).exists():
+        return ("folder", exe.parent)
     return ("exe", exe)
 
 
-def uninstall_info():
-    """Describe what uninstall will remove, so the UI can show the exact path first."""
+def _uninstall_plan():
+    """Exactly what uninstall deletes: {"exe", "files", "folder"}, or None from source.
+    `files` lists only files the Multitool itself put there; `folder` is set for a marked
+    folder and is removed only if it is empty afterwards."""
     kind, path = _program_target()
-    return {"kind": kind, "path": str(path) if path else None,
-            "frozen": bool(getattr(sys, "frozen", False))}
+    if kind == "none":
+        return None
+    exe = Path(sys.executable)
+    names = [exe.name + ".sha256", exe.stem + "_new.exe", _HELP_TXT, _MULTITOOL_MARK]
+    files = [exe] + [f for f in (exe.with_name(n) for n in names) if f.is_file()]
+    return {"exe": exe, "files": files, "folder": path if kind == "folder" else None}
+
+
+def _uninstall_batch(plan):
+    """The batch that carries out the plan once this process has ended. It waits for the
+    exe's lock to go away, deletes the listed files one by one and then tries a plain
+    rmdir, which Windows refuses for a folder that still contains anything."""
+    exe = _bat_escape(str(plan["exe"]))
+    lines = ["@echo off", "chcp 65001 >nul", "ping 127.0.0.1 -n 3 >nul",
+             "set tries=0",
+             ":retry",
+             f'del /f /q "{exe}" >nul 2>&1',
+             f'if not exist "{exe}" goto gone',
+             "set /a tries+=1",
+             "if %tries% geq 20 goto gone",
+             "ping 127.0.0.1 -n 2 >nul",
+             "goto retry",
+             ":gone"]
+    lines += [f'del /f /q "{_bat_escape(str(f))}" >nul 2>&1' for f in plan["files"] if f != plan["exe"]]
+    if plan["folder"]:
+        lines.append(f'rmdir "{_bat_escape(str(plan["folder"]))}" >nul 2>&1')
+    lines.append('del /f /q "%~f0"')
+    return "\r\n".join(lines) + "\r\n"
+
+
+def uninstall_info():
+    """Describe what uninstall will remove, so the UI can show it first."""
+    plan = _uninstall_plan()
+    if plan is None:
+        return {"kind": "none", "files": [], "folder": None}
+    return {"kind": "folder" if plan["folder"] else "exe",
+            "files": [str(f) for f in plan["files"]],
+            "folder": str(plan["folder"]) if plan["folder"] else None}
 
 
 def _own_data_files():
     if not DATA_DIR.exists():
         return []
-    out = []
-    for f in DATA_DIR.iterdir():
-        if f.is_file() and f.name.lower().startswith(_OWN_DATA_PREFIXES):
-            out.append(f)
-    return out
+    return [f for f in DATA_DIR.iterdir() if f.is_file() and f.name.lower().startswith(_OWN_DATA_PREFIX)]
 
 
 def uninstall():
-    """Remove the autostart entry and the Multitool's own data, and — only when it is
-    clearly a self-contained Multitool folder or a loose exe — the program itself.
-    Shared l53s data (settings.json, language.txt) and the user's source code are
-    never touched. Returns the path scheduled for deletion, or None."""
+    """Remove the autostart entry, the Multitool's own data and — for a built exe — the
+    program files from _uninstall_plan(). Shared l53s data (look, language), foreign files
+    and the user's source code are never touched."""
     try:
         set_autostart(False)
     except Exception:
         pass
-    # delete only our own data files; drop the shared folder only if it ends up empty
     for f in _own_data_files():
-        try:
-            f.unlink()
-        except OSError:
-            pass
+        silent_unlink(f)
+    drop_legacy_keys(data_file(SHARED_SETTINGS))      # leftovers of versions before 1.4
     try:
         if DATA_DIR.exists() and not any(DATA_DIR.iterdir()):
             DATA_DIR.rmdir()
     except OSError:
         pass
 
-    kind, path = _program_target()
-    if kind == "none" or path is None:
-        return None
-
+    plan = _uninstall_plan()
+    if plan is None:
+        return
     tmp = Path(os.environ.get("TEMP", os.environ.get("TMP", ".")))
     bat = tmp / "l53s_uninstall.bat"
-    lines = ["@echo off", "chcp 65001 >nul", "ping 127.0.0.1 -n 3 >nul"]
-    if kind == "folder":
-        target = _bat_escape(str(path))
-        lines += ["set tries=0",
-                  ":retry",
-                  f'rmdir /s /q "{target}" >nul 2>&1',
-                  f'if not exist "{target}" goto done',
-                  "set /a tries+=1",
-                  "if %tries% geq 20 goto done",
-                  "ping 127.0.0.1 -n 2 >nul",
-                  "goto retry",
-                  ":done"]
-    else:  # exe: remove the exe and its sidecar files, not the folder
-        exe = Path(path)
-        for sidecar in (exe, exe.with_name(exe.name + ".sha256"),
-                        exe.parent / "Pin to Start for quick access.txt"):
-            lines.append(f'del /f /q "{_bat_escape(str(sidecar))}" >nul 2>&1')
-    lines.append('del /f /q "%~f0"')
-    bat.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
+    bat.write_bytes(_uninstall_batch(plan).encode("utf-8"))
     subprocess.Popen(["cmd", "/c", str(bat)], creationflags=CREATE_NO_WINDOW, cwd=str(tmp))
-    return str(path)
 
 
 def _bat_escape(path):
@@ -829,13 +864,13 @@ _REPO = "l53s/Multitool-by-l53s"
 
 
 def _ver_tuple(s):
-    parts = []
-    for p in str(s).lstrip("vV").split("."):
-        num = "".join(ch for ch in p if ch.isdigit())
-        parts.append(int(num) if num else 0)
+    """'v1.4' → (1, 4). Anything after the leading digits of a part is ignored, so a
+    pre-release suffix never counts as a number: 'v1.5-rc2' → (1, 5)."""
+    m = re.match(r"[vV]?(\d+(?:\.\d+)*)", str(s).strip())
+    parts = [int(p) for p in m.group(1).split(".")] if m else [0]
     while len(parts) > 1 and parts[-1] == 0:    # 1.4.0 == 1.4, so trailing zeros don't matter
         parts.pop()
-    return tuple(parts) or (0,)
+    return tuple(parts)
 
 
 def _sha256_for(text, exe_name):
@@ -914,19 +949,19 @@ def do_update(exe_url, sha256=None):
                 h.update(chunk)
                 f.write(chunk)
     except PermissionError:
-        _silent_unlink(new)
+        silent_unlink(new)
         raise RuntimeError("no-permission")
     except Exception:
-        _silent_unlink(new)
+        silent_unlink(new)
         raise RuntimeError("download-failed")
     if h.hexdigest().lower() != sha256.strip().lower():
-        _silent_unlink(new)
+        silent_unlink(new)
         raise RuntimeError("checksum-mismatch")
     # swap in a batch: retry the move until the old exe's lock is gone, then relaunch;
     # if it never frees up, keep the old exe and clean the download away.
     bat = Path(os.environ.get("TEMP", str(exe.parent))) / "l53s_update.bat"
     old, nw = _bat_escape(str(exe)), _bat_escape(str(new))
-    bat.write_text(
+    bat.write_bytes((
         "@echo off\r\n"
         "chcp 65001 >nul\r\n"
         "ping 127.0.0.1 -n 3 >nul\r\n"
@@ -942,12 +977,12 @@ def do_update(exe_url, sha256=None):
         f'del /f /q "{nw}" >nul 2>&1\r\n'
         ":done\r\n"
         f'start "" "{old}"\r\n'
-        'del /f /q "%~f0"\r\n', encoding="utf-8")
+        'del /f /q "%~f0"\r\n').encode("utf-8"))
     subprocess.Popen(["cmd", "/c", str(bat)], creationflags=CREATE_NO_WINDOW)
     return True
 
 
-def _silent_unlink(path):
+def silent_unlink(path):
     try:
         Path(path).unlink()
     except OSError:
@@ -971,12 +1006,27 @@ def ip_lookup(target):
 
 
 _HOST_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_V6_RE = re.compile(r"^\[([^\]]+)\]:(.+)$")
+
+
+def _split_proxy(raw):
+    """Split a proxy without scheme and 'user:pass@' into (host, rest-after-host parts)."""
+    m = _V6_RE.match(raw)
+    if m:                                               # [2001:db8::1]:8080
+        try:
+            ipaddress.IPv6Address(m.group(1))
+        except ValueError:
+            return None, []
+        return m.group(1), m.group(2).split(":")
+    host, *rest = raw.split(":")
+    return (host if _HOST_RE.match(host) else None), rest
 
 
 def parse_proxies(text):
-    """Parse proxies out of pasted text or a file. Handles host:port, IP:port,
-    host:port:user:pass (password may itself contain ':') and user:pass@host:port,
-    with an optional scheme prefix."""
+    """Parse proxies out of pasted text or a file. Handles host:port, IP:port, [IPv6]:port,
+    host:port:user, host:port:user:pass (the password may itself contain ':') and
+    user:pass@host:port, with an optional scheme prefix. IPv6 hosts are returned without
+    the brackets."""
     out, seen = [], set()
     for raw in re.split(r"[\s,;]+", (text or "").strip()):
         if not raw:
@@ -992,19 +1042,14 @@ def parse_proxies(text):
                 user, _, pw = creds.partition(":")
             elif creds:
                 user = creds
-        parts = raw.split(":")
-        if len(parts) >= 4 and user is None:            # host:port:user:pass (pass may hold ':')
-            host, port, user = parts[0], parts[1], parts[2]
-            pw = ":".join(parts[3:])
-        elif len(parts) >= 2:                           # host:port
-            host, port = parts[0], parts[1]
-        else:
+        host, rest = _split_proxy(raw)
+        if not host or not rest or not rest[0].isdigit():
             continue
-        if not host or not _HOST_RE.match(host) or not port.isdigit():
-            continue
-        p = int(port)
+        p = int(rest[0])
         if not (0 < p < 65536):
             continue
+        if user is None and len(rest) >= 2 and rest[1]:
+            user, pw = rest[1], ":".join(rest[2:])      # host:port:user[:pass]
         key = (host.lower(), p, user)
         if key in seen:
             continue
@@ -1013,16 +1058,21 @@ def parse_proxies(text):
     return out
 
 
+def _proxy_addr(px):
+    """host:port as it goes into a URL — an IPv6 address needs its brackets back."""
+    host = f"[{px['host']}]" if ":" in px["host"] else px["host"]
+    return f"{host}:{px['port']}"
+
+
 def check_proxy(px, timeout=6):
     """Test one proxy by fetching our IP through it. Returns a result dict.
     The response must be a real IP address, so captive portals / HTML error pages
     that answer 200 are reported dead. HTTP/HTTPS (with or without auth) only."""
-    host, port = px["host"], px["port"]
     scheme = (px.get("scheme") or "http").lower()
-    label = f"{host}:{port}"
+    label = _proxy_addr(px)
     if scheme.startswith("socks"):
         return {"proxy": label, "ok": False, "err": "socks_unsupported"}
-    proxy_url = f"http://{host}:{port}"
+    proxy_url = f"http://{label}"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
     opener.addheaders = [("User-Agent", "l53s-multitool")]
     if px.get("user"):
@@ -1061,34 +1111,34 @@ _SHORTENERS = {"bit.ly", "tinyurl.com", "t.co", "goo.gl", "is.gd", "ow.ly", "buf
 _BRANDS = ("paypal", "amazon", "apple", "microsoft", "google", "netflix", "facebook",
            "instagram", "whatsapp", "sparkasse", "dkb", "steam", "discord", "coinbase",
            "binance", "ebay", "dhl", "telekom", "outlook", "office365")
-# Official registrable domains per brand, for the ones that legitimately live on a
-# domain whose second-level label isn't the brand name (e.g. outlook.live.com). When
-# the brand label IS the registrable second level (paypal.com, amazon.co.uk) no entry
-# is needed — that case is allowed automatically.
+# Real domains whose name contains the brand but isn't exactly the brand. paypal.com or
+# amazon.co.uk need no entry (the name IS the brand). Every entry here prevents a false
+# alarm that would otherwise happen — tests/test_core.py checks that for each of them.
 _BRAND_ALLOW = {
-    "paypal": {"paypal.com", "paypal.me"},
-    "amazon": {"amazon.com", "amazonaws.com", "media-amazon.com", "ssl-images-amazon.com", "primevideo.com"},
-    "apple": {"apple.com", "icloud.com", "me.com", "mzstatic.com", "cdn-apple.com"},
-    "microsoft": {"microsoft.com", "microsoftonline.com", "live.com", "office.com", "outlook.com",
-                  "windows.com", "msn.com", "xbox.com", "bing.com", "sharepoint.com", "azure.com",
-                  "office365.com", "microsoft365.com"},
-    "outlook": {"outlook.com", "live.com", "office.com", "microsoft.com", "microsoftonline.com", "hotmail.com"},
-    "office365": {"office.com", "office365.com", "microsoft.com", "microsoftonline.com", "microsoft365.com"},
-    "google": {"google.com", "googleapis.com", "gstatic.com", "youtube.com", "goo.gl",
-               "withgoogle.com", "googleusercontent.com", "ggpht.com"},
-    "netflix": {"netflix.com", "nflximg.net", "nflxvideo.net", "nflxext.com"},
-    "facebook": {"facebook.com", "fb.com", "fbcdn.net", "fbsbx.com", "meta.com"},
-    "instagram": {"instagram.com", "cdninstagram.com"},
-    "whatsapp": {"whatsapp.com", "whatsapp.net"},
-    "steam": {"steampowered.com", "steamcommunity.com", "steamstatic.com", "valvesoftware.com"},
-    "discord": {"discord.com", "discord.gg", "discordapp.com", "discord.media", "discordapp.net"},
-    "ebay": {"ebay.com", "ebayimg.com", "ebaystatic.com"},
-    "coinbase": {"coinbase.com", "cbhq.net"},
-    "binance": {"binance.com", "binance.us"},
-    "dhl": {"dhl.com", "dhl.de", "dpdhl.com"},
-    "telekom": {"telekom.de", "telekom.com", "t-online.de"},
-    "sparkasse": {"sparkasse.de"},
-    "dkb": {"dkb.de", "dkb.ag"},
+    "paypal": {"paypalobjects.com"},
+    "amazon": {"amazonaws.com", "media-amazon.com", "ssl-images-amazon.com", "amazon-adsystem.com"},
+    "apple": {"cdn-apple.com", "apple-cloudkit.com"},
+    "microsoft": {"microsoftonline.com", "microsoft365.com", "microsoftstream.com"},
+    "outlook": {"live.com", "office.com", "office365.com"},          # outlook.live.com, …
+    "google": {"googleapis.com", "googleusercontent.com", "googletagmanager.com", "google-analytics.com",
+               "googlesyndication.com", "googleadservices.com", "googlevideo.com", "googleblog.com",
+               "withgoogle.com"},
+    "facebook": {"facebookmail.com"},
+    "instagram": {"cdninstagram.com"},
+    "steam": {"steampowered.com", "steamcommunity.com", "steamstatic.com", "steamusercontent.com",
+              "steamcontent.com", "steamdb.info"},
+    "discord": {"discordapp.com", "discordapp.net", "discordstatus.com"},
+    "ebay": {"ebayimg.com", "ebaystatic.com", "ebayinc.com", "ebay-kleinanzeigen.de"},
+    "dhl": {"dpdhl.com", "dhlparcel.nl"},
+    "telekom": {"open-telekom-cloud.com"},
+    "sparkasse": {"berliner-sparkasse.de", "sparkasse-koelnbonn.de", "sparkasse-hannover.de",
+                  "sparkasse-nuernberg.de"},
+}
+# ordinary words that merely contain a brand name; they are blanked out before searching
+_BRAND_FALSE_FRIENDS = {
+    "apple": ("pineapple", "grapple", "snapple", "dapple", "applebee", "applesauce", "appleton"),
+    "steam": ("steamboat", "steamship", "steampunk"),
+    "ebay": ("thebay", "bluebay"),
 }
 _BAD_TLDS = {"zip", "mov", "tk", "ml", "ga", "cf", "gq", "top", "xyz", "click", "work",
              "country", "kim", "loan", "men", "gdn", "rest", "fit"}
@@ -1128,16 +1178,21 @@ def _registrable(host):
 
 
 def _is_ip_host(host, netloc):
-    """True if the host is an IPv4, IPv6 literal or a decimal/dword IP (e.g. 3232235777)."""
+    """True if the host is an IP address in any spelling browsers accept: 1.2.3.4, an IPv6
+    literal, or the short, decimal, hex and octal forms (127.1, 3232235777, 0x7f000001,
+    0177.0.0.1)."""
     if not host:
         return False
-    if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", host):
-        return True
     if "]" in netloc or ":" in host:                    # IPv6 literal
         return True
-    if host.isdigit() and int(host) > 255:              # decimal/dword IP
+    host = host.rstrip(".")
+    if not re.match(r"^(0x[0-9a-f]*|\d+)(\.(0x[0-9a-f]*|\d+)){0,3}$", host):
+        return False
+    try:
+        socket.inet_aton(host)
         return True
-    return False
+    except OSError:
+        return False
 
 
 def scan_link(url, fetch=False):
@@ -1157,7 +1212,7 @@ def scan_link(url, fetch=False):
         urllib.parse.urlsplit(url)
     except ValueError:
         return {"input": url, "final": url, "chain": [url], "fetched": False, "status": None,
-                "err": "invalid", "flags": [{"sev": "high", "code": "invalid", "info": ""}],
+                "err": "invalid", "flags": [],
                 "verdict": "invalid"}
     final, status, err, chain, fetched = url, None, None, [url], False
     if fetch:
@@ -1181,14 +1236,27 @@ def scan_link(url, fetch=False):
     score = sum(weight.get(f["sev"], 0) for f in flags)
     if any(f["sev"] == "high" for f in flags):
         verdict = "high"
-    elif score >= 3:
-        verdict = "med"
+    elif score >= 3 or any(f["code"] == "brand" for f in flags):
+        verdict = "med"                                 # a borrowed brand name is never "low risk"
     elif score >= 1:
         verdict = "low"
     else:
         verdict = "clean"
     return {"input": url, "final": final or url, "chain": chain, "fetched": fetched,
             "status": status, "err": err, "flags": flags, "verdict": verdict}
+
+
+def _brand_lookalike(host, reg):
+    """The brand whose name appears anywhere in host although the domain isn't that brand's
+    (paypalsecure.com, login-microsoftonline.com), or None."""
+    sld = reg.split(".")[0]
+    for brand in _BRANDS:
+        text = host
+        for word in _BRAND_FALSE_FRIENDS.get(brand, ()):
+            text = text.replace(word, "")
+        if brand in text and sld != brand and reg not in _BRAND_ALLOW.get(brand, ()):
+            return brand
+    return None
 
 
 def _scan_flags(url, final, chain, typed_scheme, fetched):
@@ -1223,19 +1291,9 @@ def _scan_flags(url, final, chain, typed_scheme, fetched):
     reg = _registrable(host)
     if reg in _SHORTENERS:
         add("low", "short", reg)
-    # brand look-alike: the brand must appear as a whole label-word (split on '.'/'-'),
-    # and the registrable domain must not be the brand's own or an allow-listed one.
-    words = set()
-    for lab in labels:
-        for w in lab.split("-"):
-            if w:
-                words.add(w)
-    sld = reg.split(".")[0] if reg else ""
-    for brand in _BRANDS:
-        if brand in words:
-            if sld != brand and reg not in _BRAND_ALLOW.get(brand, ()):
-                add("med", "brand", brand)
-            break
+    brand = _brand_lookalike(host, reg)
+    if brand:
+        add("med", "brand", brand)
     if len(chain) >= 5:
         add("low", "redir", str(len(chain) - 1))
     try:
@@ -1250,11 +1308,19 @@ def _scan_flags(url, final, chain, typed_scheme, fetched):
 # ── interactive embedded terminal session ──
 class ShellSession:
     """A persistent PowerShell/CMD process with piped I/O. Output streams back
-    through on_output(text) (called from a reader thread). State (cwd, env,
-    variables) persists across commands within the session."""
+    through on_output(text), and on_exit() follows once when the process is gone — both
+    are called from a reader thread. State (cwd, env, variables) persists across
+    commands within the session."""
 
-    def __init__(self, shell="cmd", on_output=None):
+    # cmd shows no prompt of its own when its echo is off, so print the current folder
+    # after each command. `for` instead of `echo %CD%`: a folder like C:\R&D would
+    # otherwise be parsed as a command, and %errorlevel% stays what the user's command set.
+    _CMD_PROMPT = "echo.&for %I in (.) do @echo %~fI^>"
+
+    def __init__(self, shell="cmd", on_output=None, on_exit=None):
+        self.shell = shell
         self.on_output = on_output
+        self.on_exit = on_exit
         self.alive = True
         if shell == "powershell":
             args = ["powershell", "-NoLogo", "-NoProfile", "-NoExit", "-Command", "-"]
@@ -1264,7 +1330,7 @@ class ShellSession:
             # /Q disables cmd's own echo of piped commands, so a command the app
             # already printed doesn't appear a second time
             args = ["cmd.exe", "/Q"]
-            init = "@echo off\r\nchcp 65001>nul\r\n"
+            init = f"chcp 65001>nul\r\n{self._CMD_PROMPT}\r\n"
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"            # Python children emit UTF-8 instead of cp1252
         env["PYTHONIOENCODING"] = "utf-8"  # so tools printing box-drawing/emoji don't crash
@@ -1295,9 +1361,15 @@ class ShellSession:
             pass
         finally:
             self.alive = False
+            if self.on_exit:
+                self.on_exit()
 
     def send(self, command):
-        self.send_raw(command + "\r\n")
+        """Run a command (or several lines, sent as one block)."""
+        text = "".join(line + "\r\n" for line in command.split("\n"))
+        if self.shell == "cmd" and command.strip():
+            text += self._CMD_PROMPT + "\r\n"
+        self.send_raw(text)
 
     def send_raw(self, text):
         try:
@@ -1307,23 +1379,31 @@ class ShellSession:
             pass
 
     def close(self):
+        """End the shell AND its children without blocking the caller: taskkill is only
+        started here (so it also does its work when the app exits right after), waiting
+        for it happens in a thread."""
         self.alive = False
-        pid = getattr(self.proc, "pid", None)
-        try:
-            self.proc.stdin.close()
-        except Exception:
-            pass
-        if pid:                                         # kill the shell AND its children
+        killer = None
+        if self.proc.poll() is None:
             try:
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)],
-                               creationflags=CREATE_NO_WINDOW, capture_output=True, timeout=5)
+                killer = subprocess.Popen(["taskkill", "/T", "/F", "/PID", str(self.proc.pid)],
+                                          creationflags=CREATE_NO_WINDOW, stdin=subprocess.DEVNULL,
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError:
+                pass
+
+        def finish():
+            try:
+                if killer:
+                    killer.wait(timeout=5)
             except Exception:
                 pass
-        for step in (self.proc.terminate, self.proc.kill):
-            try:
-                step()
-            except Exception:
-                pass
+            for step in (self.proc.kill, self.proc.stdin.close):
+                try:
+                    step()
+                except Exception:
+                    pass
+        threading.Thread(target=finish, daemon=True).start()
 
 
 # ── admin / elevation ──

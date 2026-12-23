@@ -1,6 +1,8 @@
 """Branded building blocks for l53s tool pages."""
+import queue
 import re
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox
@@ -39,6 +41,100 @@ def section(parent, text):
     return ctk.CTkLabel(parent, text=f"── {text.upper()} ", text_color=C.accent, font=font(13, "bold"))
 
 
+class UiJobs:
+    """Background work for widgets (Page, BrandApp). Tk may only be touched from the main
+    thread, so worker threads just put callables into one queue; a single main-thread
+    timer runs them, and it only ticks while jobs are open."""
+    _UI_MS = 50
+
+    def _ui_init(self):
+        self._ui_queue = queue.Queue()
+        self._ui_open = 0
+        self._ui_timer = None
+
+    def post(self, func, *args):
+        """From any thread: run func(*args) in the main thread. Only while a job is open
+        (inside bg(), or between ui_begin() and ui_end())."""
+        self._ui_queue.put((func, args))
+
+    def throttled(self, func, every=0.1):
+        """A version of post(func, …) for progress callbacks that fire very often: calls
+        that come within `every` seconds of the last one are skipped."""
+        last = [0.0]
+
+        def call(*args):
+            now = time.monotonic()
+            if now - last[0] >= every:
+                last[0] = now
+                self.post(func, *args)
+        return call
+
+    def ui_begin(self):
+        """Main thread: a job starts, keep the queue timer running until ui_end()."""
+        self._ui_open += 1
+        if self._ui_timer is None:
+            self._ui_timer = self.after(self._UI_MS, self._ui_drain)
+
+    def ui_end(self):
+        self._ui_open -= 1
+
+    def _ui_drain(self):
+        self._ui_timer = None
+        stop = time.monotonic() + 0.04          # a flood of output must not freeze the window
+        while time.monotonic() < stop:
+            try:
+                func, args = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                func(*args)
+            except Exception:
+                self._report_exception()
+            if not self.winfo_exists():
+                return
+        if self._ui_timer is None and (self._ui_open > 0 or not self._ui_queue.empty()):
+            self._ui_timer = self.after(self._UI_MS, self._ui_drain)
+
+    def _ui_cancel(self):
+        if self._ui_timer is not None:
+            try:
+                self.after_cancel(self._ui_timer)
+            except tk.TclError:
+                pass
+            self._ui_timer = None
+
+    def _job_failed(self, error):
+        messagebox.showerror("l53s", t("error", str(error) or type(error).__name__))
+
+    def bg(self, work, done, *disable, always=None, failed=None):
+        """Run work() in a thread, then in the main thread: always() (success or not),
+        followed by done(result) or failed(error). Without `failed`, an error is shown as
+        a message. The `disable` buttons are locked while it runs."""
+        for b in disable:
+            b.configure(state="disabled")
+        self.ui_begin()
+
+        def finish(result, error):
+            self.ui_end()
+            for b in disable:
+                if b.winfo_exists():
+                    b.configure(state="normal")
+            if always:
+                always()
+            if error is None:
+                done(result)
+            else:
+                (failed or self._job_failed)(error)
+
+        def run():
+            try:
+                result, error = work(), None
+            except Exception as e:
+                result, error = None, e
+            self.post(finish, result, error)
+        threading.Thread(target=run, daemon=True).start()
+
+
 class Terminal(ctk.CTkTextbox):
     def __init__(self, parent, host=HOST, **kw):
         super().__init__(parent, font=font(13), wrap="none", **kw)
@@ -72,7 +168,6 @@ class Terminal(ctk.CTkTextbox):
             pass
 
     def _put(self, text, tag=None):
-        self._progress_active = False
         if getattr(self, "_interactive", False):
             # insert output just before the user's current input line, then move
             # the input boundary past it, so whatever they are typing stays at the bottom
@@ -82,6 +177,9 @@ class Terminal(ctk.CTkTextbox):
             self.see("end")
             return
         self.configure(state="normal")
+        if self._progress_active:              # the live progress line has no line break yet
+            self.insert("end", "\n")
+            self._progress_active = False
         self.insert("end", text, tag)
         self._trim()
         self.see("end")
@@ -95,10 +193,11 @@ class Terminal(ctk.CTkTextbox):
         self.configure(state="normal")
         if self._progress_active:
             self.delete("end-1l linestart", "end-1c")
-        elif self.index("end-1c") != "1.0":
+        elif not self.index("end-1c").endswith(".0"):
             self.insert("end", "\n")
         self.insert("end", text, "dim")
         self._progress_active = True
+        self._trim()
         self.see("end")
         self.configure(state="disabled")
 
@@ -114,7 +213,7 @@ class Terminal(ctk.CTkTextbox):
         self.bind("<Return>", self._in_return)
         self.bind("<KeyPress>", self._in_guard)
         self.bind("<BackSpace>", self._in_backspace)
-        self.bind("<Delete>", self._in_backspace)
+        self.bind("<Delete>", self._in_delete)
 
     def _in_return(self, _):
         text = self.get("input", "end-1c")
@@ -152,10 +251,16 @@ class Terminal(ctk.CTkTextbox):
         if self.compare("insert", "<=", "input"):
             return "break"                      # nothing to delete in the output region
 
+    def _in_delete(self, _):
+        # Delete removes the character to the right, so right at the boundary it's fine
+        if self._sel_touches_output() or self.compare("insert", "<", "input"):
+            return "break"
+
     def run(self, command):
         """Clear and show a prompt line with the command."""
         self.configure(state="normal")
         self.delete("1.0", "end")
+        self._progress_active = False
         self.configure(state="disabled")
         self._put(f"{self.host}@{brand_tool()}:~$ ", "prompt")
         self._put(command + "\n", "hl")
@@ -170,6 +275,7 @@ class Terminal(ctk.CTkTextbox):
     def clear(self):
         self.configure(state="normal")
         self.delete("1.0", "end")
+        self._progress_active = False
         if getattr(self, "_interactive", False):
             self.mark_set("input", "end-1c")
         else:
@@ -301,17 +407,24 @@ class ScrollFrame(ctk.CTkScrollableFrame):
             pass
 
 
-class Page(ctk.CTkFrame):
+def page_title(page):
+    """The translated name of a Page class or instance."""
+    return t(page.title_key or page.key)
+
+
+class Page(UiJobs, ctk.CTkFrame):
     """Base class for a tool page. Set `key` (text key for title, `d_`+key for the subtitle) and implement build()."""
     key = ""
+    title_key = ""         # only if the title uses another text key than `key`
     command = ""
 
     def __init__(self, master):
         super().__init__(master, fg_color="transparent")
         self.jobs = set()
+        self._ui_init()
         head = ctk.CTkFrame(self, fg_color="transparent")
         head.pack(fill="x", pady=(0, 16))
-        title = t(self.key).upper().replace(" ", "_")
+        title = page_title(self).upper().replace(" ", "_")
         trow = ctk.CTkFrame(head, fg_color="transparent")
         trow.pack(fill="x")
         ctk.CTkLabel(trow, text=f"> {title}", text_color=C.accent, font=font(26, "bold")).pack(side="left")
@@ -401,45 +514,28 @@ class Page(ctk.CTkFrame):
         self.jobs.add(job)
         return job
 
+    def cancel_later(self, job):
+        """Cancel a timer started with later()."""
+        self.jobs.discard(job)
+        try:
+            self.after_cancel(job)
+        except tk.TclError:
+            pass
+
+    def _job_failed(self, error):
+        messagebox.showerror("l53s", self._error_text(error))
+
     def _error_text(self, error):
         """Turn an exception into a readable message: map known internal codes to
         translated text, and never show an empty string."""
         msg = str(error).strip()
-        mapped = {"no-data": "bk_none", "bad": "bk_bad", "empty": "invalid",
-                  "invalid": "invalid", "no-permission": "upd_manual",
-                  "download-failed": "update_fail", "checksum-mismatch": "upd_mismatch",
-                  "no-checksum": "upd_manual", "no-exe": "upd_manual"}.get(msg)
+        mapped = {"no-data": "bk_none", "bad": "bk_bad", "empty": "invalid", "invalid": "invalid"}.get(msg)
         if mapped:
             return t(mapped)
         return t("error", msg or type(error).__name__)
 
-    def bg(self, work, done, *disable):
-        """Run work() in a thread, then done(result) on the UI thread."""
-        for b in disable:
-            b.configure(state="disabled")
-
-        def finish(result, error):
-            if not self.winfo_exists():
-                return
-            for b in disable:
-                b.configure(state="normal")
-            if error:
-                messagebox.showerror("l53s", self._error_text(error))
-            else:
-                done(result)
-
-        def run():
-            try:
-                result, error = work(), None
-            except Exception as e:
-                result, error = None, e
-            try:
-                self.after(0, finish, result, error)
-            except (RuntimeError, tk.TclError):
-                pass
-        threading.Thread(target=run, daemon=True).start()
-
     def destroy(self):
+        self._ui_cancel()
         for job in self.jobs:
             try:
                 self.after_cancel(job)
