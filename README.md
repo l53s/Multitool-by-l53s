@@ -59,7 +59,7 @@ The sidebar groups the 15 modules into **System · Files · Media · Network** �
 | `01` | **System info** | Live **CPU + RAM usage**, **GPU + driver status**, **temperatures**, drives and uptime, with bars that turn yellow and red when it gets full |
 | `02` | **Cleanup** | Removes empty folders and temp files older than 24 h |
 | `03` | **Backup** | Saves your notes and settings to a `.zip` and restores them later — so everything carries over to the next version |
-| `04` | **Terminal** | A **real terminal inside the app** — pick **PowerShell** or **CMD**, run commands and see the output live (ANSI colors, full UTF-8). Save multi-command **shortcuts** you can edit, type or paste **directly** in the terminal, and optionally run **as Administrator** |
+| `04` | **Terminal** | A **real terminal inside the app** — pick **PowerShell** or **CMD**, run commands and see the output live (ANSI colors, full UTF-8). CMD shows its own prompt, so programs that ask for input (`pause`, `set /p`, `python -i`) work too. Save multi-command **shortcuts** you can edit, type or paste **directly** in the terminal, and optionally run **as Administrator** |
 
 **Files**
 
@@ -85,7 +85,7 @@ The sidebar groups the 15 modules into **System · Files · Media · Network** �
 | `12` | **Network** | Local and public IP, ping, port check and a download speed test |
 | `13` | **IP lookup** | Enter an IP or host and pull everything public about it — location, ISP, ASN, timezone, reverse DNS and proxy/hosting flags |
 | `14` | **Proxy checker** | Paste a list or load a file and test every proxy at once — handles `host:port`, `host:port:user:pass` and `user:pass@host:port`, and shows which ones are **alive** (with latency) and which are **dead** (a captive-portal "200" is reported dead, not alive). **HTTP/HTTPS only** — SOCKS proxies are read but not tested |
-| `15` | **Link scanner** | Check a suspicious link for phishing/scam traits **before you open it**. **URL-only by default** — the link is never opened, so a targeted phishing sender can't tell you looked. Flags look-alike brand names, raw IPs, punycode, missing HTTPS, odd TLDs, shorteners and more, then gives a clear verdict. Following the redirect chain is **opt-in** (it does open the link, with a clear warning) |
+| `15` | **Link scanner** | Check a suspicious link for phishing/scam traits **before you open it**. **URL-only by default** — the link is never opened, so a targeted phishing sender can't tell you looked. Flags look-alike brand names, raw IPs, punycode, missing HTTPS, odd TLDs, shorteners and more, then gives a clear verdict: a borrowed brand name alone is "low risk", together with any other sign it becomes "be careful". Following the redirect chain is **opt-in** (it does open the link, with a clear warning) |
 
 **Stay up to date:** the **Update** button checks GitHub for the newest release and, when one is ready, updates the app with **one click** — plus a small banner on start when an update is waiting.
 
@@ -174,7 +174,7 @@ For the Media module you also need `ffmpeg` on your PATH (or next to the script)
 | 🖥️ **Terminal is yours** | The in-app terminal runs only the commands **you** type; Administrator mode is off until you turn it on and confirm the Windows prompt |
 | ✋ **Asks first** | `build_exe.bat` shows exactly what it installs and downloads and waits for **Y**. Files are only moved or deleted after a confirmation |
 | ♻️ **Recycle Bin** | Duplicates go to the Recycle Bin, and you can't select every copy of a file. USB sticks and network drives often have no Recycle Bin — there Windows warns you before anything is deleted for good, and saying no simply cancels |
-| 🧹 **Careful cleanup** | "Empty folders" never looks into Git repositories, dot-folders or hidden/system folders, so it can't break a project |
+| 🧹 **Careful cleanup** | "Empty folders" never looks into Git repositories, dot-folders, hidden/system folders or folders that are links to another place, so it can't break a project |
 | 💾 **Backup** | Export your notes and settings to a `.zip` and restore them in a new version. Restore only reads the tool's own data files — manipulated archive paths are ignored |
 | ⚙️ **Optional autostart** | Off by default. Turn it on in Settings to launch with Windows; turn it back off any time |
 | 📁 **Your data** | Everything lives in `%APPDATA%\l53s\`. Look and language (`settings.json`, `language.txt`) are shared by all l53s tools; what belongs to the Multitool has its own files: `multitool_notes.json` and `multitool_settings.json` (favorites, terminal shortcuts, update check). Settings from older versions are moved over automatically. A backup zips the whole folder and an update keeps it untouched, so everything carries over. **Reset** in Settings restores only the appearance |

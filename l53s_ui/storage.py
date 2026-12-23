@@ -66,17 +66,26 @@ def _clean_tool_value(key, value):
     return clean
 
 
+def tool_slug(tool):
+    """The tool's name as it is used in file names: 'MULTITOOL' → 'multitool'."""
+    return re.sub(r"[^a-z0-9]+", "_", tool.lower()).strip("_") or "tool"
+
+
+def tool_settings_name(tool):
+    return f"{tool_slug(tool)}_settings.json"
+
+
 class ToolSettings(dict):
     """The settings of one tool, stored in <tool>_settings.json."""
 
     def __init__(self, tool):
         super().__init__(copy.deepcopy(TOOL_DEFAULTS))
-        slug = re.sub(r"[^a-z0-9]+", "_", tool.lower()).strip("_") or "tool"
-        self.file = data_file(f"{slug}_settings.json")
+        self.file = data_file(tool_settings_name(tool))
 
     def load(self, migrate=False):
         """Read the file. With migrate=True and no file yet, take over the values that
-        versions before 1.4 kept in the shared settings.json (and remove them there)."""
+        older versions (favorites/shortcuts in the shared settings.json) left there, and
+        remove them from the shared file."""
         self.clear()
         self.update(copy.deepcopy(TOOL_DEFAULTS))
         if migrate and not self.file.exists():

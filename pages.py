@@ -152,7 +152,7 @@ class SystemPage(Page):
         if roots:
             self.drive_note.pack_forget()
         else:
-            self.drive_note.configure(text=t("temp_na"))
+            self.drive_note.configure(text=t("no_drives"))
             self.drive_note.pack(anchor="w", pady=(0, 10))
         for d, used, total in found:
             self.drives[d].set(used, total, t("used_of", human(used), human(total)))
@@ -1091,8 +1091,10 @@ class ProxyCheckPage(Page):
         if any((px.get("scheme") or "").startswith("socks") for px in proxies):
             self.term.warn(t("p_socks"))      # SOCKS are parsed but not tested
 
+        progress = self.throttled(self.term.progress)
+
         def on_result(done, total, r):
-            self.post(self.term.progress, t("p_progress", done, total))   # live "12/80 checked"
+            progress(t("p_progress", done, total))         # live "12/80 checked"
 
         def done(res):
             alive = sorted((r for r in res if r["ok"]), key=lambda r: r["ms"])
@@ -1206,8 +1208,18 @@ class TerminalPage(Page):
         button(inp, t("trm_send"), self._send, width=120).pack(side="left")
         self.term = self.terminal()
         self.term.enable_input(self._submit_from_terminal)
+        # a session keeps the job queue open for as long as it lives: look for output less
+        # often while it is silent, and even less while the page isn't shown
+        self._ui_idle_ms = 250
+        tk.Misc.bind(self, "<Map>", lambda e: self._shown(True), add="+")
+        tk.Misc.bind(self, "<Unmap>", lambda e: self._shown(False), add="+")
         self._restart()
         self.cmd.focus_set()
+
+    def _shown(self, visible):
+        self._ui_idle_ms = 250 if visible else 500
+        if visible and self._ui_timer is not None:
+            self.ui_wake()
 
     def _shell(self):
         return "powershell" if self.shell_sel.get() == t("trm_ps") else "cmd"
@@ -1255,16 +1267,29 @@ class TerminalPage(Page):
         if sid == self._session_id:
             self.term.write_ansi(text)
 
+    def _at_prompt(self, typed=0):
+        """True if cmd's prompt stands right in front of the input (or in front of the
+        last `typed` characters), i.e. no program is running that would read the line."""
+        return self._shell() == "cmd" and core.is_cmd_prompt(self.term.line_before(typed))
+
     def _run_command(self, command, echo=True):
         if not self.session or not self.session.alive:
             self._restart()
         if command.strip():
             self._hist.append(command)
         self._hix = len(self._hist)
+        first, _, more = command.partition("\n")
+        # Behind cmd's prompt only the first line is shown here: cmd repeats each further
+        # line itself behind the prompt it belongs to. Input for a running program and
+        # everything in PowerShell is shown completely, nobody else would do it.
+        at_prompt = self._at_prompt(0 if echo else len(command) + 1)
         if echo:
-            self.term.write(command + "\n", "hl")   # show it after the prompt
+            self.term.write((first if at_prompt else command) + "\n", "hl")
+        elif at_prompt and more:
+            self.term.erase_before_input(len(more) + 1)
         if self.session:
-            self.session.send(command)
+            self.session.send(command, shown=at_prompt)
+            self.ui_wake()
 
     def _send(self):
         self._run_command(self.cmd.get(), echo=True)
@@ -1314,11 +1339,15 @@ class TerminalPage(Page):
         sc = self._shortcuts[i]
         if not self.session or not self.session.alive:
             self._restart()
+        at_prompt = self._at_prompt()
         self.term.write(f"\n[ {sc['name']} ]\n", "ok")
         for n, cmd in enumerate(sc["commands"], 1):
             self.term.write(f"{n}. {cmd}\n", "dim")
-            if self.session:
-                self.session.send(cmd)
+        if self.session:
+            # an empty line first gives cmd a fresh prompt below the list; from there on
+            # it shows each command itself, right where its output begins
+            self.session.send("\n".join([""] * at_prompt + sc["commands"]), shown=at_prompt)
+            self.ui_wake()
 
     def _delete_shortcut(self, i):
         sc = self._shortcuts[i]

@@ -18,6 +18,7 @@ import time
 import types
 import unittest
 import zipfile
+from collections import deque
 from pathlib import Path
 from unittest import mock
 
@@ -26,7 +27,7 @@ sys.path.insert(0, ROOT)
 
 import core  # noqa: E402
 import media  # noqa: E402
-from l53s_ui import storage  # noqa: E402
+from l53s_ui import jobs, storage  # noqa: E402
 
 
 class TempDirCase(unittest.TestCase):
@@ -44,7 +45,7 @@ class TempDirCase(unittest.TestCase):
 class NoGuiNeeded(unittest.TestCase):
     def test_logic_imports_without_customtkinter(self):
         code = ("import sys; sys.modules['customtkinter'] = sys.modules['tkinter'] = None; "
-                "import core, media, strings, l53s_ui.storage, l53s_ui.i18n")
+                "import core, media, strings, l53s_ui.jobs, l53s_ui.storage, l53s_ui.i18n")
         r = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
 
@@ -133,16 +134,25 @@ class LinkScanUrlOnly(unittest.TestCase):
     def test_legit_domains_clean(self):
         for u in ["outlook.live.com", "amazon.co.uk", "amazon.de", "steamcommunity.com",
                   "login.microsoftonline.com", "pineapple.com", "accounts.google.com",
-                  "fonts.googleapis.com", "thebay.com", "www.paypal.com"]:
+                  "fonts.googleapis.com", "thebay.com", "www.paypal.com",
+                  "sparkasse-bremen.de", "sparkasse-muensterland-ost.de", "berliner-sparkasse.de",
+                  "www.sparkasse-hannover.de", "googlemail.com", "googlesource.com", "amazontrust.com",
+                  "paypal-community.com", "microsoftedge.com", "ebaymotors.com", "steamdeck.com"]:
             self.assertEqual(core.scan_link(u)["verdict"], "clean", u)
 
     def test_brand_lookalikes_flagged(self):
         for u in ["paypal-login.xyz", "paypalsecure.com", "microsoftsupport.net", "appleid-verify.com",
                   "login-microsoftonline.com", "paypal.com.evil.net", "pineapple-appleid.com",
-                  "paypal.s3.amazonaws.com"]:
+                  "paypal.s3.amazonaws.com", "sparkasse-login.xyz", "sparkasse-verify.com",
+                  "sparkasse-login.de"]:
             d = core.scan_link(u)
             self.assertIn("brand", {f["code"] for f in d["flags"]}, u)
-            self.assertIn(d["verdict"], ("med", "high"), u)       # never just "low risk"
+
+    def test_brand_alone_is_low_with_another_sign_med(self):
+        for u, verdict in [("paypalsecure.com", "low"), ("sparkasse-verify.com", "low"),
+                           ("paypal-login.xyz", "med"), ("sparkasse-login.xyz", "med"),
+                           ("http://paypalsecure.com", "med")]:
+            self.assertEqual(core.scan_link(u)["verdict"], verdict, u)
 
     def test_every_allowlist_entry_is_needed(self):
         # outlook is the brand in the subdomain (outlook.live.com), the others are in the domain
@@ -353,6 +363,13 @@ class OwnData(TempDirCase):
         ts.load(migrate=True)
         return ts
 
+    def test_one_name_for_the_settings_file(self):
+        self.assertEqual(storage.tool_settings_name("MULTITOOL"), "multitool_settings.json")
+        self.assertEqual(core.TOOL_SETTINGS_NAME, "multitool_settings.json")
+        self.assertEqual(storage.ToolSettings(core.TOOL_NAME).file.name, core.TOOL_SETTINGS_NAME)
+        self.assertEqual(core._OWN_DATA_PREFIX, "multitool_")
+        self.assertEqual(storage.tool_settings_name("My Tool 2!"), "my_tool_2_settings.json")
+
     def test_broken_notes_are_ignored(self):
         for text in ('{"a": 1}', '"x"', "123", "not json", '[{"name": 5, "path": "x"}]', '[{"name": "a", "path": null}, 7]'):
             core.NOTES_FILE.write_text(text)
@@ -465,16 +482,114 @@ class Drives(unittest.TestCase):
 
 
 class ShellPrompt(unittest.TestCase):
-    def sent(self, shell, command):
-        s = core.ShellSession.__new__(core.ShellSession)
-        s.shell, out = shell, []
-        s.send_raw = out.append
-        s.send(command)
-        return "".join(out)
+    P = "C:\\Users\\R&D>"
 
-    def test_cmd_gets_one_prompt_per_block(self):
-        self.assertEqual(self.sent("cmd", "a\nb"), f"a\r\nb\r\n{core.ShellSession._CMD_PROMPT}\r\n")
-        self.assertEqual(self.sent("powershell", "a"), "a\r\n")
+    def test_nothing_is_sent_after_a_command(self):
+        # an extra line would be read by the program the command starts (python -i, set /p)
+        for shell in ("cmd", "powershell"):
+            s = core.ShellSession.__new__(core.ShellSession)
+            s._echo, out = core._CmdEchoFilter() if shell == "cmd" else None, []
+            s.send_raw = out.append
+            s.send("set /p N=Name:\nBob", shown=True)
+            self.assertEqual(out, ["set /p N=Name:\r\nBob\r\n"])
+
+    def test_strip_cmd_echo(self):
+        pending = deque(["dir /b"])
+        out, rest = core._strip_cmd_echo(f"{self.P}dir /b\na.txt\n\n{self.P}", pending)
+        self.assertEqual((out, rest, list(pending)), (f"{self.P}a.txt\n\n", self.P, []))
+
+    def test_only_a_command_behind_a_prompt_is_echo(self):
+        pending = deque(["dir"])
+        text = f"dir\n{self.P}other\nx {self.P}dir\n"
+        self.assertEqual(core._strip_cmd_echo(text, pending), (text, ""))
+        self.assertEqual(list(pending), ["dir"])
+
+    def test_prompt_detection(self):
+        for line in (self.P, "Z:\\>", "(my venv) C:\\x y>"):
+            self.assertTrue(core.is_cmd_prompt(line), line)
+        for line in ("", ">>> ", "Name: ", self.P + "dir", "a>"):
+            self.assertFalse(core.is_cmd_prompt(line), line)
+
+    def test_stream_split_anywhere(self):
+        """What the app shows is the same however the pipe cuts the stream."""
+        stream = f"echo hi\nhi\n\n{self.P}echo two\ntwo\n\n{self.P}"
+        want = f"hi\n\n{self.P}echo two\ntwo\n\n{self.P}"       # the 2nd was not shown by the app
+        for size in range(1, len(stream) + 1):
+            f = core._CmdEchoFilter()
+            self.assertEqual(f.feed("\n" + self.P), "\n" + self.P)  # a waiting prompt shows at once
+            f.expect("echo hi")
+            got = "".join(f.feed(stream[i:i + size]) for i in range(0, len(stream), size))
+            self.assertEqual(got + f.rest(), want, size)
+
+    def test_held_back_start_is_not_lost(self):
+        f = core._CmdEchoFilter()
+        f.expect("dir")
+        self.assertEqual(f.feed(self.P + "di"), self.P)
+        self.assertEqual(f.feed("sk"), "disk")
+        f.feed("\n" + self.P + "d")
+        self.assertEqual(f.rest(), "d")
+
+
+class ThrottledCalls(unittest.TestCase):
+    def setUp(self):
+        self.now = 100.0
+        self.q = jobs.CallQueue(clock=lambda: self.now)
+        self.progress = self.q.throttled("progress", every=0.1)
+
+    def drain(self):
+        return [(f, *a) for f, a in iter(self.q.next, None)]
+
+    def test_newest_dropped_call_is_delivered_once(self):
+        for i in range(5):
+            self.progress(i)
+        self.assertEqual(self.drain(), [("progress", 0)])
+        self.assertFalse(self.q.empty())                    # so the timer keeps running
+        self.now += 0.11
+        self.assertEqual(self.drain(), [("progress", 4)])
+        self.assertTrue(self.q.empty())
+
+    def test_last_progress_comes_before_the_result(self):
+        self.progress("97%")
+        self.progress("100%")
+        self.q.put("done")
+        self.now += 1
+        self.assertEqual(self.drain(), [("progress", "97%"), ("progress", "100%"), ("done",)])
+
+    def test_rate_is_limited(self):
+        got = 0
+        for i in range(1000):                               # one second, a call per millisecond
+            self.progress(i)
+            got += len(self.drain())
+            self.now += 0.001
+        self.assertLessEqual(got, 11)
+
+
+class LinkedFolders(TempDirCase):
+    def test_links_are_not_entered(self):
+        (self.tmp / "junction" / "empty").mkdir(parents=True)
+        (self.tmp / "parent" / "junction").mkdir(parents=True)
+        (self.tmp / "real" / "empty").mkdir(parents=True)
+        for d in ("junction", "real"):
+            (self.tmp / d / f"{d}.bin").write_text("same content")
+        with mock.patch.object(core, "_is_reparse_point", lambda p: Path(p).name == "junction"):
+            self.assertEqual({p.name for p in core.empty_folders(self.tmp)}, {"empty"})
+            self.assertEqual([p.parent.name for p in core.empty_folders(self.tmp)], ["real"])
+            self.assertEqual([Path(p).name for _, p in core.biggest(self.tmp, 9)], ["real.bin"])
+            self.assertEqual(core.find_duplicates(self.tmp, lambda f: None), [])
+            with mock.patch.object(core, "temp_dir", lambda: self.tmp):
+                os.utime(self.tmp / "junction" / "junction.bin", (0, 0))
+                self.assertEqual(core.old_temp_files(), [])
+
+    def test_onedrive_folders_are_real_folders(self):
+        def tagged(attributes, tag):
+            st = types.SimpleNamespace(st_file_attributes=attributes, st_reparse_tag=tag)
+            with mock.patch.object(Path, "lstat", lambda self: st), \
+                    mock.patch.object(Path, "is_symlink", lambda self: False), \
+                    mock.patch.object(os.path, "isjunction", lambda p: False, create=True):
+                return core._is_reparse_point("x")
+        self.assertTrue(tagged(0x410, 0xA0000003))          # junction
+        self.assertFalse(tagged(0x410, 0x9000601A))         # OneDrive
+        self.assertFalse(tagged(0x10, 0))                   # ordinary folder
 
 
 class MediaOptions(TempDirCase):

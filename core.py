@@ -20,11 +20,14 @@ import urllib.request
 import urllib.parse
 import urllib.error
 from pathlib import Path
-from collections import defaultdict
+from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # l53s_ui.storage / .i18n are GUI-free, so the logic here stays testable without tkinter
-from l53s_ui.storage import DATA_DIR, SHARED_SETTINGS, TOOL_DEFAULTS, atomic_write, data_file, drop_legacy_keys
+from l53s_ui.storage import (DATA_DIR, SHARED_SETTINGS, TOOL_DEFAULTS, atomic_write, data_file,
+                             drop_legacy_keys, tool_settings_name, tool_slug)
+
+TOOL_NAME = "MULTITOOL"         # the only place: main.py and all file names use it
 
 HOME = Path.home()
 DOWNLOADS = HOME / "Downloads"
@@ -248,6 +251,33 @@ def _is_hidden_or_system(path):
         return False
 
 
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+_NAME_SURROGATE = 0x20000000         # tag bit: "this entry stands for another place"
+
+
+def _is_reparse_point(path):
+    """True for a folder that is really a link to another place: junctions (mklink /J),
+    symlinks, mounted volumes. OneDrive marks its ordinary folders as reparse points too,
+    but without the name-surrogate bit — those are real folders and must not be skipped."""
+    path = Path(path)
+    if path.is_symlink() or getattr(os.path, "isjunction", lambda p: False)(path):
+        return True
+    try:
+        st = path.lstat()
+        if not st.st_file_attributes & _FILE_ATTRIBUTE_REPARSE_POINT:
+            return False
+        return bool(st.st_reparse_tag & _NAME_SURROGATE)
+    except (OSError, AttributeError):
+        return False
+
+
+def _walk(folder):
+    """os.walk that never leaves `folder`: os.walk alone follows junctions on Python < 3.12."""
+    for root, dirs, files in os.walk(folder):
+        dirs[:] = [d for d in dirs if not _is_reparse_point(os.path.join(root, d))]
+        yield root, dirs, files
+
+
 def _self_path():
     try:
         return os.path.normcase(os.path.abspath(sys.executable))
@@ -315,7 +345,7 @@ def find_duplicates(folder, progress):
     counted once — deleting them frees no space."""
     by_size = defaultdict(list)
     seen_inodes = set()
-    for root, _, files in os.walk(folder):
+    for root, _, files in _walk(folder):
         for name in files:
             p = Path(root) / name
             try:
@@ -389,7 +419,7 @@ def to_recycle_bin(paths):
 
 def biggest(folder, top):
     heap = []
-    for root, _, files in os.walk(folder):
+    for root, _, files in _walk(folder):
         for name in files:
             p = os.path.join(root, name)
             try:
@@ -470,8 +500,8 @@ _VCS_DIRS = {".git", ".svn", ".hg"}
 
 def _is_protected_dir(path):
     """Folders cleanup must never look into: repositories (.git needs its empty folders),
-    other dot-folders, and hidden/system folders."""
-    return path.name.startswith(".") or _is_hidden_or_system(path)
+    other dot-folders, hidden/system folders, and links to another place."""
+    return path.name.startswith(".") or _is_reparse_point(path) or _is_hidden_or_system(path)
 
 
 def empty_folders(folder):
@@ -514,7 +544,7 @@ def temp_dir():
 def old_temp_files():
     cutoff = time.time() - 86400
     files = []
-    for r, _, fs in os.walk(temp_dir()):
+    for r, _, fs in _walk(temp_dir()):
         for name in fs:
             p = Path(r) / name
             try:
@@ -569,7 +599,7 @@ def save_notes(notes):
 # zips that folder; a restore unzips it back — so new data is covered automatically.
 BACKUP_MARK = "l53s-multitool-backup"
 _MANIFEST = "l53s-backup.json"
-TOOL_SETTINGS_NAME = "multitool_settings.json"
+TOOL_SETTINGS_NAME = tool_settings_name(TOOL_NAME)
 
 
 def backup_targets():
@@ -622,7 +652,7 @@ def restore_backup(zip_path):
         if _MANIFEST not in names:
             raise RuntimeError("bad")
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        # a backup from before 1.4 keeps favorites and shortcuts in the shared settings.json:
+        # a backup of an older version (favorites/shortcuts in the shared settings.json):
         # drop the newer file, so loading takes them over instead of ignoring them
         if TOOL_SETTINGS_NAME not in names and _has_legacy_keys(zf):
             silent_unlink(DATA_DIR / TOOL_SETTINGS_NAME)
@@ -760,7 +790,7 @@ _MULTITOOL_MARK = ".l53s-multitool"
 _HELP_TXT = "Pin to Start for quick access.txt"
 # Data files that belong only to the Multitool (notes, favorites, shortcuts, …). The shared
 # files settings.json / language.txt may be used by other l53s tools, so they are kept.
-_OWN_DATA_PREFIX = "multitool_"
+_OWN_DATA_PREFIX = tool_slug(TOOL_NAME) + "_"
 
 
 def _program_target():
@@ -837,7 +867,7 @@ def uninstall():
         pass
     for f in _own_data_files():
         silent_unlink(f)
-    drop_legacy_keys(data_file(SHARED_SETTINGS))      # leftovers of versions before 1.4
+    drop_legacy_keys(data_file(SHARED_SETTINGS))      # older versions: favorites/shortcuts in the shared settings.json
     try:
         if DATA_DIR.exists() and not any(DATA_DIR.iterdir()):
             DATA_DIR.rmdir()
@@ -1115,24 +1145,30 @@ _BRANDS = ("paypal", "amazon", "apple", "microsoft", "google", "netflix", "faceb
 # amazon.co.uk need no entry (the name IS the brand). Every entry here prevents a false
 # alarm that would otherwise happen — tests/test_core.py checks that for each of them.
 _BRAND_ALLOW = {
-    "paypal": {"paypalobjects.com"},
-    "amazon": {"amazonaws.com", "media-amazon.com", "ssl-images-amazon.com", "amazon-adsystem.com"},
+    "paypal": {"paypalobjects.com", "paypal-community.com"},
+    "amazon": {"amazonaws.com", "media-amazon.com", "ssl-images-amazon.com", "amazon-adsystem.com",
+               "amazontrust.com"},
     "apple": {"cdn-apple.com", "apple-cloudkit.com"},
-    "microsoft": {"microsoftonline.com", "microsoft365.com", "microsoftstream.com"},
+    "microsoft": {"microsoftonline.com", "microsoft365.com", "microsoftstream.com", "microsoftedge.com"},
     "outlook": {"live.com", "office.com", "office365.com"},          # outlook.live.com, …
     "google": {"googleapis.com", "googleusercontent.com", "googletagmanager.com", "google-analytics.com",
                "googlesyndication.com", "googleadservices.com", "googlevideo.com", "googleblog.com",
-               "withgoogle.com"},
+               "withgoogle.com", "googlemail.com", "googlesource.com"},
     "facebook": {"facebookmail.com"},
     "instagram": {"cdninstagram.com"},
     "steam": {"steampowered.com", "steamcommunity.com", "steamstatic.com", "steamusercontent.com",
-              "steamcontent.com", "steamdb.info"},
+              "steamcontent.com", "steamdb.info", "steamdeck.com"},
     "discord": {"discordapp.com", "discordapp.net", "discordstatus.com"},
-    "ebay": {"ebayimg.com", "ebaystatic.com", "ebayinc.com", "ebay-kleinanzeigen.de"},
+    "ebay": {"ebayimg.com", "ebaystatic.com", "ebayinc.com", "ebaymotors.com", "ebay-kleinanzeigen.de"},
     "dhl": {"dpdhl.com", "dhlparcel.nl"},
     "telekom": {"open-telekom-cloud.com"},
-    "sparkasse": {"berliner-sparkasse.de", "sparkasse-koelnbonn.de", "sparkasse-hannover.de",
-                  "sparkasse-nuernberg.de"},
+}
+# Hundreds of independent savings banks use their town's name, so a rule instead of a list:
+# sparkasse-bremen.de, berliner-sparkasse.de, … (only .de). Names built from typical
+# phishing words (sparkasse-login.de) don't count as a town.
+_BRAND_PATTERNS = {
+    "sparkasse": re.compile(r"^(?!.*(login|verif|sicher|konto|update|kunde|support|push-?tan|banking))"
+                            r"(sparkasse-?[a-z0-9-]+|[a-z0-9-]+-sparkasse)\.de$"),
 }
 # ordinary words that merely contain a brand name; they are blanked out before searching
 _BRAND_FALSE_FRIENDS = {
@@ -1236,8 +1272,8 @@ def scan_link(url, fetch=False):
     score = sum(weight.get(f["sev"], 0) for f in flags)
     if any(f["sev"] == "high" for f in flags):
         verdict = "high"
-    elif score >= 3 or any(f["code"] == "brand" for f in flags):
-        verdict = "med"                                 # a borrowed brand name is never "low risk"
+    elif score >= 3:                    # a brand name (2) needs one more sign to get here
+        verdict = "med"
     elif score >= 1:
         verdict = "low"
     else:
@@ -1254,7 +1290,10 @@ def _brand_lookalike(host, reg):
         text = host
         for word in _BRAND_FALSE_FRIENDS.get(brand, ()):
             text = text.replace(word, "")
-        if brand in text and sld != brand and reg not in _BRAND_ALLOW.get(brand, ()):
+        if brand not in text or sld == brand or reg in _BRAND_ALLOW.get(brand, ()):
+            continue
+        pattern = _BRAND_PATTERNS.get(brand)
+        if not (pattern and pattern.match(reg)):
             return brand
     return None
 
@@ -1306,34 +1345,89 @@ def _scan_flags(url, final, chain, typed_scheme, fetched):
 
 
 # ── interactive embedded terminal session ──
+# cmd's own prompt (PROMPT=$P$G), with the "(venv) " a Python environment puts in front
+_CMD_PROMPT_RE = re.compile(r"((?:\([^()\n]*\) )?[A-Za-z]:\\[^\n>]*>)(.*)")
+
+
+def is_cmd_prompt(line):
+    """True if the line is just cmd's prompt, waiting for a command."""
+    m = _CMD_PROMPT_RE.fullmatch(line)
+    return bool(m) and not m.group(2)
+
+
+def _strip_cmd_echo(text, pending):
+    """cmd repeats every command it reads from a pipe behind its prompt. Cut out the
+    commands in `pending` (a deque), which the app has already shown there itself.
+    `text` starts at the beginning of a line. Returns (output, rest): the finished lines
+    and the unfinished last one, which has to be passed in again with the next text."""
+    *lines, rest = text.split("\n")
+    out = []
+    for line in lines:
+        m = _CMD_PROMPT_RE.fullmatch(line) if pending else None
+        if m and m.group(2).rstrip() == pending[0].rstrip():
+            pending.popleft()
+            out.append(m.group(1))         # the line break belongs to the command as well
+        else:
+            out.append(line + "\n")
+    return "".join(out), rest
+
+
+class _CmdEchoFilter:
+    """Applies _strip_cmd_echo to a stream that arrives in pieces. An unfinished line is
+    passed on at once — that is how a waiting prompt looks — except for characters that
+    may turn out to be the beginning of a pending command."""
+
+    def __init__(self):
+        self.pending = deque()
+        self._line = ""                    # the unfinished line …
+        self._shown = 0                    # … and how much of it was already passed on
+
+    def expect(self, command):
+        """The app has shown this command itself. Called from the main thread while feed()
+        runs in the reader thread, so the deque is replaced, never emptied under its feet."""
+        self.pending = deque([command])
+
+    def feed(self, text):
+        pending = self.pending
+        out, self._line = _strip_cmd_echo(self._line + text, pending)
+        visible = self._line
+        m = _CMD_PROMPT_RE.fullmatch(visible) if pending else None
+        if m and (pending[0].startswith(m.group(2)) or m.group(2).rstrip() == pending[0].rstrip()):
+            visible = m.group(1)
+        result = (out + visible)[self._shown:]
+        self._shown = len(visible)
+        return result
+
+    def rest(self):
+        """What is still held back when the stream ends."""
+        return self._line[self._shown:]
+
+
 class ShellSession:
     """A persistent PowerShell/CMD process with piped I/O. Output streams back
     through on_output(text), and on_exit() follows once when the process is gone — both
     are called from a reader thread. State (cwd, env, variables) persists across
     commands within the session."""
 
-    # cmd shows no prompt of its own when its echo is off, so print the current folder
-    # after each command. `for` instead of `echo %CD%`: a folder like C:\R&D would
-    # otherwise be parsed as a command, and %errorlevel% stays what the user's command set.
-    _CMD_PROMPT = "echo.&for %I in (.) do @echo %~fI^>"
-
     def __init__(self, shell="cmd", on_output=None, on_exit=None):
         self.shell = shell
         self.on_output = on_output
         self.on_exit = on_exit
         self.alive = True
+        self._echo = _CmdEchoFilter() if shell == "cmd" else None
         if shell == "powershell":
             args = ["powershell", "-NoLogo", "-NoProfile", "-NoExit", "-Command", "-"]
             init = ("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
                     "try{$PSStyle.OutputRendering='PlainText'}catch{}\r\n")
         else:
-            # /Q disables cmd's own echo of piped commands, so a command the app
-            # already printed doesn't appear a second time
-            args = ["cmd.exe", "/Q"]
-            init = f"chcp 65001>nul\r\n{self._CMD_PROMPT}\r\n"
+            # echo stays on: only cmd itself knows when a program is done, so its own
+            # prompt is the one that never ends up as input of `python -i` or `set /p`
+            args = ["cmd.exe", "/K", "chcp 65001>nul"]
+            init = ""
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"            # Python children emit UTF-8 instead of cp1252
         env["PYTHONIOENCODING"] = "utf-8"  # so tools printing box-drawing/emoji don't crash
+        env["PROMPT"] = "$P$G"             # the form _CMD_PROMPT_RE knows
         self.proc = subprocess.Popen(
             args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             bufsize=0, creationflags=CREATE_NO_WINDOW, env=env)
@@ -1349,14 +1443,15 @@ class ShellSession:
         try:
             while True:
                 data = self.proc.stdout.read(4096)
-                if not data:
-                    tail = dec.decode(b"", final=True)
-                    if tail and self.on_output:
-                        self.on_output(tail.replace("\r\n", "\n").replace("\r", ""))
-                    break
-                text = dec.decode(data)
+                text = dec.decode(data, final=not data).replace("\r", "")
+                if self._echo:
+                    text = self._echo.feed(text)
+                    if not data:
+                        text += self._echo.rest()
                 if text and self.on_output:
-                    self.on_output(text.replace("\r\n", "\n").replace("\r", ""))
+                    self.on_output(text)
+                if not data:
+                    break
         except Exception:
             pass
         finally:
@@ -1364,12 +1459,13 @@ class ShellSession:
             if self.on_exit:
                 self.on_exit()
 
-    def send(self, command):
-        """Run a command (or several lines, sent as one block)."""
-        text = "".join(line + "\r\n" for line in command.split("\n"))
-        if self.shell == "cmd" and command.strip():
-            text += self._CMD_PROMPT + "\r\n"
-        self.send_raw(text)
+    def send(self, command, shown=False):
+        """Send a command (or several lines) to the shell. shown=True: the app has already
+        written the first line behind cmd's prompt, so cmd's echo of it is left out."""
+        lines = command.split("\n")
+        if self._echo and shown:
+            self._echo.expect(lines[0])
+        self.send_raw("".join(line + "\r\n" for line in lines))
 
     def send_raw(self, text):
         try:

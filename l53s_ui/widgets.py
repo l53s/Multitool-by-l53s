@@ -1,5 +1,4 @@
 """Branded building blocks for l53s tool pages."""
-import queue
 import re
 import threading
 import time
@@ -12,6 +11,7 @@ import customtkinter as ctk
 from . import brand
 from .brand import C
 from .i18n import t
+from .jobs import CallQueue
 
 HOST = "l53s"
 
@@ -45,55 +45,58 @@ class UiJobs:
     """Background work for widgets (Page, BrandApp). Tk may only be touched from the main
     thread, so worker threads just put callables into one queue; a single main-thread
     timer runs them, and it only ticks while jobs are open."""
-    _UI_MS = 50
+    _UI_MS = 50             # while there is something to do
+    _ui_idle_ms = _UI_MS    # while a job is open but silent; a page may set this higher
 
     def _ui_init(self):
-        self._ui_queue = queue.Queue()
+        self._ui_calls = CallQueue()
         self._ui_open = 0
         self._ui_timer = None
+        self._ui_awake = 0.0
 
     def post(self, func, *args):
         """From any thread: run func(*args) in the main thread. Only while a job is open
         (inside bg(), or between ui_begin() and ui_end())."""
-        self._ui_queue.put((func, args))
+        self._ui_calls.put(func, *args)
 
     def throttled(self, func, every=0.1):
-        """A version of post(func, …) for progress callbacks that fire very often: calls
-        that come within `every` seconds of the last one are skipped."""
-        last = [0.0]
-
-        def call(*args):
-            now = time.monotonic()
-            if now - last[0] >= every:
-                last[0] = now
-                self.post(func, *args)
-        return call
+        """A version of post(func, …) for progress callbacks that fire very often. The
+        newest call is always delivered, see CallQueue.throttled."""
+        return self._ui_calls.throttled(func, every)
 
     def ui_begin(self):
         """Main thread: a job starts, keep the queue timer running until ui_end()."""
         self._ui_open += 1
-        if self._ui_timer is None:
-            self._ui_timer = self.after(self._UI_MS, self._ui_drain)
+        self.ui_wake()
 
     def ui_end(self):
         self._ui_open -= 1
+
+    def ui_wake(self):
+        """Main thread: output is expected any moment, so look for it at the fast pace
+        for a second even if _ui_idle_ms is higher."""
+        self._ui_awake = time.monotonic() + 1
+        self._ui_cancel()
+        self._ui_timer = self.after(self._UI_MS, self._ui_drain)
 
     def _ui_drain(self):
         self._ui_timer = None
         stop = time.monotonic() + 0.04          # a flood of output must not freeze the window
         while time.monotonic() < stop:
-            try:
-                func, args = self._ui_queue.get_nowait()
-            except queue.Empty:
+            job = self._ui_calls.next()
+            if job is None:
                 break
+            self._ui_awake = time.monotonic() + 1
             try:
-                func(*args)
+                job[0](*job[1])
             except Exception:
                 self._report_exception()
             if not self.winfo_exists():
                 return
-        if self._ui_timer is None and (self._ui_open > 0 or not self._ui_queue.empty()):
-            self._ui_timer = self.after(self._UI_MS, self._ui_drain)
+        waiting = not self._ui_calls.empty()
+        if self._ui_timer is None and (self._ui_open > 0 or waiting):
+            fast = waiting or time.monotonic() < self._ui_awake
+            self._ui_timer = self.after(self._UI_MS if fast else self._ui_idle_ms, self._ui_drain)
 
     def _ui_cancel(self):
         if self._ui_timer is not None:
@@ -214,6 +217,16 @@ class Terminal(ctk.CTkTextbox):
         self.bind("<KeyPress>", self._in_guard)
         self.bind("<BackSpace>", self._in_backspace)
         self.bind("<Delete>", self._in_delete)
+
+    def line_before(self, typed=0):
+        """What stands on the line in front of the input (or in front of the last `typed`
+        characters before it) — e.g. a shell's prompt."""
+        pos = f"input - {typed}c"
+        return self.get(f"{pos} linestart", pos)
+
+    def erase_before_input(self, count):
+        """Remove the last `count` characters in front of the input."""
+        self.delete(f"input - {count}c", "input")
 
     def _in_return(self, _):
         text = self.get("input", "end-1c")

@@ -9,12 +9,12 @@ from pages import PAGES
 
 
 class Multitool(BrandApp):
-    NAME = "MULTITOOL"
+    NAME = core.TOOL_NAME
     VERSION = "1.4"
     ICON = str(Path(__file__).parent / "icon.ico")
     WEBSITE = "https://github.com/l53s/Multitool-by-l53s"
     PAGES = PAGES
-    MIGRATE_SETTINGS = True      # before 1.4 favorites and shortcuts were in the shared settings.json
+    MIGRATE_SETTINGS = True      # older versions: favorites/shortcuts in the shared settings.json
 
     def status_items(self):
         try:

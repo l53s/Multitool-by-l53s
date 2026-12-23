@@ -163,10 +163,18 @@ for /r "%FFDIR%" %%F in (ffmpeg.exe)  do if exist "%%F" set "FFNEW=%%F"
 for /r "%FFDIR%" %%F in (ffprobe.exe) do if exist "%%F" set "FPNEW=%%F"
 if not defined FFNEW goto ffnoextract
 if not defined FPNEW goto ffnoextract
-copy /y "%FFNEW%" "ffmpeg.exe"  >nul
+rem  The two belong together: put both next to the old ones first and swap them only when
+rem  both copies worked. If the second swap fails, the old ffmpeg.exe is put back.
+copy /y "%FFNEW%" "ffmpeg.exe.new"  >nul
 if errorlevel 1 goto ffnoextract
-copy /y "%FPNEW%" "ffprobe.exe" >nul
+copy /y "%FPNEW%" "ffprobe.exe.new" >nul
 if errorlevel 1 goto ffnoextract
+if exist "ffmpeg.exe" move /y "ffmpeg.exe" "ffmpeg.exe.old" >nul
+if exist "ffmpeg.exe" goto ffnoextract
+move /y "ffmpeg.exe.new" "ffmpeg.exe" >nul
+if not exist "ffmpeg.exe" goto ffswapback
+move /y "ffprobe.exe.new" "ffprobe.exe" >nul
+if exist "ffprobe.exe.new" goto ffswapback
 if not exist "%FFCACHE%" mkdir "%FFCACHE%" >nul 2>nul
 copy /y "ffmpeg.exe"  "%FFCACHE%\ffmpeg.exe"  >nul 2>nul
 copy /y "ffprobe.exe" "%FFCACHE%\ffprobe.exe" >nul 2>nul
@@ -184,7 +192,12 @@ goto fffallback
 echo  [!] ffmpeg checksum MISMATCH - this download is not used.
 goto fffallback
 :ffnoextract
-echo  [!] Could not unpack ffmpeg.
+echo  [!] Could not unpack ffmpeg or put it in place.
+goto fffallback
+:ffswapback
+echo  [!] Could not replace the old ffmpeg - is it in use?
+del "ffmpeg.exe" 2>nul
+if exist "ffmpeg.exe.old" move /y "ffmpeg.exe.old" "ffmpeg.exe" >nul
 
 :fffallback
 call :ffcleanup
@@ -201,6 +214,7 @@ goto ffcached
 :ffcleanup
 del "%FFZIP%" 2>nul
 del "%FFSUMS%" 2>nul
+del "ffmpeg.exe.new" "ffprobe.exe.new" "ffmpeg.exe.old" 2>nul
 rmdir /s /q "%FFDIR%" 2>nul
 exit /b 0
 

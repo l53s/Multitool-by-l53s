@@ -7,7 +7,7 @@ Color scheme, font, size and language are stored once in `%APPDATA%\l53s\`
 and apply to all l53s tools. What belongs to one tool only (favorites, shortcuts, update check)
 is in its own `<tool>_settings.json`, available as `app.tool_settings`.
 
-`l53s_ui.storage` (paths, `atomic_write`) and `l53s_ui.i18n` (texts) need no customtkinter, so
+`l53s_ui.storage` (paths, `atomic_write`), `l53s_ui.jobs` (the thread queue) and `l53s_ui.i18n` (texts) need no customtkinter, so
 logic modules can use them and stay testable without a GUI.
 
 ## A new tool in 20 lines
