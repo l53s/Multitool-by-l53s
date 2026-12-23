@@ -104,6 +104,7 @@ class CanvasView(ctk.CTkFrame):
         y = max(0, min(round(y), self.height - self.view_height()))
         if y != (now := self.position()):
             self.canvas.yview_scroll(y - now, "units")
+            self.fill()                    # now: _moved() is only called once this has been drawn
 
     def glide(self, y):
         start, self._target = self.position(), max(0, min(round(y), self.height - self.view_height()))

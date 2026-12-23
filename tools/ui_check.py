@@ -324,7 +324,7 @@ class Check:
                 return
             a = plain(self.screen.picture(area))
             shots.append((state["move"], list(dict.fromkeys(reversed(state["passed"]))), rows(a, w), zlib.compress(a, 1)))
-            state["passed"], state["seen"] = state["passed"][-2:], pos
+            state["passed"], state["seen"] = state["passed"][-10:], pos
 
         def finished(limit=2.5):
             """Until the position hasn't changed for 0.25 s, then one more picture."""
