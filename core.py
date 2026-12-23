@@ -915,7 +915,7 @@ def _bat_escape(path):
 
 
 # ── update check against GitHub releases ──
-_REPO = "l53s/Multitool-by-l53s"
+_REPO = "l53s/windows-multitool"
 
 
 def _ver_tuple(s):

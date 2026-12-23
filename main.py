@@ -11,7 +11,7 @@ class Multitool(BrandApp):
     NAME = core.TOOL_NAME
     VERSION = "1.4"
     ICON = str(Path(__file__).parent / "icon.ico")
-    WEBSITE = "https://github.com/l53s/Multitool-by-l53s"
+    WEBSITE = "https://github.com/l53s/windows-multitool"
     PAGES = PAGES
     MIGRATE_SETTINGS = True      # older versions: favorites/shortcuts in the shared settings.json
 
