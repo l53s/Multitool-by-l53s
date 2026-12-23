@@ -55,7 +55,7 @@ TOOL_DEFAULTS = {
     "notify_done": "flash", "clock": "24h",
     "term_keep_output": False, "term_default_shell": "cmd", "term_history": True, "term_history_items": [],
     "prebuild_pages": True, "remember_window": True, "window": {},
-    "sidebar_compact": False, "tooltips": True,
+    "tooltips": True,
     "collapsed_groups": [], "recent_folders": {}, "launches": 0,
 }
 _CHOICES = {"motion": ("normal", "fast", "relaxed", "off"), "notify_done": ("off", "flash", "flash_sound"),
@@ -168,7 +168,9 @@ class ToolSettings(dict):
         if self.locked:
             return True
         try:
-            atomic_write(self.file, json.dumps(self, ensure_ascii=False, indent=2))
+            # only the settings that exist today, so a removed one also leaves the file
+            known = {key: self[key] for key in TOOL_DEFAULTS if key in self}
+            atomic_write(self.file, json.dumps(known, ensure_ascii=False, indent=2))
             return True
         except OSError:
             return False

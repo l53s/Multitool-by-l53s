@@ -34,6 +34,104 @@ def _win32(func, restype, *argtypes):
     return func
 
 
+class SidebarHover:
+    """Lights up the one sidebar item under the pointer.
+
+    Enter and Leave events get lost or arrive late when the mouse moves fast, so they are only
+    a hint to look: which item is lit always follows from where the pointer really is. This is
+    the only code that paints the background of these items, and with one animation per item."""
+    WATCH_MS = 120
+
+    def __init__(self, app, color, *containers):
+        self.app, self.color = app, color          # color(item, "rest" | "hover") → hex color
+        self.state = motion.HoverState(alive=lambda b: b.winfo_exists())
+        self._shown, self._goal = {}, {}           # item → color on screen, color it is heading for
+        self._watch = self._soon = None
+        for w in containers:
+            tk.Misc.bind(w, "<Leave>", self._resolve, add="+")
+
+    def refresh(self, items):
+        """The items or their colors changed: page, theme, favorites, search."""
+        for b in items:
+            if b not in self._shown:
+                self._shown[b] = self._goal[b] = b.cget("fg_color")
+                for part in (b, b._canvas, b._text_label, b._image_label):
+                    if part is not None:
+                        for event in ("<Enter>", "<Leave>", "<Motion>"):
+                            tk.Misc.bind(part, event, self._resolve, add="+")
+        self.state.set_items(items)
+        self._shown = {b: c for b, c in self._shown.items() if b in self.state.items}
+        self._goal = {b: self._goal[b] for b in self._shown}
+        self._paint(self.state.targets(self.state.items), 160)
+        self.check_soon()
+
+    def check_soon(self):
+        """Look again as soon as the layout or the focus has settled."""
+        if self._soon is None:
+            self._soon = self.app.after_idle(self._settled)
+
+    def _settled(self):
+        self._soon = None
+        self._resolve()
+
+    def stop(self):
+        """The sidebar is about to be destroyed."""
+        for job in (self._watch, self._soon):
+            if job is not None:
+                self.app.after_cancel(job)
+        self._watch = self._soon = None
+        for b in self._shown:
+            self.app.anim.cancel(self._key(b))
+        self.state.set_items([])
+
+    def _under_pointer(self):
+        try:
+            if self.app.focus_displayof() is None:
+                return None                        # the user is in another program
+            w = self.app.winfo_containing(*self.app.winfo_pointerxy())
+        except (KeyError, tk.TclError):            # an open menu or a window that isn't ours
+            return None
+        while w is not None and w not in self.state.items:
+            w = w.master
+        return w
+
+    def _resolve(self, _=None):
+        self._paint(self.state.move(self._under_pointer()))
+        # as long as something is lit, keep looking: the last Leave event may never come
+        if self.state.hovered is None:
+            if self._watch is not None:
+                self.app.after_cancel(self._watch)
+                self._watch = None
+        elif self._watch is None:
+            self._watch = self.app.after(self.WATCH_MS, self._look_again)
+
+    def _look_again(self):
+        self._watch = None
+        self._resolve()
+
+    @staticmethod
+    def _key(b):
+        return "nav-bg", str(b)
+
+    def _paint(self, targets, ms=None):
+        for b, role in targets.items():
+            goal = self.color(b, role)
+            if self._goal[b] == goal:
+                continue                           # there already, or on the way
+            self._goal[b] = goal
+            self.app.anim.animate(self._key(b), ms or (90 if role == "hover" else 140), motion.ease_out_cubic,
+                                  self._fade(b, self._shown[b], goal))
+
+    def _fade(self, b, start, goal):
+        def frame(p):
+            if b in self._shown and b.winfo_exists():
+                self._shown[b] = color = goal if p >= 1 else motion.lerp_color(start, goal, p)
+                b.configure(fg_color=color)
+                if b is self.app.settings_btn:
+                    self.app._dot.configure(bg=color)
+        return frame
+
+
 class BrandApp(UiJobs, ctk.CTk):
     NAME = "TOOL"          # shown in the sidebar and title bar
     VERSION = "1.0"
@@ -41,7 +139,7 @@ class BrandApp(UiJobs, ctk.CTk):
     WEBSITE = None         # project page, e.g. a GitHub repo
     PAGES = []             # list of widgets.Page subclasses
     MIGRATE_SETTINGS = False   # True: take over tool settings that were once in the shared settings.json
-    SIDE_W, SIDE_W_COMPACT = 250, 64
+    SIDE_W = 250
     SIZE, MIN_SIZE = (1180, 760), (980, 640)
 
     def __init__(self):
@@ -81,6 +179,8 @@ class BrandApp(UiJobs, ctk.CTk):
         self.grid_rowconfigure(0, weight=1)
         self.build(self._start_page())
         self._bind_shortcuts()
+        for event in ("<FocusIn>", "<FocusOut>", "<Unmap>", "<Deactivate>"):
+            tk.Misc.bind(self, event, lambda e: self._hover.check_soon(), add="+")
         self.protocol("WM_DELETE_WINDOW", self.destroy)
         self.tool_settings["launches"] = min(self.tool_settings["launches"] + 1, 1000)
         self.save_soon()
@@ -192,10 +292,11 @@ class BrandApp(UiJobs, ctk.CTk):
     # ── layout ──
     def build(self, current):
         self.configure(fg_color=C.bg)
+        if hasattr(self, "_hover"):
+            self._hover.stop()
         for w in self.winfo_children():
             if w is not self._overlay and not isinstance(w, Splash):
                 w.destroy()
-        self._compact = self.tool_settings["sidebar_compact"]
         self.pages, self.current, self._views = {}, None, {}
         self._switch = motion.ViewSwitch()
         self._update_banner = None
@@ -228,33 +329,29 @@ class BrandApp(UiJobs, ctk.CTk):
 
     # ── sidebar ──
     def _build_sidebar(self):
-        side = self._side = ctk.CTkFrame(self, width=self._side_width(), corner_radius=0, fg_color=C.panel,
-                                         border_width=0)
+        side = ctk.CTkFrame(self, width=self.SIDE_W, corner_radius=0, fg_color=C.panel, border_width=0)
         side.grid(row=0, column=0, sticky="ns")
         side.pack_propagate(False)
         ctk.CTkFrame(self, width=1, corner_radius=0, fg_color=C.line).grid(row=0, column=0, sticky="nse")
 
-        head = self._side_head = ctk.CTkFrame(side, fg_color="transparent")
+        head = ctk.CTkFrame(side, fg_color="transparent")
         head.pack(fill="x", padx=22, pady=(26, 0))
         titlerow = ctk.CTkFrame(head, fg_color="transparent")
         titlerow.pack(anchor="w", fill="x")
-        self._name_label = label(titlerow, self.NAME, color=C.accent, size=tokens.FONT_TITLE, bold=True)
-        self._name_label.pack(side="left")
-        self.bell_btn = ctk.CTkButton(titlerow, text="🔔", width=30, height=30, corner_radius=2,
-                                      fg_color="transparent", hover_color=C.tint, text_color=C.muted,
+        label(titlerow, self.NAME, color=C.accent, size=tokens.FONT_TITLE, bold=True).pack(side="left")
+        self.bell_btn = ctk.CTkButton(titlerow, text="🔔", width=30, height=30, corner_radius=2, hover=False,
+                                      fg_color=C.panel, text_color=C.muted,
                                       font=font(15), command=self.show_whatsnew)
         self.bell_btn.pack(side="left", padx=(8, 0), pady=(4, 0))
         tooltip(self.bell_btn, "whatsnew")
-        line = self._byline = ctk.CTkFrame(head, fg_color="transparent")
+        line = ctk.CTkFrame(head, fg_color="transparent")
         line.pack(anchor="w")
         label(line, "by l53s", size=14, bold=True).pack(side="left")
         self.cursor = label(line, "█", color=C.accent, size=14)
         self.cursor.pack(side="left", padx=(4, 0))
-        self._modules = label(head, f"v{self.VERSION}  //  {t('modules_n', len(self.PAGES))}", muted=True,
-                              size=tokens.FONT_HINT)
-        self._modules.pack(anchor="w", pady=(2, 0))
-        self._side_rule = ctk.CTkFrame(side, height=1, corner_radius=0, fg_color=C.line)
-        self._side_rule.pack(fill="x", padx=16, pady=(18, 8))
+        label(head, f"v{self.VERSION}  //  {t('modules_n', len(self.PAGES))}", muted=True,
+              size=tokens.FONT_HINT).pack(anchor="w", pady=(2, 0))
+        ctk.CTkFrame(side, height=1, corner_radius=0, fg_color=C.line).pack(fill="x", padx=16, pady=(18, 8))
 
         self.search_entry = ctk.CTkEntry(side, height=30, corner_radius=2, border_width=1,
                                          border_color=C.line, fg_color=C.term, font=font(12),
@@ -266,16 +363,10 @@ class BrandApp(UiJobs, ctk.CTk):
         self.search_entry.bind("<Down>", lambda e: self._move_found(1))
         self.search_entry.bind("<Up>", lambda e: self._move_found(-1))
 
-        foot = ctk.CTkFrame(side, fg_color="transparent")
-        foot.pack(side="bottom", fill="x", padx=8, pady=(8, 14))
-        self._fold_btn = ctk.CTkButton(foot, text="«", command=self.toggle_compact, width=30, height=22,
-                                       corner_radius=2, border_width=0, fg_color="transparent", hover_color=C.tint,
-                                       text_color=C.muted, font=font(tokens.FONT_BODY, "bold"))
-        tooltip(self._fold_btn, lambda: t("tip_unfold" if self._compact else "tip_fold"))
-        self.settings_btn = ctk.CTkButton(foot, text="", width=40, command=self.show_settings,
+        self.settings_btn = ctk.CTkButton(side, text=f"[ {t('settings').upper()} ]", command=self.show_settings,
                                           font=font(tokens.FONT_BODY, "bold"), height=34, corner_radius=2, border_width=1,
-                                          fg_color=C.panel2, hover_color=C.tint, border_color=C.muted, text_color=C.text)
-        tooltip(self.settings_btn, lambda: t("settings") if self._compact else "")
+                                          hover=False, fg_color=C.panel2, border_color=C.muted, text_color=C.text)
+        self.settings_btn.pack(side="bottom", fill="x", padx=16, pady=(8, 18))
         self._dot = tk.Label(self.settings_btn, text="●", fg=C.warn, bg=C.panel2, bd=0,
                              font=(brand.family(), 8))
 
@@ -297,10 +388,11 @@ class BrandApp(UiJobs, ctk.CTk):
                 self._cat_members.setdefault(getattr(pc, "category", "misc"), []).append(i)
             for cat, members in self._cat_members.items():
                 header = ctk.CTkButton(nav, text="", anchor="w", height=26, corner_radius=0, border_width=0,
-                                       fg_color="transparent", hover_color=C.tint, text_color=C.accent,
+                                       hover=False, fg_color=C.panel, text_color=C.accent,
                                        font=font(tokens.FONT_HINT, "bold"), command=lambda c=cat: self._toggle_group(c))
                 box = ctk.CTkFrame(nav, fg_color="transparent", height=1)
                 self._group_headers[cat], self._group_boxes[cat] = header, box
+                self._group_text(cat)
                 for i in members:
                     self.buttons[i] = self._nav_button(box, i)
         else:
@@ -310,44 +402,42 @@ class BrandApp(UiJobs, ctk.CTk):
         self._bar = tk.Frame(nav, bg=C.accent, width=3)
         self._bar_job = None
         tk.Misc.bind(nav, "<Configure>", lambda e: self._bar_soon(), add="+")
+        self._hover = SidebarHover(self, self._hover_color, nav, side)
         self._render_favorites()
-        self._show_side_texts()
         self._filter_nav()
 
-    def _side_width(self):
-        return self.SIDE_W_COMPACT if self._compact else self.SIDE_W
-
     def _nav_button(self, box, i):
-        b = ctk.CTkButton(box, text="", anchor="w", height=34, corner_radius=0, border_width=0, hover=False,
-                          fg_color=C.panel, text_color=C.muted, font=font(tokens.FONT_BODY), width=10,
+        name = page_title(self.PAGES[i]).lower().replace(" ", "_")
+        b = ctk.CTkButton(box, text=f"  {name}", anchor="w", height=34, corner_radius=0, border_width=0, hover=False,
+                          fg_color=C.panel, text_color=C.muted, font=font(tokens.FONT_BODY),
                           command=lambda: self.show(i, source=b))
-        b.index, b.name = i, page_title(self.PAGES[i]).lower().replace(" ", "_")
-        b.bind("<Enter>", lambda e: self._nav_hover(b, True), add="+")
-        b.bind("<Leave>", lambda e: self._nav_hover(b, False), add="+")
-        tooltip(b, lambda: page_title(self.PAGES[i]) if self._compact else "")
+        b.index, b.name = i, name
         return b
 
     def _nav_items(self):
         """Every nav button, favorites first — in the order of the sidebar."""
         return [*self._fav_buttons.values(), *(b for b in self.buttons if b is not None)]
 
-    def _nav_color(self, b, color, ms):
-        start = b.cget("fg_color")
-        if start != color:
-            self.anim.animate(("nav", str(b)), ms, motion.ease_out_cubic,
-                              lambda p: b.configure(fg_color=motion.lerp_color(start, color, p)))
+    def _hover_items(self):
+        """Everything in the sidebar that lights up under the pointer."""
+        return [*self._nav_items(), *self._group_headers.values(), self.settings_btn, self.bell_btn]
 
-    def _nav_hover(self, b, inside):
-        if b.index != self.current and b is not self._kbd:
-            self._nav_color(b, C.tint if inside else C.panel, 90 if inside else 140)
+    def _hover_color(self, b, role):
+        """The background of a sidebar item at "rest" or under the pointer ("hover")."""
+        view = "settings" if b is self.settings_btn else "whatsnew" if b is self.bell_btn else getattr(b, "index", None)
+        if view is not None and view == self.current:
+            return C.tint if role == "rest" else brand.mix(C.tint, C.hover, 0.5)
+        if b is self._kbd:
+            return C.hover
+        return C.tint if role == "hover" else C.panel2 if b is self.settings_btn else C.panel
 
     def _mark_nav(self):
         """Highlight the current module (also among the favorites) and nothing else."""
         searching = bool(self._query())
         for b in self._nav_items():
             on = b.index == self.current
-            self._nav_color(b, C.tint if on else C.hover if b is self._kbd else C.panel, 160)
             b.configure(text_color=C.accent if on else C.text if searching or b is self._kbd else C.muted)
+        self._hover.refresh(self._hover_items())
         self._bar_soon()
 
     def _bar_soon(self, glide=False):
@@ -376,56 +466,14 @@ class BrandApp(UiJobs, ctk.CTk):
         info = bar.place_info()
         if not (glide and info):
             if glide or "bar" not in self.anim._running:       # don't disturb a glide with a jump
-                bar.place(x=1 if self._compact else 4, y=y, width=3, height=h)
+                bar.place(x=4, y=y, width=3, height=h)
                 bar.lift()
             return
         y0, h0 = int(info["y"]), int(info["height"])
 
         def frame(p):
-            bar.place(x=1 if self._compact else 4, y=round(motion.lerp(y0, y, p)), width=3, height=round(motion.lerp(h0, h, p)))
+            bar.place(x=4, y=round(motion.lerp(y0, y, p)), width=3, height=round(motion.lerp(h0, h, p)))
         self.anim.animate("bar", 160, motion.ease_out_cubic, frame)
-
-    def _show_side_texts(self):
-        """Texts and visible parts of the sidebar for the normal or the compact width."""
-        c = self._compact
-        for b in self._nav_items():
-            b.configure(text=b.name[:3] if c else f"  {b.name}")
-        self._nav.pack(fill="both", expand=True, padx=(0 if c else 6, 0))    # pack_configure() would move the inner frame
-        self.settings_btn.configure(text="⚙" if c else f"[ {t('settings').upper()} ]")
-        # side by side, or on top of each other in the narrow sidebar
-        self._fold_btn.pack_forget()
-        self.settings_btn.pack_forget()
-        self._fold_btn.pack(side="bottom" if c else "right", pady=(4, 0) if c else 0)
-        self.settings_btn.pack(side="bottom" if c else "left", fill="x", expand=True, padx=0 if c else (8, 4))
-        self._fold_btn.configure(text="»" if c else "«")
-        self._side_head.pack_configure(padx=14 if c else 22)
-        for w, how in ((self._name_label, dict(side="left", before=self.bell_btn)), (self._byline, dict(anchor="w")),
-                       (self._modules, dict(anchor="w", pady=(2, 0)))):
-            w.pack_forget()
-            if not c:
-                w.pack(**how)
-        self.search_entry.pack_forget()
-        if not c:
-            self.search_entry.pack(fill="x", padx=16, pady=(0, 8), after=self._side_rule)
-        for cat in self._group_headers:
-            self._group_text(cat)
-        if self._fav_header is not None:
-            self._fav_header.configure(text="★" if c else f"★ {t('favorites').upper()}")
-
-    def toggle_compact(self, on=None):
-        on = (not self._compact) if on is None else on
-        if on == self._compact:
-            return
-        if on and self._query():
-            self._clear_search()
-        self._compact = self.tool_settings["sidebar_compact"] = on
-        self.save_soon()
-        start, end = self._side.cget("width"), self._side_width()
-        if on:                             # texts that don't fit go first and come last
-            self._show_side_texts()
-        self.anim.animate("side", 200, motion.ease_in_out_cubic,
-                          lambda p: self._side.configure(width=round(motion.lerp(start, end, p))),
-                          lambda: (None if on else self._show_side_texts(), self._filter_nav()))
 
     # ── groups and favorites ──
     def _slide(self, box, target, on_done=None):
@@ -450,7 +498,7 @@ class BrandApp(UiJobs, ctk.CTk):
 
     def _group_text(self, cat):
         arrow, name = "▸" if self._collapsed.get(cat) else "▾", t("cat_" + cat).upper()
-        self._group_headers[cat].configure(text=arrow if self._compact else f"{arrow} {name}")
+        self._group_headers[cat].configure(text=f"{arrow} {name}")
 
     def _toggle_group(self, cat):
         folded = self._collapsed[cat] = not self._collapsed.get(cat, False)
@@ -478,7 +526,8 @@ class BrandApp(UiJobs, ctk.CTk):
         self._fav_buttons = {}
         fav = [i for i, pc in enumerate(self.PAGES) if pc.key in self.favorites] if self._group_boxes else []
         if fav:
-            self._fav_header = label(self._fav_wrap, "", color=C.accent, size=tokens.FONT_HINT, bold=True, anchor="w")
+            self._fav_header = label(self._fav_wrap, f"★ {t('favorites').upper()}", color=C.accent, size=tokens.FONT_HINT,
+                                     bold=True, anchor="w")
             self._fav_box = ctk.CTkFrame(self._fav_wrap, fg_color="transparent")
         for i in fav:
             self._fav_buttons[i] = self._nav_button(self._fav_box, i)
@@ -496,7 +545,7 @@ class BrandApp(UiJobs, ctk.CTk):
         self._fav_header.pack(fill="x", padx=(12, 8), pady=(10, 2), anchor="w")
         self._fav_box.pack(fill="x")
         for b in shown:
-            b.pack(fill="x", padx=(5, 0) if self._compact else (18, 8), pady=1)
+            b.pack(fill="x", padx=(18, 8), pady=1)
 
     def toggle_favorite(self, key):
         """Star / unstar a module (called from the star in a page header). Refreshes just
@@ -509,7 +558,6 @@ class BrandApp(UiJobs, ctk.CTk):
         wrap.pack_propagate(False)
         wrap.configure(height=wrap.winfo_height() / ctk.ScalingTracker.get_widget_scaling(wrap))
         self._render_favorites()
-        self._show_side_texts()
         self._filter_nav()
         self._slide(wrap, None if self._fav_buttons else 1)
         page = self.pages.get(self.current) if isinstance(self.current, int) else None
@@ -518,12 +566,11 @@ class BrandApp(UiJobs, ctk.CTk):
 
     # ── module search ──
     def _query(self):
-        return "" if self._compact else self.search_entry.get().lower().strip()
+        return self.search_entry.get().lower().strip()
 
     def _filter_nav(self):
         """Show only the modules that match the search box, everything if it is empty."""
         q = self._query()
-        pad = (5, 0) if self._compact else (18, 8)
         if not self._group_boxes:
             for b in self.buttons:
                 b.pack_forget()
@@ -542,9 +589,9 @@ class BrandApp(UiJobs, ctk.CTk):
                 self.buttons[i].pack_forget()
             if not found:
                 continue
-            header.pack(fill="x", padx=(2, 0) if self._compact else (6, 8), pady=(10, 2))
+            header.pack(fill="x", padx=(6, 8), pady=(10, 2))
             for i in found:
-                self.buttons[i].pack(fill="x", padx=pad, pady=1)
+                self.buttons[i].pack(fill="x", padx=(18, 8), pady=1)
             if q or not self._collapsed.get(cat):      # a search also looks into folded groups
                 box.pack(fill="x", after=header)
         self._mark_nav()
@@ -621,11 +668,8 @@ class BrandApp(UiJobs, ctk.CTk):
         if remember and not first:
             self._history = (self._history + [self.current])[-20:]
         self.current = name
-        self.settings_btn.configure(fg_color=C.tint if name == "settings" else C.panel2,
-                                    text_color=C.accent if name == "settings" else C.text)
-        self._dot.configure(bg=C.tint if name == "settings" else C.panel2)
-        self.bell_btn.configure(fg_color=C.tint if name == "whatsnew" else "transparent",
-                                text_color=C.accent if name == "whatsnew" else C.muted)
+        self.settings_btn.configure(text_color=C.accent if name == "settings" else C.text)
+        self.bell_btn.configure(text_color=C.accent if name == "whatsnew" else C.muted)
         self._mark_nav()
         self._bar_soon(glide=True)
         token = self._switch.request(view)
@@ -722,8 +766,6 @@ class BrandApp(UiJobs, ctk.CTk):
     def _shortcut(self, action):
         order = [b.index for b in self._nav_items()]
         if action == "search":
-            if self._compact:
-                self.toggle_compact(False)
             self.search_entry.focus_set()
             self.search_entry.select_range(0, "end")
         elif action.startswith("page:"):

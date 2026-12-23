@@ -400,6 +400,18 @@ class OwnData(TempDirCase):
             self.assertEqual(dict(self.load()), storage.TOOL_DEFAULTS, text)
             self.assertIn(type(storage.read_json_dict(self.own)), (dict, type(None)))
 
+    def test_a_removed_setting_is_ignored_and_leaves_the_file(self):
+        self.own.write_text('{"sidebar_compact": true, "clock": "12h"}')
+        ts = self.load()
+        self.assertNotIn("sidebar_compact", ts)
+        self.assertEqual(ts["clock"], "12h")
+        self.assertTrue(ts.save())
+        stored = json.loads(self.own.read_text())
+        self.assertEqual((set(stored), stored["clock"]), (set(storage.TOOL_DEFAULTS), "12h"))
+        ts["from_somewhere"] = 1                            # save() writes known keys only
+        ts.save()
+        self.assertNotIn("from_somewhere", json.loads(self.own.read_text()))
+
     def test_migration_moves_the_old_keys(self):
         self.shared.write_text(json.dumps(self.OLD))
         ts = self.load()
@@ -684,6 +696,60 @@ class Motion(unittest.TestCase):
         self.assertIsNone(sw.commit(old))
         self.assertEqual(sw.commit(new), {"a"})
         self.assertEqual(sw.placed, {"c"})
+
+
+class Hover(unittest.TestCase):
+    """motion.HoverState: only the item under the pointer is lit."""
+
+    def setUp(self):
+        self.dead = set()
+        self.state = motion.HoverState("ABC", alive=lambda i: i not in self.dead)
+        self.look = dict.fromkeys("ABC", "rest")
+
+    def move(self, *path):
+        for item in path:
+            self.look.update(self.state.move(item))
+
+    def lit(self):
+        return [i for i, role in self.look.items() if role == "hover"]
+
+    def test_fast_sweep_lights_only_the_last_item(self):
+        self.move("A", "B", "C")
+        self.assertEqual(self.look, {"A": "rest", "B": "rest", "C": "hover"})
+        self.assertEqual(self.state.move("C"), {})          # nothing new, nothing to repaint
+
+    def test_leaving_the_sidebar_clears_everything(self):
+        self.move("A", "C", None)
+        self.assertEqual(self.lit(), [])
+        self.move("B", "something else")
+        self.assertEqual(self.lit(), [])
+
+    def color(self, item, selected):
+        return ("selected " if item == selected else "") + self.look[item]
+
+    def test_hovering_the_selected_item(self):
+        self.move("B")
+        self.assertEqual(self.color("B", selected="B"), "selected hover")
+        self.move(None)
+        self.assertEqual(self.color("B", selected="B"), "selected rest")
+
+    def test_selection_changes_while_another_item_is_hovered(self):
+        self.move("C")                                      # selected: A, then B
+        self.assertEqual(self.state.targets("AB"), {"A": "rest", "B": "rest"})
+        self.assertEqual(self.state.targets("CA"), {"C": "hover", "A": "rest"})     # A, then C itself
+        self.assertEqual(self.state.hovered, "C")
+
+    def test_destroyed_items_are_ignored(self):
+        self.move("A")
+        self.dead.add("A")
+        self.assertEqual(self.state.move("B"), {"B": "hover"})
+        self.assertEqual(self.state.move("A"), {"B": "rest"})
+        self.assertIsNone(self.state.hovered)
+        self.state.move("B")
+        self.dead.add("B")
+        self.state.set_items("ABC")
+        self.assertIsNone(self.state.hovered)
+        self.assertEqual(self.state.targets("ABC"), {"C": "rest"})
 
 
 class WindowPosition(unittest.TestCase):

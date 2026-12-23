@@ -172,7 +172,7 @@ Behaviour is saved the moment you change it; only look and language need **Apply
 | **Appearance** | 13 color schemes with a live preview, light mode, font, size (85–120 %), density (comfortable / compact) |
 | **Motion** | animation speed: fast, normal, relaxed or off (follows Windows until you choose) |
 | **Language** | English, Deutsch, Español, Français |
-| **Start and window** | page to open at start, boot animation, remember window size and position, narrow sidebar, start with Windows |
+| **Start and window** | page to open at start, boot animation, remember window size and position, start with Windows |
 | **Terminal** | CMD or PowerShell, remember the last 200 commands (stored unencrypted — turn it off if you type passwords), keep output between runs |
 | **Behaviour** | which actions ask first, taskbar flash or sound when a long job is done, tooltips, prepare pages in the background, clock |
 | **Updates** | check at start, check now |

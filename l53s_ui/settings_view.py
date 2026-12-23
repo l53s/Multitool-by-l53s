@@ -289,7 +289,6 @@ class SettingsView(ctk.CTkFrame):
             sw.select()
         self._put(row, sw)
         self._switch(card, "remember_window", "remember_window")
-        self._switch(card, "sidebar_compact", "sidebar_compact", then=self._compact)
         if hasattr(app, "autostart_state"):
             row, confirm = self._row(card, "autostart")
             auto = self._autostart = self._put(row, ctk.CTkSwitch(row, text="", width=44, state="disabled"))
@@ -300,11 +299,6 @@ class SettingsView(ctk.CTkFrame):
                        failed=lambda e: (app._job_failed(e), self._show_autostart(not on)))
             auto.configure(command=store)
             self._read_autostart()
-
-    def _compact(self, on):
-        self.tool["sidebar_compact"] = not on      # toggle_compact() stores the new state itself
-        self.app._compact = not on
-        self.app.toggle_compact(on)
 
     def _show_autostart(self, on):
         auto = self._autostart

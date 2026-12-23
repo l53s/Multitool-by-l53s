@@ -83,3 +83,26 @@ class ViewSwitch:
         gone = self.placed - {self.target}
         self.placed = {self.target}
         return gone
+
+
+class HoverState:
+    """Which one of several items is lit by the pointer. Every change returns the items to
+    repaint and how: {item: "rest" | "hover"}. alive(item) is False for destroyed ones."""
+
+    def __init__(self, items=(), alive=lambda item: True):
+        self.alive = alive
+        self.hovered = None
+        self.set_items(items)
+
+    def set_items(self, items):
+        self.items = {i: None for i in items if self.alive(i)}     # a dict keeps the order
+        if self.hovered not in self.items:
+            self.hovered = None
+
+    def move(self, now):
+        """The pointer is over the item now (None: over none of them)."""
+        old, self.hovered = self.hovered, now if now in self.items and self.alive(now) else None
+        return self.targets([old, self.hovered]) if old != self.hovered else {}
+
+    def targets(self, items):
+        return {i: "hover" if i == self.hovered else "rest" for i in items if i in self.items and self.alive(i)}
