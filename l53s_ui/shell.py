@@ -13,7 +13,8 @@ from .brand import C
 from .i18n import t
 from .settings_view import SettingsView
 from .storage import ToolSettings
-from .widgets import (Animator, ScrollFrame, UiJobs, ask, auto_wrap, button, font, label, page_title, toast, tooltip)
+from .widgets import (Animator, ScrollFrame, UiJobs, Veil, ask, auto_wrap, button, font, label, page_title, toast, tooltip,
+                      when_settled)
 
 HERE = Path(__file__).parent
 BLANK_ICON = str(HERE / "blank.ico")
@@ -50,8 +51,8 @@ class SidebarHover:
         for w in containers:
             tk.Misc.bind(w, "<Leave>", self._resolve, add="+")
 
-    def refresh(self, items):
-        """The items or their colors changed: page, theme, favorites, search."""
+    def refresh(self, items, now=False):
+        """The items or their colors changed: page, theme, favorites, search. now: no fading."""
         for b in items:
             if b not in self._shown:
                 self._shown[b] = self._goal[b] = b.cget("fg_color")
@@ -62,7 +63,7 @@ class SidebarHover:
         self.state.set_items(items)
         self._shown = {b: c for b, c in self._shown.items() if b in self.state.items}
         self._goal = {b: self._goal[b] for b in self._shown}
-        self._paint(self.state.targets(self.state.items), 160)
+        self._paint(self.state.targets(self.state.items), 0 if now else 160)
         self.check_soon()
 
     def check_soon(self):
@@ -119,7 +120,7 @@ class SidebarHover:
             if self._goal[b] == goal:
                 continue                           # there already, or on the way
             self._goal[b] = goal
-            self.app.anim.animate(self._key(b), ms or (90 if role == "hover" else 140), motion.ease_out_cubic,
+            self.app.anim.animate(self._key(b), (90 if role == "hover" else 140) if ms is None else ms, motion.ease_out_cubic,
                                   self._fade(b, self._shown[b], goal))
 
     def _fade(self, b, start, goal):
@@ -166,6 +167,9 @@ class BrandApp(UiJobs, ctk.CTk):
         self._online = True
         self._history = []                 # previously shown views, for Alt+←
         self._save_job = None
+        self.veil = None
+        self._prebuild_job = None
+        self._last_input = 0.0             # when the user last pressed a key or used the mouse
         self._collapsed = {cat: True for cat in self.tool_settings["collapsed_groups"]}
         brand.apply()
         self.configure(fg_color=C.bg)
@@ -182,6 +186,11 @@ class BrandApp(UiJobs, ctk.CTk):
         self._bind_shortcuts()
         for event in ("<FocusIn>", "<FocusOut>", "<Unmap>", "<Deactivate>"):
             tk.Misc.bind(self, event, lambda e: self._hover.check_soon(), add="+")
+        tk.Misc.bind(self, "<FocusOut>", lambda e: self.veil.visible and self.after_idle(self._veil_focus), add="+")
+        for event in ("<Unmap>", "<Deactivate>"):
+            tk.Misc.bind(self, event, lambda e: e.widget is self and self.veil.drop(), add="+")
+        for event in ("<KeyPress>", "<ButtonPress>", "<MouseWheel>"):
+            tk.Misc.bind_all(self, event, self._user_input, add="+")
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.tool_settings["launches"] = min(self.tool_settings["launches"] + 1, 1000)
         self.save_soon()
@@ -190,7 +199,7 @@ class BrandApp(UiJobs, ctk.CTk):
         if hasattr(self, "check_update") and self.tool_settings["startup_update_check"]:
             self.after(1500, self._startup_update)
         self._check_online()
-        self.after(3500, self._prebuild)
+        self._prebuild_soon(3500)
 
     def load_tool_settings(self):
         """(Re)load the settings only this tool has: favorites, shortcuts, motion, …"""
@@ -243,7 +252,16 @@ class BrandApp(UiJobs, ctk.CTk):
         except tk.TclError:                # not on Windows
             pass
 
+    def _user_input(self, _):
+        self._last_input = time.monotonic()
+
+    def _veil_focus(self):
+        if self.focus_displayof() is None:         # the user has gone to another program
+            self.veil.drop()
+
     def _window_changed(self, event):
+        if event.widget is self and self.veil is not None:
+            self.veil.check()                      # moved or resized
         if event.widget is self and self.state() == "normal":
             self._normal = (self.winfo_x(), self.winfo_y(), event.width, event.height)
 
@@ -299,11 +317,15 @@ class BrandApp(UiJobs, ctk.CTk):
         self.configure(fg_color=C.bg)
         if hasattr(self, "_hover"):
             self._hover.stop()
+        if self.veil is not None:
+            self.veil.destroy()
         for w in self.winfo_children():
             if w is not self._overlay and not isinstance(w, Splash):
                 w.destroy()
         self.pages, self.current, self._views = {}, None, {}
         self._switch = motion.ViewSwitch()
+        self._live = None                  # the page whose on_shown() has run
+        self._bar_hold = False             # a page change is on, the accent bar waits
         self._update_banner = None
         self._kbd = None                   # module chosen with the arrow keys in the search
         self._build_sidebar()
@@ -316,7 +338,8 @@ class BrandApp(UiJobs, ctk.CTk):
         # packed only while a banner is shown: an empty CTkFrame would still take 200 px
         self.content = ctk.CTkFrame(self.contentwrap, fg_color="transparent")
         self.content.pack(fill="both", expand=True)
-        self._cover = ctk.CTkFrame(self.content, fg_color=C.bg, corner_radius=0)
+        self.veil = Veil(self, self.content)
+        tk.Misc.bind(self.content, "<Configure>", lambda e: self.veil.check(), add="+")
         self._build_statusbar()
 
         if current == "settings":
@@ -443,19 +466,21 @@ class BrandApp(UiJobs, ctk.CTk):
             return C.hover
         return C.tint if role == "hover" else C.panel2 if b is self.settings_btn else C.panel
 
-    def _mark_nav(self):
+    def _mark_nav(self, now=False):
         """Highlight the current module (also among the favorites) and nothing else."""
         searching = bool(self._query())
         for b in self._nav_items():
             on = b.index == self.current
-            b.configure(text_color=C.accent if on else C.text if searching or b is self._kbd else C.muted)
-        self._hover.refresh(self._hover_items())
+            color = C.accent if on else C.text if searching or b is self._kbd else C.muted
+            if b.cget("text_color") != color:      # every configure() draws the whole button again
+                b.configure(text_color=color)
+        self._hover.refresh(self._hover_items(), now)
         self._bar_soon()
 
     def _bar_soon(self, glide=False):
         """Put the accent bar next to the current module once the layout has settled."""
         self._bar_glide = glide or getattr(self, "_bar_glide", False)
-        if self._bar_job is None:
+        if self._bar_job is None and not self._bar_hold:
             self._bar_job = self.after_idle(self._place_bar)
 
     def _place_bar(self):
@@ -648,16 +673,11 @@ class BrandApp(UiJobs, ctk.CTk):
         cat = getattr(self.PAGES[i], "category", None)
         if self._collapsed.get(cat) and cat in self._group_boxes and source is None:
             self._toggle_group(cat)
-        if i not in self.pages:
-            self.pages[i] = self.PAGES[i](self.content)
-        old = self.current
-        down = not isinstance(old, int) or i >= old
         self.tool_settings["last_page"] = self.PAGES[i].key
-        self._go(i, self.pages[i], (0, 24 if down else -24))
+        self._go(i)
 
     def show_whatsnew(self):
-        if self.current != "whatsnew":
-            self._go("whatsnew", self._view("whatsnew", self._render_whatsnew), (24, 0))
+        self._go("whatsnew")
 
     def show_contact(self):
         """How to reach the developer, with a button that copies the name."""
@@ -666,69 +686,93 @@ class BrandApp(UiJobs, ctk.CTk):
             widgets.copy_text(self, self.CONTACT)
 
     def show_settings(self):
-        if self.current != "settings":
-            view = self._view("settings", lambda parent: SettingsView(parent, self))
-            view.refresh()
-            self._go("settings", view, (24, 0))
+        self._go("settings")
 
-    def _view(self, name, make):
-        """The settings and the what's-new view are built once and then kept."""
-        if name not in self._views:
-            self._views[name] = make(self.content)
-        return self._views[name]
+    def _view(self, name):
+        """The page (by number), "settings" or "whatsnew": built once and then kept."""
+        views = self.pages if isinstance(name, int) else self._views
+        if name not in views:
+            with widgets.building():
+                views[name] = self.PAGES[name](self.content) if isinstance(name, int) else \
+                    SettingsView(self.content, self) if name == "settings" else self._render_whatsnew(self.content)
+        return views[name]
 
-    def _go(self, name, view, offset, remember=True):
-        """Switch the content area to `view`: cover the old one briefly, then let the new
-        one glide in from `offset`. The newest switch always wins."""
+    def _go(self, name, remember=True):
+        """Switch the content area to another view (see _view). The user keeps seeing a still
+        picture of the old one until the new one stands still, then the picture fades away.
+        The newest switch always wins."""
         if name == self.current:
             return
-        first = self.current is None
+        before, first = self.current, self.current is None
         if remember and not first:
-            self._history = (self._history + [self.current])[-20:]
-        self.current = name
-        self.settings_btn.configure(text_color=C.accent if name == "settings" else C.text)
-        self.bell_btn.configure(text_color=C.accent if name == "whatsnew" else C.muted)
-        self._mark_nav()
-        self._bar_soon(glide=True)
-        token = self._switch.request(view)
-        self.anim.cancel("page")
+            self._history = (self._history + [before])[-20:]
+        token = self._switch.request()
+        # what was clicked answers at once; the accent bar follows together with the page
+        self.current, self._bar_hold = name, not first
+        self._mark_view()
 
         def enter():
-            gone = self._switch.commit(token)
-            if gone is None:
-                return
+            if not self._switch.current(token):
+                return                     # there was another click: the newer switch goes on
+            try:
+                view = self._view(name)
+                if name == "settings":
+                    view.finish()
+                    view.refresh()
+            except Exception:              # the page can't be built: stay where we were
+                self.current, self._bar_hold = before, False
+                self.veil.drop()
+                self._mark_view()
+                raise
             view.place(x=0, y=0, relwidth=1, relheight=1)
             view.lift()
-            if animated:
-                self._cover.lift()
-            for w in gone:
+            for w in self._switch.commit(view):
+                if w is self._live:
+                    self._live = None
+                    getattr(w, "on_hidden", lambda: None)()
                 if w.winfo_exists():
                     w.place_forget()
-            if not animated:
-                return arrived()
-            # The new page stands still and finishes its layout below the cover, which then
-            # glides away. (Moving the page itself makes Windows repaint every part of it in
-            # every frame, so it arrived in pieces.)
-            self.update_idletasks()
-            self.after_idle(lambda: self._switch.current(token) and uncover())
+            when_settled(view, lambda: self._switch.current(token) and painted(view))
 
-        def uncover():
-            f = ctk.ScalingTracker.get_widget_scaling(self._cover)
-            dx, dy = ((d > 0) - (d < 0) for d in offset)
-            w, h = self.content.winfo_width() / f, self.content.winfo_height() / f
-            self.anim.animate("page", 140, motion.ease_out_cubic,
-                              lambda p: self._cover.place(x=dx * w * p, y=dy * h * p, relwidth=1, relheight=1), arrived)
+        def painted(view):
+            if not self.veil.visible:
+                return reveal(view)
+            # all of the page is painted before the fade, or that work would delay its frames
+            winapi.paint_now(view.winfo_id())
 
-        def arrived():
-            self._cover.place_forget()
+            def go():
+                self.update_idletasks()
+                reveal(view)
+            self.after(1, lambda: self._switch.current(token) and go())
+
+        def reveal(view):
+            self._bar_hold = False
+            self._bar_soon(glide=True)
+            self.veil.fade(120, lambda: self._switch.current(token) and arrived(view))
+
+        def arrived(view):
+            if view is not self._live:
+                self._live = view
+                getattr(view, "on_shown", lambda: None)()
             self._focus_view()
-        animated = self.anim.enabled and not first
-        if animated:
-            self._cover.place(x=0, y=0, relwidth=1, relheight=1)
-            self._cover.lift()
-            self.after_idle(enter)
+        covered = not first and self.anim.enabled and not any(isinstance(w, Splash) for w in self.winfo_children())
+        if covered:
+            self.update_idletasks()        # paints the highlight
+            self.veil.show()
+            self.after(1, enter)           # after the veil has been painted
         else:
+            self.veil.drop()
             enter()
+
+    def entering(self, view):
+        """True while a view is placed, but its transition isn't finished yet."""
+        return view in self._switch.placed and view is not self._live
+
+    def _mark_view(self):
+        """Show in the sidebar which view is chosen."""
+        self.settings_btn.configure(text_color=C.accent if self.current == "settings" else C.text)
+        self.bell_btn.configure(text_color=C.accent if self.current == "whatsnew" else C.muted)
+        self._mark_nav(now=True)
 
     def _focus_view(self):
         if any(isinstance(w, ctk.CTkToplevel) for w in self.winfo_children()):
@@ -744,28 +788,47 @@ class BrandApp(UiJobs, ctk.CTk):
             name = self._history.pop()
             if name == self.current:
                 continue
-            if isinstance(name, int):
-                self._nav_source = None
-                self._go(name, self.pages[name], (0, -24), remember=False)
-            else:
-                self._go(name, self._views[name], (24, 0), remember=False)
-            return
+            self._nav_source = None
+            return self._go(name, remember=False)
 
     def _prebuild(self):
-        """Create the pages that weren't opened yet while nothing else is going on, so
-        their first opening doesn't stutter. They stay hidden and start nothing."""
+        """Create the pages that weren't opened yet while nothing else is going on, and lay
+        them out once behind the current one, so their first opening doesn't stutter. They
+        stay hidden and start nothing."""
+        self._prebuild_job = None
         if not self.tool_settings["prebuild_pages"]:
             return
         todo = [b.index for b in self._nav_items() if b.index not in self.pages]
-        if not todo and "settings" in self._views:
+        settings = self._views.get("settings")
+        if not todo and settings is not None and not settings.unfinished:
             return
-        idle = not self.anim.busy() and self._overlay is None and \
-            not any(isinstance(w, Splash) for w in self.winfo_children())
-        if idle and not todo:
-            self._view("settings", lambda parent: SettingsView(parent, self))
-        elif idle:
-            self.pages[todo[0]] = self.PAGES[todo[0]](self.content)
-        self.after(30 if idle else 300, lambda: self.after_idle(self._prebuild))
+        if self.anim.busy() or self._overlay is not None or self.veil.visible or self._bar_hold or \
+                time.monotonic() - self._last_input < 1 or self.state() == "iconic" or \
+                any(isinstance(w, Splash) for w in self.winfo_children()):
+            return self._prebuild_soon(300)
+        if not todo and settings is not None:
+            settings.build_next()          # one card at a time, the view is big
+            if settings.unfinished:
+                return self._prebuild_soon(30)
+        name = todo[0] if todo else "settings"
+        view = self._view(name)
+        if name == "settings" and view.unfinished:
+            return self._prebuild_soon(30)
+
+        def laid_out():
+            if view.winfo_exists() and view not in self._switch.placed:
+                view.place_forget()
+            self._prebuild_soon(30)
+        if view in self._switch.placed:
+            return self._prebuild_soon(30)
+        view.place(x=0, y=0, relwidth=1, relheight=1)
+        view.lower()
+        when_settled(view, laid_out)
+
+    def _prebuild_soon(self, ms):
+        if self._prebuild_job is not None:
+            self.after_cancel(self._prebuild_job)
+        self._prebuild_job = self.after(ms, lambda: self.after_idle(self._prebuild))
 
     # ── keyboard ──
     def _bind_shortcuts(self):
@@ -790,7 +853,8 @@ class BrandApp(UiJobs, ctk.CTk):
                     except tk.TclError:
                         pass                           # a key name this system doesn't know
 
-        tk.Misc.bind(self, "<Control-Return>", lambda e: self.current == "settings" and self._views["settings"].apply())
+        tk.Misc.bind(self, "<Control-Return>", lambda e: self.current == "settings" and "settings" in self._views and
+                     self._views["settings"].apply())
 
     def _shortcut(self, action):
         order = [b.index for b in self._nav_items()]
@@ -1182,7 +1246,7 @@ class BrandApp(UiJobs, ctk.CTk):
             message, self._after_reload = getattr(self, "_after_reload", None), None
             if message:
                 toast(self, message, "err", 6000)
-            self.after(500, self._prebuild)
+            self._prebuild_soon(500)
         if ov is None or not ov.winfo_exists():
             return gone()
         widgets._fade(ov, "overlay", 160, 1.0, 0.0, gone)

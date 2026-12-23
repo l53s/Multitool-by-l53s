@@ -7,7 +7,7 @@ import customtkinter as ctk
 from . import brand, i18n, keys, motion, tokens
 from .brand import C
 from .i18n import t
-from .widgets import ScrollFrame, animator, auto_wrap, button, font, label, no_flush, page_title, section
+from .widgets import ScrollFrame, animator, auto_wrap, building, button, font, label, no_flush, page_title, section
 
 
 class SettingsView(ctk.CTkFrame):
@@ -33,19 +33,26 @@ class SettingsView(ctk.CTkFrame):
         if hasattr(app, "uninstall_app"):
             cards.append(("danger_zone", self._danger))
         self._todo = cards
-        self._next_card()                  # the first one is on screen right away …
 
-    def _next_card(self):
-        """Build one card and leave the next one for later, so the window never stalls."""
-        if not self._todo or not self.winfo_exists():
-            return
+    @property
+    def unfinished(self):
+        return bool(self._todo)
+
+    def finish(self):
+        """The user opens the settings: build all that is missing."""
+        with building():
+            while self._todo:
+                self.build_next()
+
+    def build_next(self):
+        """Build one card. The app does that one by one while nothing else is going on, so
+        the window never stalls."""
         title_key, fill = self._todo.pop(0)
         card = ctk.CTkFrame(self.box, border_width=1)
         section(card, t(title_key)).pack(anchor="w", padx=tokens.SPACE_L, pady=(tokens.SPACE_M, tokens.SPACE_XS))
         fill(card)
         card.pack(fill="x", pady=(0, tokens.SPACE_M), padx=(0, tokens.SPACE_XS))
         self._changed()
-        self.after(10, self._next_card)    # … the others follow
 
     # ── pending appearance ──
     def saved(self):

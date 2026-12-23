@@ -60,29 +60,53 @@ class Tween:
 
 class ViewSwitch:
     """Which view is on screen while the user may switch faster than the transition runs.
-    request() starts a switch; its commit() only works for the newest one and names every
-    view that has to go, so no half-placed view can remain."""
+    request() starts a switch and makes every older one stale (see current()). commit()
+    names every view that has to go, so no half-placed view can remain."""
 
     def __init__(self):
-        self.target = None
         self.placed = set()
         self._token = 0
 
-    def request(self, view):
-        self.target = view
+    def request(self):
         self._token += 1
         return self._token
 
     def current(self, token):
         return token == self._token
 
-    def commit(self, token):
-        """Returns the views to hide, or None if a newer switch has taken over."""
-        if token != self._token:
-            return None
-        gone = self.placed - {self.target}
-        self.placed = {self.target}
+    def commit(self, view):
+        """This view has been placed. Returns the views to hide."""
+        gone = self.placed - {view}
+        self.placed = {view}
         return gone
+
+
+class Settled:
+    """Decides when a layout stands still: the same signature in two rounds in a row with no
+    layout job open — or the time is up, so that a restless page can't hold up the switch."""
+
+    def __init__(self, limit, now):
+        self.end = now + limit
+        self._last = None
+
+    def look(self, signature, busy, now):
+        same, self._last = signature == self._last and not busy, signature
+        return same or now >= self.end
+
+
+class PictureBudget:
+    """Whether this PC takes the picture for a page switch fast enough. The limit is the time
+    for a full HD picture; the best of the last tries counts, so one hiccup changes nothing."""
+    SECONDS, PIXELS = 0.030, 1920 * 1080
+
+    def __init__(self):
+        self._costs = []
+
+    def note(self, pixels, seconds):
+        self._costs = [*self._costs[-3:], seconds / max(1, pixels)]
+
+    def allowed(self):
+        return len(self._costs) < 2 or min(self._costs) * self.PIXELS <= self.SECONDS
 
 
 class HoverState:

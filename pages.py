@@ -71,15 +71,13 @@ class SystemPage(Page):
 
         # Live updates, each on its own cadence: CPU load every 1.5 s, RAM/uptime every 2 s,
         # drives every 5 s and temperatures every 20 s (both in a thread). They only run
-        # while the page is on screen: <Map> starts them, <Unmap> cancels every timer.
+        # while the page is on screen, between on_shown() and on_hidden().
         self._live = 0                  # number of the current run, 0 = page is hidden
         self._runs = 0
         self._timers = {}
         self._sensors_at = None
+        self._late = []                 # results that came while the page was fading in
         self._prepare()
-        # tk.Misc.bind: CTkFrame.bind would bind its inner canvas, which never gets these
-        tk.Misc.bind(self, "<Map>", lambda e: self._start_live(), add="+")
-        tk.Misc.bind(self, "<Unmap>", lambda e: self._stop_live(), add="+")
 
     def _prepare(self):
         """Fill the page before it is shown for the first time (the app builds it in the
@@ -87,44 +85,52 @@ class SystemPage(Page):
         if hw := core.hardware_fast():
             self._fill_hw(hw)
         else:                              # CPU/GPU/driver never change: ask PowerShell only once
-            self.bg(core.hardware, self._fill_hw, failed=lambda e: self._fill_hw({}))
+            self.bg(core.hardware, lambda hw: self._fill(self._fill_hw, hw),
+                    failed=lambda e: self._fill(self._fill_hw, {}))
         self._show_ram(animate=False)
-        self.bg(core.drives, self._fill_drives, failed=lambda e: None)
-        self._sensors_at = time.monotonic()
-        self.bg(core.sensors, self._fill_sensors, failed=lambda e: self._fill_sensors({}))
+        self.bg(core.drives, lambda found: self._fill(self._fill_drives, found, False), failed=lambda e: None)
+
+    def _fill(self, func, *args):
+        """Results that may change the height wait until the page stands still on the screen."""
+        if self._root().entering(self):
+            self._late.append((func, args))
+        else:
+            func(*args)
 
     def _card(self, parent, title):
         p = self.panel(parent)
         section(p, title).pack(anchor="w", padx=tokens.SPACE_L, pady=(tokens.SPACE_M, 6))
         return p
 
-    def _start_live(self):
-        if self._live:
-            return
+    def on_shown(self):
         self._runs += 1
         run = self._live = self._runs
+        late, self._late = self._late, []
+        for func, args in late:
+            func(*args)
         # the time since the last sample was spent hidden: take a new baseline and drop
         # the value, or the first reading would be the average of that whole time
         core.cpu_load()
-        self._again("cpu", 1000, self._cpu_tick, run)
-        self._ram_tick(run)
-        self._load_drives(run)
+        # what the page showed last time stays until then; the first values just replace it
+        self._again("cpu", 1000, self._cpu_tick, run, False)
+        self._ram_tick(run, False)
+        self._load_drives(run, False)
         since = None if self._sensors_at is None else time.monotonic() - self._sensors_at
         if since is None or since >= 20:
             self._load_sensors(run)
         else:
             self._again("sensors", int((20 - since) * 1000), self._load_sensors, run)
 
-    def _stop_live(self):
+    def on_hidden(self):
         self._live = 0
         for job in self._timers.values():
             self.cancel_later(job)
         self._timers.clear()
 
-    def _again(self, name, ms, func, run):
+    def _again(self, name, ms, func, run, *args):
         """Schedule the next func(run), unless the page was hidden since that run began."""
         if run == self._live:
-            self._timers[name] = self.later(ms, func, run)
+            self._timers[name] = self.later(ms, func, run, *args)
 
     def _fill_hw(self, hw):
         self.vals["cpu"].configure(text=hw.get("cpu") or "?")
@@ -137,10 +143,10 @@ class SystemPage(Page):
                 lines.append(bit)
         self.vals["driver"].configure(text="\n".join(lines) or "?")
 
-    def _cpu_tick(self, run):
+    def _cpu_tick(self, run, animate=True):
         load = core.cpu_load()             # cheap GetSystemTimes sample
         if isinstance(load, (int, float)):
-            self.cpuload.set(load, 100, f"{int(load)} %")
+            self.cpuload.set(load, 100, f"{int(load)} %", animate)
         self._again("cpu", 1500, self._cpu_tick, run)
 
     def _show_ram(self, animate=True):
@@ -151,15 +157,15 @@ class SystemPage(Page):
         except Exception:
             pass
 
-    def _ram_tick(self, run):
-        self._show_ram()
+    def _ram_tick(self, run, animate=True):
+        self._show_ram(animate)
         self._again("ram", 2000, self._ram_tick, run)
 
-    def _load_drives(self, run):
-        self.bg(core.drives, self._fill_drives, failed=lambda e: None,
+    def _load_drives(self, run, animate=True):
+        self.bg(core.drives, lambda found: self._fill_drives(found, animate), failed=lambda e: None,
                 always=lambda: self._again("drives", 5000, self._load_drives, run))
 
-    def _fill_drives(self, found):
+    def _fill_drives(self, found, animate=True):
         """Update the drive bars; plugged-in drives get a new one, removed ones disappear."""
         roots = [d for d, _, _ in found]
         if roots != list(self.drives):
@@ -170,13 +176,13 @@ class SystemPage(Page):
             self.drives = {d: self.drives.get(d) or Meter(self.drive_box, d) for d in roots}
             for m in self.drives.values():
                 m.pack(fill="x", pady=(0, 10))
-        if roots:
-            self.drive_note.pack_forget()
-        else:
+            if roots:
+                self.drive_note.pack_forget()
+        if not roots:
             self.drive_note.configure(text=t("no_drives"))
             self.drive_note.pack(anchor="w", pady=(0, 10))
         for d, used, total in found:
-            self.drives[d].set(used, total, t("used_of", human(used), human(total)))
+            self.drives[d].set(used, total, t("used_of", human(used), human(total)), animate)
 
     def _load_sensors(self, run):
         self._sensors_at = time.monotonic()
@@ -980,7 +986,9 @@ class DownloadPage(Page):
         self.empty_state(self.term, "e_download")
         self.switch_fmt("MP3")
         self._checked = False
-        tk.Misc.bind(self, "<Map>", lambda e: self.check_env(), add="+")
+
+    def on_shown(self):
+        self.check_env()
 
     def switch_fmt(self, value):
         # same dropdown serves both: resolutions for MP4, bitrates for MP3
@@ -1395,16 +1403,17 @@ class TerminalPage(Page):
         self.term.hint(t("e_terminal"))
         # a session keeps the job queue open for as long as it lives: look for output less
         # often while it is silent, and even less while the page isn't shown
-        self._ui_idle_ms = 250
-        tk.Misc.bind(self, "<Map>", lambda e: self._shown(True), add="+")
-        tk.Misc.bind(self, "<Unmap>", lambda e: self._shown(False), add="+")
+        self._ui_idle_ms = 500
 
-    def _shown(self, visible):
-        self._ui_idle_ms = 250 if visible else 500
-        if visible and self._session_id == 0:
+    def on_shown(self):
+        self._ui_idle_ms = 250
+        if self._session_id == 0:
             self._restart()                # the shell starts when the page is opened for the first time
-        elif visible and self._ui_timer is not None:
+        elif self._ui_timer is not None:
             self.ui_wake()
+
+    def on_hidden(self):
+        self._ui_idle_ms = 500
 
     def _shell(self):
         return "powershell" if self.shell_sel.get() == t("trm_ps") else "cmd"

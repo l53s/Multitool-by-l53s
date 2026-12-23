@@ -4,12 +4,14 @@ import subprocess
 import threading
 import time
 import tkinter as tk
+import weakref
+from contextlib import contextmanager
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
-from . import brand, motion, tokens
+from . import brand, motion, tokens, winapi
 from .brand import C
 from .errors import error_detail, error_key
 from .i18n import t
@@ -35,6 +37,17 @@ def no_flush(widget):
     if canvas is not None:
         canvas.update_idletasks = lambda: None
     return widget
+
+
+@contextmanager
+def building():
+    """The same for everything that is created meanwhile: widgets already flush while they are
+    being made."""
+    ctk.CTkCanvas.update_idletasks = lambda self: None
+    try:
+        yield
+    finally:
+        del ctk.CTkCanvas.update_idletasks
 
 
 def bracket(text):
@@ -180,20 +193,61 @@ def section(parent, text):
                         font=font(tokens.FONT_SECTION, "bold"))
 
 
+_layout_jobs = set()        # paths of the widgets that will change their layout in a moment
+
+
+def _layout_soon(widget, func):
+    """Run func() once at the next idle moment; when_settled() knows about it."""
+    path = str(widget)
+    if path in _layout_jobs:
+        return
+    _layout_jobs.add(path)
+
+    def run():
+        _layout_jobs.discard(path)
+        if widget.winfo_exists():
+            func()
+    widget._root().after_idle(run)         # of the root: it also runs if the widget is gone
+
+
+def when_settled(view, then, limit_ms=150):
+    """Call then() once the layout of a placed view stands still, after limit_ms at the latest.
+    It returns to the event loop between the rounds: only there <Configure> and <Map> arrive,
+    and they are what makes customtkinter and auto_wrap() change the layout once more."""
+    now = time.perf_counter
+    judge, inside = motion.Settled(limit_ms / 1000, now()), str(view) + "."
+    app = view._root()
+
+    def look():
+        if not view.winfo_exists():
+            return
+        frames = [f for f in list(ScrollFrame.every) if str(f).startswith(inside) and f.winfo_exists()]
+        for f in frames:
+            f.decide_bar()
+        view.update_idletasks()
+        signature = (view.winfo_width(), view.winfo_height(), [w.winfo_reqheight() for w in view.winfo_children()],
+                     [(f.winfo_reqheight(), f.bar_state()) for f in frames])
+        if judge.look(signature, any(p.startswith(inside) for p in _layout_jobs), now()):
+            then()
+        else:
+            app.after(1, look)
+    look()
+
+
 def auto_wrap(lab, padding=32):
     """Wrap a label at the width of its container, also when that changes."""
-    parent, state = lab.master, {"job": None, "width": 0}
+    parent, state = lab.master, {"width": 0, "wrap": None}
 
     def fit():
-        state["job"] = None
-        if lab.winfo_exists():
-            lab.configure(wraplength=max(120, state["width"] / ctk.ScalingTracker.get_widget_scaling(lab) - padding))
+        wrap = max(120, round(state["width"] / ctk.ScalingTracker.get_widget_scaling(lab)) - padding)
+        if wrap != state["wrap"]:
+            state["wrap"] = wrap
+            lab.configure(wraplength=wrap)
 
     def resized(event):
         if event.widget is parent and abs(event.width - state["width"]) > 1:
             state["width"] = event.width
-            if state["job"] is None:
-                state["job"] = lab.after_idle(fit)
+            _layout_soon(lab, fit)
     tk.Misc.bind(parent, "<Configure>", resized, add="+")
     lab.configure(justify="left")
     return lab
@@ -220,6 +274,17 @@ def _fade(window, key, ms, start, end, on_done=None):
     animator(window).animate(key, ms, motion.ease_out_cubic, frame, on_done)
 
 
+_tips = {}                 # path of the widget → function that hides its open tooltip
+
+
+def hide_tooltips():
+    """Take away an open tooltip. True if there was one."""
+    found = list(_tips.values())
+    for hide in found:
+        hide()
+    return bool(found)
+
+
 def tooltip(widget, text_key, delay_ms=450):
     """Explain a widget in a small window next to the pointer. text_key: a text key, or a
     function that returns the text (an empty one shows nothing)."""
@@ -231,6 +296,7 @@ def tooltip(widget, text_key, delay_ms=450):
         if state["win"] is not None and state["win"].winfo_exists():
             state["win"].destroy()
         state["job"] = state["win"] = None
+        _tips.pop(str(widget), None)
 
     def show():
         state["job"] = None
@@ -239,6 +305,7 @@ def tooltip(widget, text_key, delay_ms=450):
         if not text or not widget.winfo_exists() or not app.tool_settings["tooltips"]:
             return
         win = state["win"] = tk.Toplevel(app, bg=C.accent)
+        _tips[str(widget)] = hide
         win.overrideredirect(True)
         try:
             win.attributes("-alpha", 0.0)
@@ -268,6 +335,136 @@ def tooltip(widget, text_key, delay_ms=450):
     widget.bind("<Leave>", leave, add="+")
     widget.bind("<ButtonPress-1>", hide, add="+")
     tk.Misc.bind(widget, "<Unmap>", hide, add="+")
+
+
+class Veil:
+    """What the user sees while the page below is exchanged: a picture of the old one, which
+    then fades out. It is a window of its own, so Windows blends it and the widgets below don't
+    have to be painted again in every frame."""
+
+    def __init__(self, app, area):
+        self.app, self.area = app, area    # area: the widget it covers
+        self.visible = False
+        self._image, self._rect, self._holes, self._done = None, None, [], None
+        self._budget = motion.PictureBudget()
+        self._win = self._label = None
+
+    def _make(self):
+        win = self._win = tk.Toplevel(self.app, bg=C.bg, bd=0, highlightthickness=0)
+        win.withdraw()
+        win.overrideredirect(True)
+        win.transient(self.app)            # above the app, but not above other programs
+        # below 1 at first: from then on it is a window that can be blended (WS_EX_LAYERED)
+        win.attributes("-alpha", 0.0)
+        self._label = tk.Label(win, bg=C.bg, bd=0, highlightthickness=0, padx=0, pady=0, anchor="nw")
+        self._label.place(x=0, y=0, relwidth=1, relheight=1)
+
+    def _where(self):
+        a = self.area
+        return a.winfo_rootx(), a.winfo_rooty(), a.winfo_width(), a.winfo_height()
+
+    def _picture(self, rect):
+        if not self._budget.allowed():
+            return None
+        ppm = winapi.screen_picture(*rect)
+        try:
+            return ppm and tk.PhotoImage(master=self.app, data=ppm, format="ppm")
+        except tk.TclError:
+            return None
+
+    def show(self):
+        """Cover the area. False if that isn't possible: then the page changes without it."""
+        self._done = None
+        self.app.anim.cancel("veil")
+        try:
+            if self.visible:               # quick clicks: keep the picture, never take one of a half-faded page
+                self._win.attributes("-alpha", 1.0)
+                return True
+            x, y, w, h = rect = self._where()
+            if w <= 1 or h <= 1:
+                return False
+            if hide_tooltips():
+                winapi.next_picture()
+            if self._win is None:
+                self._make()
+            start = time.perf_counter()
+            image = self._picture(rect)
+            self._label.configure(image=image or "")
+            old, self._image, self._rect, self._holes = self._image, image, rect, []
+            del old                        # only now: the label doesn't show it any more
+            win = self._win
+            win.geometry(f"{w}x{h}+{x}+{y}")
+            win.attributes("-alpha", 0.0)
+            win.deiconify()
+            win.lift(self.app)
+            win.update_idletasks()         # draws the picture before anyone sees the window
+            if image:
+                self._budget.note(w * h, time.perf_counter() - start)
+            self._hwnd = int(win.wm_frame(), 16)
+            winapi.let_through(self._hwnd)
+            self._cut_out(fresh=True)
+            win.attributes("-alpha", 1.0)
+            self.visible = True
+            return True
+        except (tk.TclError, ValueError):
+            self._withdraw()
+            return False
+
+    def _cut_out(self, fresh=False):
+        """Messages at the edge aren't part of the page: they stay live, through holes."""
+        holes, (x, y, w, h) = list(self._holes), self._rect
+        for card in getattr(self.app, "_toasts", ()):
+            if card.winfo_exists() and card.winfo_ismapped():
+                hole = card.winfo_rootx() - x, card.winfo_rooty() - y, card.winfo_width(), card.winfo_height()
+                if hole not in holes:
+                    holes.append(hole)
+        if fresh or holes != self._holes:
+            self._holes = holes
+            winapi.cut_holes(self._hwnd, w, h, holes)
+
+    def fade(self, ms, on_done):
+        """Fade out, then call on_done(). Without a visible veil that happens at once."""
+        if not self.visible:
+            return on_done()
+        self._done = on_done
+
+        def frame(p):
+            self._cut_out()
+            self._win.attributes("-alpha", 1.0 - p)
+        self.app.anim.animate("veil", ms, motion.ease_out_cubic, frame, self.drop)
+
+    def drop(self):
+        """Disappear at once. A switch that was fading is finished with that."""
+        if not self.visible:
+            return
+        self.app.anim.cancel("veil")
+        self._withdraw()
+        done, self._done = self._done, None
+        if done:
+            done()
+
+    def _withdraw(self):
+        self.visible = False
+        try:
+            if self._win is not None:
+                self._win.withdraw()
+                self._label.configure(image="")
+        except tk.TclError:
+            pass
+        self._image = None
+
+    def check(self):
+        """The window has changed: a picture that doesn't lie exactly over its page has to go."""
+        if self.visible and self._where() != self._rect:
+            self.drop()
+
+    def destroy(self):
+        self._done = None
+        self.app.anim.cancel("veil")
+        self.visible, self._image = False, None
+        if self._win is not None and self._win.winfo_exists():
+            self._win.destroy()
+        self._win = None
 
 
 _TOAST = {"ok": ("[+]", "accent"), "info": ("[*]", "muted"), "warn": ("[!]", "warn"), "err": ("[-]", "danger")}
@@ -338,6 +535,8 @@ def ask(app, title, text, buttons=(("yes", "primary"), ("no", "ghost")), danger=
     last one is what Esc means. With danger=True the last, safe button has the focus.
     Returns the chosen text key."""
     safe = buttons[-1][0]
+    if getattr(app, "veil", None) is not None:
+        app.veil.drop()                    # nothing may lie over the dialog
     try:
         dlg = ctk.CTkToplevel(app)
     except Exception:                      # keep the question answerable whatever happens
@@ -931,6 +1130,7 @@ def brand_tool():
 
 class ScrollFrame(ctk.CTkScrollableFrame):
     """Scrollable frame whose scrollbar only shows up when the content is taller than the view."""
+    every = weakref.WeakSet()              # for when_settled()
 
     def __init__(self, parent, **kw):
         self._bar_shown = True
@@ -941,9 +1141,8 @@ class ScrollFrame(ctk.CTkScrollableFrame):
         self._parent_canvas.configure(yscrollincrement=1)
         self._scrollbar.configure(command=self._bar_moved)
         for widget in (self, self._parent_canvas):
-            widget.bind("<Configure>", lambda e: self.after_idle(self._autohide), add="+")
-        for ms in (50, 300, 1000):
-            self.after(ms, self._autohide)
+            widget.bind("<Configure>", lambda e: _layout_soon(self, self.decide_bar), add="+")
+        ScrollFrame.every.add(self)
 
     # ── scrolling ──
     # The content is one tall window. Moving it again before the last strip was painted leaves
@@ -1001,13 +1200,21 @@ class ScrollFrame(ctk.CTkScrollableFrame):
     def _create_grid(self):
         super()._create_grid()
         self._bar_shown = True
-        self.after_idle(self._autohide)
+        _layout_soon(self, self.decide_bar)
 
-    def _autohide(self):
+    def bar_state(self):
+        return self._bar_shown
+
+    def decide_bar(self):
+        """Show or hide the scrollbar as the content needs it now.
+
+        It can't alternate: with the bar the texts have less room and only get taller, so what
+        doesn't fit without the bar never fits with it."""
         try:
-            if not self.winfo_exists():
-                return
-            need = self._parent_canvas.yview() != (0.0, 1.0)
+            seen = self._parent_canvas.winfo_height()
+            if seen <= 1:
+                return                     # never placed so far
+            need = self.winfo_reqheight() > seen
             if need == self._bar_shown:
                 return
             self._bar_shown = need
@@ -1078,6 +1285,12 @@ class Page(UiJobs, ctk.CTkFrame):
 
     def build(self):
         pass
+
+    def on_shown(self):
+        """The page is on screen and stands still: live values, timers and scans start here."""
+
+    def on_hidden(self):
+        """Another page has taken its place."""
 
     # ── layout ──
     def panel(self, parent=None, expand=False):

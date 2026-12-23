@@ -4,7 +4,6 @@ import subprocess
 import textwrap
 import threading
 import time
-import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog
 
@@ -142,23 +141,20 @@ def restart_as_admin(page):
 
 
 class GuardPage(Page):
-    """A page whose content is refreshed while it is on screen."""
+    """A page whose content is refreshed while it is on screen: look() is called when it has
+    appeared and then every EVERY ms."""
     EVERY = 2000
+    look = _look_job = None
 
-    def live(self, func):
-        """Call func() when the page appears and every EVERY ms while it is shown."""
-        state = {"job": None}
+    def on_shown(self):
+        if self.look is not None:
+            self._look_job = self.later(self.EVERY, self.on_shown)
+            self.look()
 
-        def tick():
-            state["job"] = self.later(self.EVERY, tick)
-            func()
-
-        def hide(_):
-            if state["job"] is not None:
-                self.cancel_later(state["job"])
-                state["job"] = None
-        tk.Misc.bind(self, "<Map>", lambda e: state["job"] is None and tick(), add="+")
-        tk.Misc.bind(self, "<Unmap>", hide, add="+")
+    def on_hidden(self):
+        if self._look_job is not None:
+            self.cancel_later(self._look_job)
+            self._look_job = None
 
     def head(self, parent, key):
         section(parent, t(key)).pack(anchor="w", padx=tokens.SPACE_L, pady=(tokens.SPACE_M, 4))
@@ -227,9 +223,9 @@ class RamPage(GuardPage):
         self.admin_line(p, "ram_admin")
         self.term = self.terminal()
         self.empty_state(self.term, "e_ram")
-        self.live(self.show)
+        self.look()
 
-    def show(self):
+    def look(self):
         try:
             used, cached, total = guard.memory()
         except Exception:
@@ -245,7 +241,7 @@ class RamPage(GuardPage):
 
         def done(freed):
             self.term.ok(t("ram_done", human(freed)))
-            self.show()
+            self.look()
         self.bg(guard.clear_standby, done, busy=self.btn, failed=self.fail)
 
 
@@ -343,9 +339,8 @@ class ConnectionsPage(GuardPage):
         self.empty_state(self.term, "e_connections")
         self._shown = None
         self._first = True
-        self.live(self._tick)
 
-    def _tick(self):
+    def look(self):
         if self._first or self.auto.get():
             self._first = False
             self.load(quiet=True)
@@ -595,14 +590,13 @@ class CameraPage(GuardPage):
         self.term = self.terminal()
         self.empty_state(self.term, "e_camguard")
         self._shown = None
-        self.live(self.load)
 
     def _watch(self, on):
         self.settings["cam_watch"] = on
         self._root().save_soon()
         self.guards.watch("cam_watch", on)
 
-    def load(self):
+    def look(self):
         self.bg(guard.device_use, self.show, failed=lambda e: self.show([]))
 
     def show(self, uses):
@@ -649,11 +643,13 @@ class KillSwitchPage(GuardPage):
         self.guards.listeners["killswitch"] = self
         self.refresh()
         self._loaded = False
-        tk.Misc.bind(self, "<Map>", lambda e: self._loaded or self.load(), add="+")
+
+    def on_shown(self):
+        if not self._loaded:
+            self._loaded = True
+            self.load()
 
     def load(self):
-        self._loaded = True
-
         def done(found):
             found = sorted(found, key=lambda a: (not a["vpn"], not a["up"], a["name"].lower()))
             self.found = {f"{'★ ' if a['vpn'] else ''}{a['name']}  ({t('ks_up' if a['up'] else 'ks_down')})": a for a in found}

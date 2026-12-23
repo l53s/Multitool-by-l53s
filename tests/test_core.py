@@ -691,11 +691,12 @@ class Motion(unittest.TestCase):
 
     def test_only_the_newest_switch_counts(self):
         sw = motion.ViewSwitch()
-        self.assertEqual(sw.commit(sw.request("a")), set())
-        old, new = sw.request("b"), sw.request("c")
-        self.assertIsNone(sw.commit(old))
-        self.assertEqual(sw.commit(new), {"a"})
-        self.assertEqual(sw.placed, {"c"})
+        sw.request()
+        self.assertEqual(sw.commit("a"), set())
+        tokens_ = {view: sw.request() for view in "bcd"}           # three quick clicks
+        self.assertEqual([v for v, token in tokens_.items() if sw.current(token)], ["d"])
+        self.assertEqual(sw.commit("d"), {"a"})
+        self.assertEqual(sw.placed, {"d"})
 
 
 class Hover(unittest.TestCase):
