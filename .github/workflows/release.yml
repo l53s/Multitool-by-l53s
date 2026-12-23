@@ -1,0 +1,67 @@
+name: release
+
+# Builds Multitool.exe with build_exe.bat, tests it and publishes the release.
+# Start it by hand: Actions -> release -> Run workflow. The notes come from
+# .github/release-notes/<tag>.md, {SHA256} in there is replaced by the hash of the exe.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the new release, e.g. v1.4
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Tag, version, notes and repository belong together
+        shell: bash
+        run: |
+          test "v$(sed -n 's/^ *VERSION = "\(.*\)".*/\1/p' main.py)" = "$TAG"
+          test -f ".github/release-notes/$TAG.md"
+          python -c "import core; print(core._REPO); assert core._REPO == '$GITHUB_REPOSITORY'"
+
+      - name: Build
+        shell: cmd
+        run: echo Y| build_exe.bat
+
+      - name: ffmpeg is included and was verified
+        shell: bash
+        run: |
+          test -f ffmpeg.exe && test -f ffprobe.exe
+          test ! -f "$(cygpath "$LOCALAPPDATA")/l53s/ffmpeg/UNVERIFIED.txt"
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests
+
+      - name: The exe starts and keeps running
+        shell: pwsh
+        run: |
+          Start-Process dist\Multitool.exe
+          Start-Sleep 45
+          $p = @(Get-Process Multitool -ErrorAction SilentlyContinue | Where-Object MainWindowTitle)
+          if (-not $p) { throw "no window" }
+          $p | Format-Table Id, MainWindowTitle, Responding
+          if ($p[0].MainWindowTitle -notlike "l53s*") { throw "unexpected window: $($p[0].MainWindowTitle)" }
+          Get-Process Multitool | Stop-Process -Force
+
+      - name: Publish
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash dist\Multitool.exe -Algorithm SHA256).Hash.ToLower()
+          if ((Get-Content dist\Multitool.exe.sha256 -Raw).Split(" ")[0].ToLower() -ne $hash) { throw "checksum file is wrong" }
+          (Get-Content ".github/release-notes/$env:TAG.md" -Raw).Replace("{SHA256}", $hash) | Set-Content notes.md
+          gh release create $env:TAG dist/Multitool.exe dist/Multitool.exe.sha256 --target $env:GITHUB_SHA --title "Multitool $env:TAG" --notes-file notes.md --latest
+          if ($LASTEXITCODE) { exit 1 }

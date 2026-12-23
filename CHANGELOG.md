@@ -1,0 +1,77 @@
+# Changelog
+
+The same texts as in the app (🔔 next to the title).
+
+## [1.4](https://github.com/l53s/windows-multitool/releases/tag/v1.4) — 2026-12-23
+
+### Safer by default
+
+- Link scanner no longer opens the link (URL-only); following redirects is now optional with a clear warning
+- Updates verify a SHA256 checksum before installing
+- Cleanup lists the temp files before deleting them
+
+### Stability & safety fixes
+
+- Uninstall never deletes your source code or other l53s tools' data; shows the exact path first
+- Sort/Cleanup skip hidden, system and in-progress files; empty field no longer means the current folder
+- Recycle Bin warns before a permanent delete (USB/network); follows links safely
+- Fewer link-scanner false positives; updates & downloads no longer freeze the window
+- System info much lighter (no constant PowerShell); terminal UTF-8 and colors fixed
+- Removed a duplicate text key; added tests for the core logic
+
+### Fixes from the second review
+
+- Downloads: 4K and 1440p now really arrive in that resolution
+- Link scanner spots names like paypalsecure.com and short or hex IP addresses, without alarms on real sites such as savings banks
+- Uninstall deletes only its own files; the folder goes only if it is empty
+- Favorites and shortcuts have their own Multitool settings file
+- Terminal: shows CMD's real prompt and works with programs that ask for input
+- Cleanup leaves Git repositories, hidden folders and links to other folders alone
+- Drives: network drives, plugged-in and removed drives show up live
+
+### Polish
+
+- Smoother page and sidebar animations; speed adjustable or off
+- In-app dialogs and notifications instead of Windows boxes
+- Long jobs can be cancelled; output no longer jumps while you scroll
+- Remembers window, last page, folders and terminal commands
+- Keyboard shortcuts, tooltips, click to copy
+- New settings: density, start page, notifications and more
+- Safer Sparkasse check: unknown regional names are no longer called clean
+
+## [1.3](https://github.com/l53s/windows-multitool/releases/tag/v1.3) — 2026-12-20
+
+### New
+
+- IP lookup, proxy checker, link scanner
+- Module search, favorites
+- Terminal: embedded, ANSI colors, UTF-8
+- Terminal shortcuts, direct typing, admin mode
+- Faster builds
+
+## [1.2](https://github.com/l53s/windows-multitool/releases/tag/v1.2) — 2026-12-18
+
+### Polish + new
+
+- White mode (light theme)
+- System info: GPU + driver, usage, temperatures
+- Settings in the menu, apply button, loading screen
+- Autostart + uninstall, update system, what's-new bell
+- ffmpeg bundled & cached; various fixes
+
+## [1.1](https://github.com/l53s/windows-multitool/releases/tag/v1.1) — 2026-12-16
+
+### Big rework
+
+- Brand-new design, grouped sidebar
+- 13 color schemes + settings (font, scaling, boot screen)
+- Multilingual: EN, DE, ES, FR
+- New: Download (YouTube to MP3/MP4), Convert, Backup
+
+## [1.0](https://github.com/l53s/windows-multitool/releases/tag/v1.0) — 2026-12-12
+
+### 8 tools, first version - fully local, no account
+
+- System info, cleanup
+- Notes, sort folder, duplicates, largest files, checksum
+- Network (IP, ping, port, speed test)

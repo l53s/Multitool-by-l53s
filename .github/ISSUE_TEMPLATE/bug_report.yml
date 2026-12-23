@@ -1,0 +1,66 @@
+name: Bug report
+description: Something doesn't work the way it should
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Multitool version
+      description: Shown in the sidebar below the name
+      placeholder: v1.4
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: Windows 11 24H2
+    validations:
+      required: true
+  - type: dropdown
+    id: module
+    attributes:
+      label: Module
+      options:
+        - System info
+        - Cleanup
+        - Backup
+        - Terminal
+        - Notes
+        - Sort folder
+        - Duplicates
+        - Largest files
+        - Checksum
+        - Download
+        - Convert
+        - Network
+        - IP lookup
+        - Proxy checker
+        - Link scanner
+        - Settings, updates or uninstall
+        - build_exe.bat
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open …
+        2. Click …
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What should have happened?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened instead?
+      description: Error text or a screenshot helps. Please hide private folder names.
+    validations:
+      required: true

@@ -13,6 +13,12 @@ A short checklist so every release is safe to auto-update into.
 
 ## Publishing the GitHub release
 
+**Automatic (recommended):** add `.github/release-notes/<tag>.md` (with `{SHA256}` where the hash
+belongs), push, then *Actions → release → Run workflow* and enter the tag. GitHub builds the exe with
+`build_exe.bat`, runs the tests, starts the exe once and publishes the release with its checksum as **Latest**.
+
+**By hand:**
+
 1. Create the release for the new tag (e.g. `v1.4`).
 2. If you ship the prebuilt `.exe` as an asset, you **must** also publish its
    checksum, or the one-click updater will refuse to install it:

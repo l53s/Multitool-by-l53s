@@ -1,0 +1,32 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install pyflakes customtkinter yt-dlp
+      - name: Unit tests
+        run: python -m unittest discover -s tests
+      - name: pyflakes (the strings imports only register the texts)
+        shell: bash
+        run: |
+          python -m pyflakes *.py l53s_ui/*.py tests/*.py > found.txt || true
+          grep -v "'strings' imported but unused" found.txt > problems.txt || true
+          cat problems.txt
+          test ! -s problems.txt

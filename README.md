@@ -11,25 +11,30 @@
 ████╗ ████║██║   ██║██║  ╚══██╔══╝██║╚══██╔══╝██╔═══██╗██╔═══██╗██║
 ██╔████╔██║██║   ██║██║     ██║   ██║   ██║   ██║   ██║██║   ██║██║
 ██║╚██╔╝██║██║   ██║██║     ██║   ██║   ██║   ██║   ██║██║   ██║██║
-     ██║ ╚═╝ ██║╚██████╔╝███████╗██║   ██║   ██║   ╚██████╔╝╚██████╔╝███████╗
-     ╚═╝     ╚═╝ ╚═════╝ ╚══════╝╚═╝   ╚═╝   ╚═╝    ╚═════╝  ╚═════╝ ╚══════╝
+██║ ╚═╝ ██║╚██████╔╝███████╗██║   ██║   ██║   ╚██████╔╝╚██████╔╝███████╗
+╚═╝     ╚═╝ ╚═════╝ ╚══════╝╚═╝   ╚═╝   ╚═╝    ╚═════╝  ╚═════╝ ╚══════╝
 ```
 
-**15 tools. 1 window. Zero bloat.**
-*An easy-to-use toolbox for Windows.*
+**15 tools. 1 window. Zero bloat.** — *An easy-to-use toolbox for Windows.*
 
+## [⬇ Download for Windows](https://github.com/l53s/windows-multitool/releases/latest)
+
+[![Latest release](https://img.shields.io/github/v/release/l53s/windows-multitool?style=for-the-badge&color=b26bff&label=release)](https://github.com/l53s/windows-multitool/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/l53s/windows-multitool/total?style=for-the-badge&color=b26bff)](https://github.com/l53s/windows-multitool/releases)
+[![License](https://img.shields.io/github/license/l53s/windows-multitool?style=for-the-badge&color=b26bff)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-b26bff?style=for-the-badge&logo=windows&logoColor=white)
-![Python](https://img.shields.io/badge/python-3.9%2B-b26bff?style=for-the-badge&logo=python&logoColor=white)
-![Version](https://img.shields.io/badge/version-1.4-b26bff?style=for-the-badge)
-![License](https://img.shields.io/badge/license-MIT-b26bff?style=for-the-badge)
+![No telemetry](https://img.shields.io/badge/telemetry-none-b26bff?style=for-the-badge)
+[![CI](https://img.shields.io/github/actions/workflow/status/l53s/windows-multitool/ci.yml?branch=main&style=for-the-badge&color=b26bff&label=tests)](https://github.com/l53s/windows-multitool/actions/workflows/ci.yml)
 
-[**⬇ Download**](../../releases/latest) · [Features](#-features) · [Get started](#-get-started) · [Safety](#-safe-by-design)
+[Features](#-features) · [Get started](#-get-started) · [Safety](#-safe-by-design) · [Changelog](CHANGELOG.md)
 
 </div>
 
 ---
 
 <div align="center">
+
+<!-- demo.gif: see docs/RECORDING.md -->
 
 ![l53s Multitool](screenshots/main.png)
 
@@ -136,10 +141,22 @@ The sidebar groups the 15 modules into **System · Files · Media · Network** �
 
 ## ▌ Get started
 
+**Just use it:** download `Multitool.exe` from the [latest release](https://github.com/l53s/windows-multitool/releases/latest) and start it — one file, no install.
+
+### Verify your download
+
+Open PowerShell in your download folder and compare the result with the SHA256 in the release notes (or in `Multitool.exe.sha256`):
+
+```powershell
+Get-FileHash .\Multitool.exe -Algorithm SHA256
+```
+
+### Build it yourself
+
 > **Only requirement:** [Python 3.9+](https://www.python.org/downloads/). Tick **"Add python.exe to PATH"** during setup.
 
 ```
-[1]  On the latest release, download the zip under Assets and extract it
+[1]  On the latest release, download "Source code (zip)" under Assets and extract it
 [2]  Double-click  build_exe.bat
 [3]  Press  Y
 [+]  Done. Multitool.exe opens in the dist folder
@@ -263,5 +280,7 @@ Found a bug, have a feature idea, or just want to say hi? Send me a message — 
 ```
 
 MIT License · see [LICENSE](LICENSE)
+
+⭐ If this tool helped you, a star helps others find it.
 
 </div>
