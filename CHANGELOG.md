@@ -23,7 +23,8 @@ The same texts as in the app (🔔 next to the title).
 - Cleanup: choose how old temp files must be, or take all
 - Contact button next to the bell
 - System info opens complete instead of filling in piece by piece
-- Smooth scrolling without torn rows; pages change with a soft fade once they are complete
+- Pages change with a soft fade once they are complete
+- Settings in sections instead of one long page
 
 ### Fixed
 

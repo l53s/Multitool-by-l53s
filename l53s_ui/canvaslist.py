@@ -106,6 +106,12 @@ class CanvasView(ctk.CTkFrame):
             self.canvas.yview_scroll(y - now, "units")
             self.fill()                    # now: _moved() is only called once this has been drawn
 
+    def _step(self, y):
+        """_go(), and on the screen before the next wheel or mouse event: the canvas only draws
+        when nothing else is waiting, and a wheel turned fast leaves no such moment."""
+        self._go(y)
+        self.canvas.update_idletasks()
+
     def glide(self, y):
         start, self._target = self.position(), max(0, min(round(y), self.height - self.view_height()))
         end = self._target
@@ -113,7 +119,7 @@ class CanvasView(ctk.CTkFrame):
         def done():
             self._target = None
         animator(self).animate(("scroll", str(self)), self.GLIDE_MS, motion.ease_out_cubic,
-                               lambda p: self._go(motion.lerp(start, end, p)), done)
+                               lambda p: self._step(motion.lerp(start, end, p)), done)
 
     def scroll_by(self, pixels):
         self.glide((self.position() if self._target is None else self._target) + pixels)
@@ -126,6 +132,7 @@ class CanvasView(ctk.CTkFrame):
     def _bar_moved(self, how, amount, *_):
         if how == "moveto":
             self.jump(float(amount) * self.height)
+            self.canvas.update_idletasks()
         else:
             self.scroll_by(motion.wheel_pixels(float(amount), self.px(self.WHEEL_PX)))
 

@@ -56,7 +56,10 @@ MyTool().mainloop()
 | `label`, `section` | text and `── HEADING` labels |
 | `Terminal` | output box: `run(cmd)`, `ok()`, `info()`, `warn()`, `err()`, `out()` |
 | `Meter` | label + bar that turns yellow / red when full |
-| `ScrollFrame` | scroll area whose scrollbar only appears when needed |
+| `ScrollFrame` | scroll area for a few widgets; the scrollbar only appears when needed. One jump per step, then everything is painted |
+| `CanvasList` | long lists on one surface: `row_height()`, `draw_row()`, `row_selectable()`, `row_key()`; only the visible rows exist |
+| `CardCanvas`, `TextView` | cards with facts and bars, and long texts with headings to open and close |
+| `paint_now(widget)` | paints everything in the widget before it returns |
 | `BrandApp.WEBSITE` | project URL, adds a "check for updates" button that opens `<url>/releases/latest` |
 | `BrandApp.status_items()` | override to show live values in the status bar |
 

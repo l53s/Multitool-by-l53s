@@ -101,6 +101,9 @@ class Animator:
     def animate(self, key, ms, easing, on_frame, on_done=None):
         """Call on_frame(progress 0…1) about 60 times a second for ms, then on_done(). With
         animations off or the window minimized it jumps to the end at once."""
+        # the next frame comes when the replaced animation would have had it: replaced again and
+        # again in less than a frame, by a wheel turned fast, nothing would move otherwise
+        due = self._running.get(key, {}).get("due")
         self.cancel(key)
         seconds = motion.duration(ms, self.speed) / 1000
         if seconds <= 0 or self.app.state() == "iconic":
@@ -111,7 +114,7 @@ class Animator:
         tween = motion.Tween(0.0, 1.0, seconds, easing, time.perf_counter())
         run = self._running[key] = {}
 
-        def frame():
+        def frame(due=None):
             now = time.perf_counter()
             try:
                 on_frame(tween.value(now))
@@ -125,8 +128,9 @@ class Animator:
                 if on_done:
                     on_done()
             else:
-                run["job"] = self.app.after(self.FRAME_MS, frame)
-        frame()
+                run["due"] = due or now + self.FRAME_MS / 1000
+                run["job"] = self.app.after(max(1, round((run["due"] - now) * 1000)), frame)
+        frame(due)
 
     def cancel(self, key):
         run = self._running.pop(key, None)

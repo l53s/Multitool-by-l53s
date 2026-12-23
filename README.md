@@ -273,6 +273,7 @@ strings.py         all texts in 4 languages
 l53s_ui/           the l53s design kit, reusable for other tools
 assets/            files copied next to the exe
 tests/             unit tests for the core logic (python -m unittest discover -s tests)
+tools/             ui_check: compares the screen while scrolling with a full repaint (Windows)
 ```
 
 Built with Python and [customtkinter](https://github.com/TomSchimansky/CustomTkinter), packed with [PyInstaller](https://pyinstaller.org). Media uses [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [ffmpeg](https://github.com/BtbN/FFmpeg-Builds) (GPL build, bundled into the exe).
