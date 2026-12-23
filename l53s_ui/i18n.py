@@ -114,8 +114,12 @@ register({
     "tip_recent": ("Recently used folders", "Zuletzt benutzte Ordner", "Carpetas usadas recientemente", "Dossiers récents"),
     "tip_copy": ("Click to copy", "Klicken zum Kopieren", "Clic para copiar", "Cliquer pour copier"),
     "tip_dismiss": ("Hide this message", "Diese Meldung ausblenden", "Ocultar este mensaje", "Masquer ce message"),
+    # short names for the tabs of the settings
+    "tab_look": ("Look", "Aussehen", "Aspecto", "Apparence"),
+    "tab_start": ("Start", "Start", "Inicio", "Démarrage"),
+    "tab_updates": ("Updates", "Updates", "Actualizar", "Mises à jour"),
+    "tab_keys": ("Shortcuts", "Kürzel", "Atajos", "Raccourcis"),
     "set_look": ("Appearance", "Aussehen", "Apariencia", "Apparence"),
-    "set_motion": ("Motion", "Bewegung", "Movimiento", "Mouvement"),
     "set_start": ("Start and window", "Start und Fenster", "Inicio y ventana", "Démarrage et fenêtre"),
     "set_behaviour": ("Behaviour", "Verhalten", "Comportamiento", "Comportement"),
     "set_keys": ("Keyboard shortcuts", "Tastenkürzel", "Atajos de teclado", "Raccourcis clavier"),

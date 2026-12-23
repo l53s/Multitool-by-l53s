@@ -1,58 +1,141 @@
-"""The settings, grouped into cards. Two kinds of settings:
+"""The settings, in sections: only one is on screen, so there is (almost) nothing to scroll.
+Each one is built when it is opened for the first time. Two kinds of settings:
 - behaviour (switches, motion, terminal …) is stored and applied the moment it is changed;
 - appearance (scheme, mode, font, size, density, language) needs a rebuild of the window,
   so it is collected in `pending` until APPLY."""
+import tkinter as tk
+
 import customtkinter as ctk
 
 from . import brand, colors, i18n, keys, motion, tokens
 from .brand import C
 from .i18n import t
-from .widgets import ScrollFrame, animator, auto_wrap, building, button, font, label, no_flush, page_title, section
+from .textview import TextView
+from .widgets import (ScrollFrame, animator, auto_wrap, building, button, font, label, no_flush, page_title, paint_now,
+                      section, when_settled)
 
 
 class SettingsView(ctk.CTkFrame):
     VISUAL = ("scheme", "mode", "font", "scale", "density")
+    # name → (text key of the tab, text key of the heading)
+    SECTIONS = {"look": ("tab_look", "set_look"), "start": ("tab_start", "set_start"), "terminal": ("terminal", "terminal"),
+                "behaviour": ("set_behaviour", "set_behaviour"), "updates": ("tab_updates", "tab_updates"),
+                "keys": ("tab_keys", "set_keys"), "danger": ("danger_zone", "danger_zone")}
 
     def __init__(self, parent, app):
         super().__init__(parent, fg_color="transparent")
         self.app = app
         self.tool = app.tool_settings
         self._setters = {}                 # pending key -> function that shows a value in its control
-        self.pending = self.saved()
-        self._bar()
-        box = self.box = ScrollFrame(self, fg_color="transparent")
-        box.pack(side="top", fill="both", expand=True)
-        label(box, f"> {t('settings').upper()}", color=C.accent, size=24, bold=True).pack(anchor="w")
-        label(box, f"// {t('d_settings')}", muted=True).pack(anchor="w", pady=(0, tokens.SPACE_M))
         self._autostart = None
-        cards = [("set_look", self._appearance), ("set_motion", self._motion), ("language", self._language),
-                 ("set_start", self._start), ("terminal", self._terminal), ("set_behaviour", self._behaviour)]
-        if hasattr(app, "check_update"):
-            cards.append(("updates", self._updates))
-        cards.append(("set_keys", self._keyboard))
-        if hasattr(app, "uninstall_app"):
-            cards.append(("danger_zone", self._danger))
-        self._todo = cards
+        self.pending = self.saved()
+        self.sections = [s for s in self.SECTIONS if not (s == "updates" and not hasattr(app, "check_update"))
+                         and not (s == "danger" and not hasattr(app, "uninstall_app"))]
+        self._built = {}                   # name -> frame of the section
+        self.section = None
+        self._bar()
+        label(self, f"> {t('settings').upper()}", color=C.accent, size=24, bold=True).pack(anchor="w")
+        label(self, f"// {t('d_settings')}", muted=True).pack(anchor="w", pady=(0, tokens.SPACE_S))
+        self._tabs()
+        self._area = ctk.CTkFrame(self, fg_color="transparent")
+        self._area.pack(fill="both", expand=True, pady=(tokens.SPACE_S, 0))
+        # the section that was open before, also after APPLY has rebuilt the window
+        self.open(getattr(app, "settings_section", "look"))
 
-    @property
-    def unfinished(self):
-        return bool(self._todo)
+    # ── sections ──
+    def _tabs(self):
+        """The row of tabs; it breaks into two lines in a narrow window. With the focus on it
+        the arrow keys go to the next section."""
+        row = self.tabs = ctk.CTkFrame(self, fg_color="transparent", height=1)
+        row.pack(fill="x")
+        self._tab = {}
+        for name in self.sections:
+            b = ctk.CTkButton(row, text=self._tab_text(name), width=font().measure(self._tab_text(name)) + 28,
+                              height=tokens.H_SMALL, border_width=1, font=font(), command=lambda n=name: (self.open(n), row.focus_set()))
+            self._tab[name] = b
+        tk.Misc.configure(row, takefocus=1)
+        tk.Misc.bind(row, "<Configure>", lambda e: e.widget is row and self._place_tabs(e.width), add="+")
+        for event in ("<FocusIn>", "<FocusOut>"):
+            tk.Misc.bind(row, event, lambda e: self._paint_tabs(), add="+")
+        for seq, step in (("<Right>", 1), ("<Down>", 1), ("<Left>", -1), ("<Up>", -1)):
+            tk.Misc.bind(row, seq, lambda e, s=step: self._step(s))
 
-    def finish(self):
-        """The user opens the settings: build all that is missing."""
-        with building():
-            while self._todo:
-                self.build_next()
+    def _tab_text(self, name):
+        text = t(self.SECTIONS[name][0])
+        return text[0].upper() + text[1:]
 
-    def build_next(self):
-        """Build one card. The app does that one by one while nothing else is going on, so
-        the window never stalls."""
-        title_key, fill = self._todo.pop(0)
-        card = ctk.CTkFrame(self.box, border_width=1)
-        section(card, t(title_key)).pack(anchor="w", padx=tokens.SPACE_L, pady=(tokens.SPACE_M, tokens.SPACE_XS))
-        fill(card)
-        card.pack(fill="x", pady=(0, tokens.SPACE_M), padx=(0, tokens.SPACE_XS))
+    def _place_tabs(self, room):
+        f, gap = ctk.ScalingTracker.get_widget_scaling(self), tokens.SPACE_XS
+        lines = motion.flow([b.winfo_reqwidth() for b in self._tab.values()], room, round(gap * f))
+        if lines == getattr(self, "_lines", None):
+            return
+        self._lines = lines
+        items = iter(self._tab.values())
+        height = tokens.H_SMALL + gap
+        for n, line in enumerate(lines):
+            for x in line:
+                next(items).place(x=x / f, y=n * height)
+        self.tabs.configure(height=len(lines) * height)
+
+    def _step(self, step):
+        self.open(self.sections[(self.sections.index(self.section) + step) % len(self.sections)])
+        return "break"
+
+    def _paint_tabs(self):
+        focused = self.focus_get() is self.tabs
+        changed = {"look"} if self.dirty() else set()
+        for name, b in self._tab.items():
+            on = name == self.section
+            look = dict(text=self._tab_text(name) + (" ●" if name in changed else ""),
+                        fg_color=C.tint if on else C.panel, hover_color=C.hover if on else C.tint,
+                        text_color=C.accent if on else C.muted,
+                        border_color=C.text if on and focused else C.accent if on else C.line)
+            if any(b.cget(k) != v for k, v in look.items()):
+                b.configure(**look)
+        self._lines = None                 # a dot makes a tab wider
+        if self.tabs.winfo_width() > 1:
+            self.after_idle(lambda: self.winfo_exists() and self._place_tabs(self.tabs.winfo_width()))
+
+    def _frame(self, name):
+        """The frame of a section, built on its first use."""
+        if name not in self._built:
+            outer = ctk.CTkFrame(self._area, fg_color="transparent")
+            with building():
+                if name == "keys":
+                    self._keyboard(outer)
+                else:
+                    box = ScrollFrame(outer, fg_color="transparent")
+                    box.pack(fill="both", expand=True)
+                    card = ctk.CTkFrame(box, border_width=1)
+                    card.pack(fill="x", padx=(0, tokens.SPACE_XS))
+                    section(card, t(self.SECTIONS[name][1])).pack(anchor="w", padx=tokens.SPACE_L,
+                                                                  pady=(tokens.SPACE_M, tokens.SPACE_XS))
+                    getattr(self, "_" + name)(card)
+            self._built[name] = outer
+        return self._built[name]
+
+    def open(self, name):
+        """Show a section. It gets its size behind the current one first."""
+        if name not in self.sections:
+            name = "look"
+        if name == self.section:
+            return
+        self.section = self.app.settings_section = name
+        frame = self._frame(name)
         self._changed()
+        frame.place(x=0, y=0, relwidth=1, relheight=1)
+        frame.lower()
+
+        def ready():
+            if self.section != name:
+                return
+            frame.lift()
+            for other in self._built.values():
+                if other is not frame:
+                    other.place_forget()
+            if frame.winfo_viewable():     # not while the view is being prepared
+                paint_now(self)
+        when_settled(frame, ready)
 
     # ── pending appearance ──
     def saved(self):
@@ -93,6 +176,7 @@ class SettingsView(ctk.CTkFrame):
             self.discard_btn.pack_forget()
         if hasattr(self, "_chips"):
             self._paint_preview()
+        self._paint_tabs()
         self.app.mark_pending(dirty)
 
     def apply(self):
@@ -195,7 +279,7 @@ class SettingsView(ctk.CTkFrame):
                             lambda v, confirm: self._store(key, v, confirm, then), note_key)
 
     # ── the cards ──
-    def _appearance(self, card):
+    def _look(self, card):
         p = self.pending
         self.preview = ctk.CTkFrame(card, border_width=1, corner_radius=0)
         self.preview.pack(fill="x", padx=tokens.SPACE_L, pady=(tokens.SPACE_S, tokens.SPACE_M))
@@ -210,14 +294,23 @@ class SettingsView(ctk.CTkFrame):
 
         grid = ctk.CTkFrame(card, fg_color="transparent")
         grid.pack(fill="x", padx=tokens.SPACE_L, pady=(0, tokens.SPACE_S))
-        cols = 4
-        grid.grid_columnconfigure(tuple(range(cols)), weight=1, uniform="chip")
         self._chips = {}
-        for i, name in enumerate(brand.SCHEMES):
+        for name in brand.SCHEMES:
             b = ctk.CTkButton(grid, width=60, height=tokens.H_SMALL, anchor="w", font=font(tokens.FONT_BODY, "bold"),
                               command=lambda n=name: self._stage("scheme", n))
-            b.grid(row=i // cols, column=i % cols, padx=(0, tokens.SPACE_S), pady=tokens.SPACE_XS, sticky="ew")
             self._chips[name] = b
+
+        def arrange(width):
+            """Two lines of chips if there is room for them, otherwise three."""
+            cols = 7 if width / ctk.ScalingTracker.get_widget_scaling(grid) > 640 else 5
+            if cols != getattr(grid, "_cols", 0):
+                grid._cols = cols
+                for c in range(7):
+                    grid.grid_columnconfigure(c, weight=int(c < cols), uniform="chip" if c < cols else "")
+                for i, b in enumerate(self._chips.values()):
+                    b.grid(row=i // cols, column=i % cols, padx=(0, tokens.SPACE_S), pady=tokens.SPACE_XS, sticky="ew")
+        arrange(0)
+        tk.Misc.bind(grid, "<Configure>", lambda e: e.widget is grid and arrange(e.width), add="+")
         self._setters["scheme"] = lambda v: None        # painted by _paint_preview()
 
         row, _ = self._row(card, "lightmode")
@@ -253,6 +346,11 @@ class SettingsView(ctk.CTkFrame):
         density = self._choice(card, "density", [(d, t("density_" + d)) for d in tokens.DENSITIES], p["density"],
                                lambda v, _: self._stage("density", v))
         self._setters["density"] = density.show
+        self._tool_choice(card, "motion", "motion", [(m, t("motion_" + m)) for m in motion.SPEEDS],
+                          "motion_note", then=self.app.set_motion)
+        lang = self._choice(card, "language", list(enumerate(i18n.NAMES)), p["lang"],
+                            lambda v, _: self._stage("lang", v))
+        self._setters["lang"] = lang.show
 
     def _paint_preview(self):
         """The preview strip and the chips in the staged scheme and mode, without APPLY."""
@@ -269,15 +367,6 @@ class SettingsView(ctk.CTkFrame):
             b.configure(text=("▌ " if chosen else "  ") + t(f"c_{name}"), fg_color=own["tint"],
                         hover_color=own["hover"], text_color=colors.readable(own["accent"], own["tint"]),
                         border_color=own["accent"] if chosen else own["dim"], border_width=2 if chosen else 1)
-
-    def _motion(self, card):
-        self._tool_choice(card, "motion", "motion", [(m, t("motion_" + m)) for m in motion.SPEEDS],
-                          "motion_note", then=self.app.set_motion)
-
-    def _language(self, card):
-        lang = self._choice(card, "language", list(enumerate(i18n.NAMES)), i18n.current,
-                            lambda v, _: self._stage("lang", v))
-        self._setters["lang"] = lang.show
 
     def _start(self, card):
         app = self.app
@@ -353,11 +442,15 @@ class SettingsView(ctk.CTkFrame):
         button(card, t("uninstall"), self.app._uninstall, kind="danger").pack(
             anchor="w", padx=tokens.SPACE_L, pady=(tokens.SPACE_S, tokens.SPACE_L))
 
-    def _keyboard(self, card):
-        grid = ctk.CTkFrame(card, fg_color="transparent")
-        grid.pack(fill="x", padx=tokens.SPACE_L, pady=(0, tokens.SPACE_M))
-        keep = max(font().measure(combo) for combo, _ in keys.listing()) + tokens.SPACE_XL + 12
-        for i, (combo, text_key) in enumerate(keys.listing()):
-            label(grid, combo, color=C.accent, anchor="w").grid(row=i, column=0, sticky="nw", pady=1)
-            auto_wrap(label(grid, t(text_key), muted=True, anchor="w"), keep).grid(
-                row=i, column=1, sticky="w", padx=(tokens.SPACE_XL, 0), pady=1)
+    def _keyboard(self, parent):
+        view = TextView(parent, border=True)
+        view.pack(fill="both", expand=True)
+        view.tag("head", color=C.accent, bold=True, above=tokens.SPACE_M, below=tokens.SPACE_S)
+        keep = max(font().measure(combo) for combo, _ in keys.listing()) + tokens.SPACE_XL
+        view.tag("key", color=C.accent, hanging=keep)
+        view.tag("text", color=C.muted, hanging=keep)
+        view.write(f"── {t('set_keys').upper()}\n", "head")
+        for combo, text_key in keys.listing():
+            view.write(combo + "\t", "key")
+            view.write(t(text_key) + "\n", "text")
+        view.done()

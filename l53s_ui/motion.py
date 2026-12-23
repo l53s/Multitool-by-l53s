@@ -139,6 +139,19 @@ class PictureBudget:
         return len(self._costs) < 2 or min(self._costs) * self.PIXELS <= self.SECONDS
 
 
+def flow(widths, room, gap):
+    """Put items next to each other and into a new line where the room ends.
+    Returns the lines as lists of x positions."""
+    lines, x = [[]], 0
+    for w in widths:
+        if lines[-1] and x + w > room:
+            lines.append([])
+            x = 0
+        lines[-1].append(x)
+        x += w + gap
+    return lines
+
+
 class HoverState:
     """Which one of several items is lit by the pointer. Every change returns the items to
     repaint and how: {item: "rest" | "hover"}. alive(item) is False for destroyed ones."""

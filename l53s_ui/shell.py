@@ -723,7 +723,6 @@ class BrandApp(UiJobs, ctk.CTk):
             try:
                 view = self._view(name)
                 if name == "settings":
-                    view.finish()
                     view.refresh()
             except Exception:              # the page can't be built: stay where we were
                 self.current, self._bar_hold = before, False
@@ -815,21 +814,13 @@ class BrandApp(UiJobs, ctk.CTk):
         if not self.tool_settings["prebuild_pages"]:
             return
         todo = [b.index for b in self._nav_items() if b.index not in self.pages]
-        settings = self._views.get("settings")
-        if not todo and settings is not None and not settings.unfinished:
+        if not todo and "settings" in self._views:
             return
         if self.anim.busy() or self._overlay is not None or self.veil.visible or self._bar_hold or \
                 time.monotonic() - self._last_input < 1 or self.state() == "iconic" or \
                 any(isinstance(w, Splash) for w in self.winfo_children()):
             return self._prebuild_soon(300)
-        if not todo and settings is not None:
-            settings.build_next()          # one card at a time, the view is big
-            if settings.unfinished:
-                return self._prebuild_soon(30)
-        name = todo[0] if todo else "settings"
-        view = self._view(name)
-        if name == "settings" and view.unfinished:
-            return self._prebuild_soon(30)
+        view = self._view(todo[0] if todo else "settings")      # of the settings only the first section
 
         def laid_out():
             if view.winfo_exists() and not self._placed(view):
