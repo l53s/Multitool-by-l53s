@@ -137,6 +137,7 @@ class BrandApp(UiJobs, ctk.CTk):
     VERSION = "1.0"
     ICON = None            # path to an .ico for the taskbar
     WEBSITE = None         # project page, e.g. a GitHub repo
+    CONTACT = None         # Discord name, shows the contact button next to the bell
     PAGES = []             # list of widgets.Page subclasses
     MIGRATE_SETTINGS = False   # True: take over tool settings that were once in the shared settings.json
     SIDE_W = 250
@@ -181,7 +182,7 @@ class BrandApp(UiJobs, ctk.CTk):
         self._bind_shortcuts()
         for event in ("<FocusIn>", "<FocusOut>", "<Unmap>", "<Deactivate>"):
             tk.Misc.bind(self, event, lambda e: self._hover.check_soon(), add="+")
-        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.protocol("WM_DELETE_WINDOW", self.close)
         self.tool_settings["launches"] = min(self.tool_settings["launches"] + 1, 1000)
         self.save_soon()
         if brand.settings["boot"] and self.anim.enabled:
@@ -258,6 +259,10 @@ class BrandApp(UiJobs, ctk.CTk):
         if want == "last":
             want = self.tool_settings["last_page"]
         return next((i for i, p in enumerate(self.PAGES) if p.key == want), 0)
+
+    def close(self):
+        """The user closes the window. Override to ask first."""
+        self.destroy()
 
     def destroy(self):
         """Closing the window (also before an update or a restart as admin)."""
@@ -344,6 +349,12 @@ class BrandApp(UiJobs, ctk.CTk):
                                       font=font(15), command=self.show_whatsnew)
         self.bell_btn.pack(side="left", padx=(8, 0), pady=(4, 0))
         tooltip(self.bell_btn, "whatsnew")
+        self.contact_btn = None
+        if self.CONTACT:
+            self.contact_btn = ctk.CTkButton(titlerow, text="💬", width=30, height=30, corner_radius=2, hover=False,
+                                             fg_color=C.panel, text_color=C.muted, font=font(15), command=self.show_contact)
+            self.contact_btn.pack(side="left", padx=(2, 0), pady=(4, 0))
+            tooltip(self.contact_btn, "contact")
         line = ctk.CTkFrame(head, fg_color="transparent")
         line.pack(anchor="w")
         label(line, "by l53s", size=14, bold=True).pack(side="left")
@@ -420,7 +431,8 @@ class BrandApp(UiJobs, ctk.CTk):
 
     def _hover_items(self):
         """Everything in the sidebar that lights up under the pointer."""
-        return [*self._nav_items(), *self._group_headers.values(), self.settings_btn, self.bell_btn]
+        return [*self._nav_items(), *self._group_headers.values(), self.settings_btn, self.bell_btn,
+                *([self.contact_btn] if self.contact_btn else [])]
 
     def _hover_color(self, b, role):
         """The background of a sidebar item at "rest" or under the pointer ("hover")."""
@@ -647,6 +659,12 @@ class BrandApp(UiJobs, ctk.CTk):
         if self.current != "whatsnew":
             self._go("whatsnew", self._view("whatsnew", self._render_whatsnew), (24, 0))
 
+    def show_contact(self):
+        """How to reach the developer, with a button that copies the name."""
+        if ask(self, t("contact"), t("contact_text", self.CONTACT),
+               (("contact_copy", "primary"), ("close", "ghost"))) == "contact_copy":
+            widgets.copy_text(self, self.CONTACT)
+
     def show_settings(self):
         if self.current != "settings":
             view = self._view("settings", lambda parent: SettingsView(parent, self))
@@ -674,21 +692,32 @@ class BrandApp(UiJobs, ctk.CTk):
         self._bar_soon(glide=True)
         token = self._switch.request(view)
         self.anim.cancel("page")
-        dx, dy = offset
-
-        def slide(p):
-            view.place(x=dx * (1 - p), y=dy * (1 - p), relwidth=1, relheight=1)
 
         def enter():
             gone = self._switch.commit(token)
             if gone is None:
                 return
-            slide(0.0 if animated else 1.0)
+            view.place(x=0, y=0, relwidth=1, relheight=1)
             view.lift()
+            if animated:
+                self._cover.lift()
             for w in gone:
                 if w.winfo_exists():
                     w.place_forget()
-            self.anim.animate("page", 180, motion.ease_out_cubic, slide, arrived)
+            if not animated:
+                return arrived()
+            # The new page stands still and finishes its layout below the cover, which then
+            # glides away. (Moving the page itself makes Windows repaint every part of it in
+            # every frame, so it arrived in pieces.)
+            self.update_idletasks()
+            self.after_idle(lambda: self._switch.current(token) and uncover())
+
+        def uncover():
+            f = ctk.ScalingTracker.get_widget_scaling(self._cover)
+            dx, dy = ((d > 0) - (d < 0) for d in offset)
+            w, h = self.content.winfo_width() / f, self.content.winfo_height() / f
+            self.anim.animate("page", 140, motion.ease_out_cubic,
+                              lambda p: self._cover.place(x=dx * w * p, y=dy * h * p, relwidth=1, relheight=1), arrived)
 
         def arrived():
             self._cover.place_forget()
@@ -697,7 +726,7 @@ class BrandApp(UiJobs, ctk.CTk):
         if animated:
             self._cover.place(x=0, y=0, relwidth=1, relheight=1)
             self._cover.lift()
-            self.anim.animate("page", 60, motion.lerp_time, lambda p: None, enter)
+            self.after_idle(enter)
         else:
             enter()
 
@@ -854,6 +883,14 @@ class BrandApp(UiJobs, ctk.CTk):
         if mode != "off" and self.focus_displayof() is None:
             winapi.flash(int(self.wm_frame(), 16), sound=mode == "flash_sound")
 
+    def notify_user(self, title, text, warning=False):
+        """Tell the user something important, also while another program is in front."""
+        self.toast(f"{title}: {text}", "warn" if warning else "info", 8000)
+        if self.focus_displayof() is None:
+            remove = winapi.notify(int(self.wm_frame(), 16), f"l53s // {title}", text, self.ICON, warning)
+            if remove:
+                self.after(12000, remove)
+
     # ── what's-new view (bell): the changes of every version, the current one open ──
     def _render_whatsnew(self, parent):
         container = ctk.CTkFrame(parent, fg_color="transparent")
@@ -863,7 +900,7 @@ class BrandApp(UiJobs, ctk.CTk):
         label(head, f"// {t('wn_sub2')}", muted=True, size=12).pack(anchor="w", pady=(2, 0))
         box = ScrollFrame(container, fg_color="transparent")
         box.pack(fill="both", expand=True)
-        versions = [("v1.4", "cl_v14"), ("v1.3", "cl_v13"),
+        versions = [("v1.5", "cl_v15"), ("v1.4", "cl_v14"), ("v1.3", "cl_v13"),
                     ("v1.2", "cl_v12"), ("v1.1", "cl_v11"), ("v1.0", "cl_v10")]
         if not hasattr(self, "_wn_open"):
             self._wn_open = {"v" + self.VERSION}      # only current version expanded by default

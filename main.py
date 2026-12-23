@@ -1,22 +1,62 @@
+import ctypes
+import sys
 import webbrowser
 from pathlib import Path
 
-import core
-import strings  # noqa: F401  (registers the texts)
-from l53s_ui import BrandApp
-from pages import PAGES
+import guard
+
+if __name__ == "__main__" and "--sandbox" in sys.argv[1:2]:
+    # the entry in the right-click menu: no window needed, so don't load any of it
+    def _launch_error(error):
+        import importlib
+        from l53s_ui import i18n, t
+        importlib.import_module("strings")               # registers the texts
+        i18n.load()
+        text = t(str(error)) if isinstance(error, guard.GuardError) else str(error)
+        ctypes.windll.user32.MessageBoxW(None, text, "l53s // MULTITOOL", 0x30)
+    guard.cli(sys.argv, _launch_error)
+    sys.exit()
+
+import core  # noqa: E402
+import strings  # noqa: E402,F401  (registers the texts)
+from guard_pages import Guards, confirm_close  # noqa: E402
+from l53s_ui import BrandApp, t  # noqa: E402
+from pages import PAGES  # noqa: E402
 
 
 class Multitool(BrandApp):
     NAME = core.TOOL_NAME
-    VERSION = "1.4"
+    VERSION = "1.5"
     ICON = str(Path(__file__).parent / "icon.ico")
     WEBSITE = "https://github.com/l53s/windows-multitool"
+    CONTACT = "l53s"
     PAGES = PAGES
+    guards = None
+    _ui_idle_ms = 250            # the kill switch keeps the queue open for hours
     MIGRATE_SETTINGS = True      # older versions: favorites/shortcuts in the shared settings.json
+
+    def build(self, current):
+        first = self.guards is None
+        if first:
+            self.guards = Guards(self)
+        super().build(current)
+        if first:
+            self.guards.start()
+
+    def close(self):
+        if confirm_close(self):
+            self.destroy()
+
+    def destroy(self):
+        self.guards.stop()
+        super().destroy()
 
     def status_items(self):
         items = []
+        if self.guards.blocked:
+            items.append(t("ks_bar_blocked"))
+        elif self.guards.switch.state == "armed":
+            items.append(t("ks_bar_armed"))
         load = core.cpu_load("status bar")
         if load is not None:
             items.append(f"CPU {load:.0f}%")
@@ -66,6 +106,12 @@ class Multitool(BrandApp):
         return core.uninstall_info()
 
     def uninstall_app(self):
+        if self.guards.blocked:            # don't leave the PC without internet
+            try:
+                self.guards.switch.release(elevate=not core.is_admin())
+            except Exception:
+                pass
+        guard.cleanup()
         core.uninstall()
         self.quit()
 

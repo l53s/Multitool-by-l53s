@@ -715,6 +715,17 @@ class Terminal(ctk.CTkTextbox):
         self._put(value, ("copy", tag) if tag else "copy")
         self._put(after + "\n", tag)
 
+    def out_link(self, before, value, command, after="", tag=None):
+        """A line in which a click on `value` runs command()."""
+        self._links = getattr(self, "_links", 0) + 1
+        name = f"link{self._links}"
+        self.tag_bind(name, "<Enter>", lambda e: (self.configure(cursor="hand2"), self.tag_config(name, underline=True)))
+        self.tag_bind(name, "<Leave>", lambda e: (self.configure(cursor="xterm"), self.tag_config(name, underline=False)))
+        self.tag_bind(name, "<Button-1>", lambda e: self.after_idle(command))
+        self._put(before, tag)
+        self._put(value, (name, tag) if tag else name)
+        self._put(after + "\n", tag)
+
     def _copy_clicked(self, event):
         found = self.tag_prevrange("copy", f"@{event.x},{event.y} + 1c")
         if found:
@@ -923,12 +934,69 @@ class ScrollFrame(ctk.CTkScrollableFrame):
 
     def __init__(self, parent, **kw):
         self._bar_shown = True
+        self._target = self._scroll_job = None     # where the running scroll ends, its timer
+        self._glide = False
         super().__init__(parent, **kw)
         no_flush(self._scrollbar)
+        self._parent_canvas.configure(yscrollincrement=1)
+        self._scrollbar.configure(command=self._bar_moved)
         for widget in (self, self._parent_canvas):
             widget.bind("<Configure>", lambda e: self.after_idle(self._autohide), add="+")
         for ms in (50, 300, 1000):
             self.after(ms, self._autohide)
+
+    # ── scrolling ──
+    # The content is one tall window. Moving it again before the last strip was painted leaves
+    # torn and doubled rows behind, so however fast the wheel turns: one move, then the
+    # painting, then the next move.
+    WHEEL_PX = 60              # per notch
+    FRAME_MS = 10
+
+    def _mouse_wheel_all(self, event):
+        inside = getattr(self, "_check_if_valid_scroll", None) or self.check_if_master_is_canvas
+        if self._shift_pressed or not self.winfo_exists():
+            return super()._mouse_wheel_all(event)
+        if inside(event.widget):
+            notches = {4: 1, 5: -1}.get(event.num) or event.delta / 120
+            self.scroll_by(-notches * self._apply_widget_scaling(self.WHEEL_PX))
+
+    def _height(self):
+        return max(1, self.winfo_height())
+
+    def scroll_by(self, pixels):
+        """Glide by so many pixels; further calls while it moves add up."""
+        start = self._parent_canvas.canvasy(0) if self._target is None else self._target
+        self._scroll_to(start + pixels, glide=animator(self).enabled)
+
+    def _scroll_to(self, y, glide=False):
+        self._target = max(0, min(y, self._height() - self._parent_canvas.winfo_height()))
+        self._glide = glide
+        if self._scroll_job is None:
+            self._scroll_step()
+
+    def _scroll_step(self):
+        self._scroll_job = None
+        if self._target is None or not self.winfo_exists():
+            return
+        canvas = self._parent_canvas
+        now = canvas.canvasy(0)
+        left = self._target - now
+        if self._glide and abs(left) > 2:
+            most = canvas.winfo_height() * 0.4     # so that a part of the old picture stays in view
+            left = max(-most, min(most, left * 0.4 if abs(left) > 6 else left))
+        canvas.yview_moveto(round(now + left) / self._height())
+        if abs(self._target - canvas.canvasy(0)) < 1 or canvas.canvasy(0) == now:
+            self._target = None
+            return
+        # after_idle: only once everything the last move uncovered has been painted
+        self._scroll_job = self.after(self.FRAME_MS, lambda: self.winfo_exists() and self.after_idle(self._scroll_step))
+
+    def _bar_moved(self, how, amount, *_):
+        """The scrollbar was dragged ("moveto", 0…1) or its wheel was turned."""
+        if how == "moveto":
+            self._scroll_to(float(amount) * self._height())
+        else:
+            self.scroll_by(float(amount))
 
     def _create_grid(self):
         super()._create_grid()

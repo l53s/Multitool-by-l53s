@@ -47,7 +47,7 @@ class TempDirCase(unittest.TestCase):
 class NoGuiNeeded(unittest.TestCase):
     def test_logic_imports_without_customtkinter(self):
         code = ("import sys; sys.modules['customtkinter'] = sys.modules['tkinter'] = None; "
-                "import core, media, strings, l53s_ui.jobs, l53s_ui.storage, l53s_ui.colors, l53s_ui.motion, "
+                "import core, guard, media, strings, l53s_ui.jobs, l53s_ui.storage, l53s_ui.colors, l53s_ui.motion, "
                 "l53s_ui.tokens, l53s_ui.errors, l53s_ui.keys, l53s_ui.winapi, l53s_ui.i18n")
         r = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -947,10 +947,10 @@ class StringsIntegrity(unittest.TestCase):
                 used = set(re.findall(r"""\bt\(["']([a-z0-9_]+)["'][,)]""", fh.read()))
             self.assertFalse(used - have, f"unknown text keys in {path}")
 
-    SOURCES = ["main.py", "media.py", "pages.py", "l53s_ui/shell.py", "l53s_ui/widgets.py",
+    SOURCES = ["main.py", "media.py", "pages.py", "guard.py", "guard_pages.py", "l53s_ui/shell.py", "l53s_ui/widgets.py",
                "l53s_ui/settings_view.py", "l53s_ui/errors.py", "l53s_ui/keys.py"]
     # these are put together from a prefix and a value
-    DYNAMIC = re.compile(r"(cat|d|sc|v|c|cl|density|motion|notify|clock)_")
+    DYNAMIC = re.compile(r"(cat|d|sc|v|c|cl|density|motion|notify|clock|age|cam|tw)_")
 
     def test_no_text_is_left_over(self):
         source = ""
@@ -964,7 +964,7 @@ class StringsIntegrity(unittest.TestCase):
     def test_keys_of_tables_exist(self):
         have = {key for _, key, _ in self._entries()}
         wanted = {key for _, key in keys.listing()} | {key for _, key in errors._TYPES} | set(errors._CODES.values())
-        for key, prefix in (("motion", "motion_"), ("notify_done", "notify_"), ("clock", "clock_")):
+        for key, prefix in (("motion", "motion_"), ("notify_done", "notify_"), ("clock", "clock_"), ("temp_age", "age_")):
             wanted |= {prefix + c for c in storage._CHOICES[key]}
         self.assertFalse(wanted - have)
         self.assertEqual(len(i18n.LANGS), 4)

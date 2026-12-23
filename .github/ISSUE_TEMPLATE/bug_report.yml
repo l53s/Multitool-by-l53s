@@ -26,17 +26,25 @@ body:
         - Cleanup
         - Backup
         - Terminal
+        - RAM cleaner
         - Notes
         - Sort folder
         - Duplicates
         - Largest files
+        - Folder sizes
         - Checksum
         - Download
         - Convert
         - Network
+        - Connections
         - IP lookup
         - Proxy checker
         - Link scanner
+        - Driver check
+        - Wi-Fi guard
+        - Sandbox
+        - Cam/mic alert
+        - VPN kill switch
         - Settings, updates or uninstall
         - build_exe.bat
         - Something else

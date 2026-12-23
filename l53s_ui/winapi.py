@@ -45,6 +45,37 @@ def flash(hwnd, sound=False):
         pass
 
 
+class _NOTIFYICON(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_uint32), ("hwnd", ctypes.c_void_p), ("uid", ctypes.c_uint32),
+                ("flags", ctypes.c_uint32), ("message", ctypes.c_uint32), ("icon", ctypes.c_void_p),
+                ("tip", ctypes.c_wchar * 128), ("state", ctypes.c_uint32), ("mask", ctypes.c_uint32),
+                ("text", ctypes.c_wchar * 256), ("version", ctypes.c_uint32), ("title", ctypes.c_wchar * 64),
+                ("info_flags", ctypes.c_uint32), ("guid", ctypes.c_ubyte * 16), ("big_icon", ctypes.c_void_p)]
+
+
+_notify_uid = 0
+
+
+def notify(hwnd, title, text, icon=None, warning=False):
+    """Show a Windows notification. Returns a function that takes it away again (call it
+    after a while, it also removes the symbol from the taskbar corner), or None."""
+    global _notify_uid
+    try:
+        _notify_uid += 1
+        load = ctypes.windll.user32.LoadImageW
+        load.restype = ctypes.c_void_p
+        load.argtypes = (ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_uint)
+        n = _NOTIFYICON(cbSize=ctypes.sizeof(_NOTIFYICON), hwnd=hwnd, uid=1000 + _notify_uid, flags=0x2 | 0x4 | 0x10,
+                        icon=load(None, icon, 1, 0, 0, 0x10 | 0x40) if icon else None, tip=title[:127],
+                        text=text[:255], title=title[:63], info_flags=2 if warning else 1)
+        shell = ctypes.windll.shell32.Shell_NotifyIconW
+        if not shell(0, ctypes.byref(n)):
+            return None
+        return lambda: shell(2, ctypes.byref(n))
+    except Exception:
+        return None
+
+
 class _RECT(ctypes.Structure):
     _fields_ = [(n, ctypes.c_long) for n in ("left", "top", "right", "bottom")]
 

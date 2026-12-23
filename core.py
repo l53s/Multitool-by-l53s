@@ -126,6 +126,81 @@ $o | ConvertTo-Json -Depth 4 -Compress
 """
 
 
+class _DISPLAY(ctypes.Structure):
+    _fields_ = [("cb", ctypes.c_uint32), ("name", ctypes.c_wchar * 32), ("text", ctypes.c_wchar * 128),
+                ("flags", ctypes.c_uint32), ("id", ctypes.c_wchar * 128), ("key", ctypes.c_wchar * 128)]
+
+
+def _present_gpus():
+    """Names of the graphics cards that are really in the PC now."""
+    names, i, d = [], 0, _DISPLAY()
+    d.cb = ctypes.sizeof(d)
+    while ctypes.windll.user32.EnumDisplayDevicesW(None, i, ctypes.byref(d), 0):
+        if d.text and not d.flags & 0x8 and d.text not in names:        # 0x8: a mirroring helper
+            names.append(d.text)
+        i += 1
+    return names
+
+
+def _iso_date(text):
+    """'6-5-2024' (month first, as drivers store it) → '2024-06-05'."""
+    m = re.fullmatch(r"(\d{1,2})[-/](\d{1,2})[-/](\d{4})", (text or "").strip())
+    return f"{m[3]}-{int(m[1]):02d}-{int(m[2]):02d}" if m else ""
+
+
+def _physical_cores():
+    """Number of real CPU cores, None if unknown."""
+    k32, size = ctypes.windll.kernel32, ctypes.c_uint32(0)
+    k32.GetLogicalProcessorInformationEx(0, None, ctypes.byref(size))
+    buf = ctypes.create_string_buffer(size.value or 1)
+    if not k32.GetLogicalProcessorInformationEx(0, buf, ctypes.byref(size)):
+        return None
+    n = at = 0
+    while at + 8 <= size.value:
+        step = int.from_bytes(buf.raw[at + 4:at + 8], "little")
+        if not step:
+            break
+        n, at = n + 1, at + step
+    return n or None
+
+
+def _reg_text(key, name):
+    import winreg
+    try:
+        return str(winreg.QueryValueEx(key, name)[0])
+    except OSError:
+        return ""
+
+
+def hardware_fast():
+    """What hardware() returns, read from the registry in a few milliseconds instead of
+    asking PowerShell for seconds. None if something is missing there."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+            cpu = " ".join(winreg.QueryValueEx(k, "ProcessorNameString")[0].split())
+            mhz = winreg.QueryValueEx(k, "~MHz")[0]
+        drivers = {}
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Class"
+                            r"\{4d36e968-e325-11ce-bfc1-08002be10318}") as cls:
+            for i in range(winreg.QueryInfoKey(cls)[0]):
+                try:
+                    with winreg.OpenKey(cls, winreg.EnumKey(cls, i)) as k:
+                        drivers[winreg.QueryValueEx(k, "DriverDesc")[0]] = (
+                            _reg_text(k, "DriverVersion"), _iso_date(_reg_text(k, "DriverDate")))
+                except OSError:
+                    pass                   # "Properties" and unused entries
+        gpus = _present_gpus()
+        if not cpu or not gpus or any(g not in drivers for g in gpus):
+            return None
+        cores = _physical_cores()
+    except (ImportError, OSError, AttributeError):
+        return None
+    parts = [cpu, f"{cores}C / {os.cpu_count()}T" if cores else f"{os.cpu_count()}T", f"{mhz / 1000:.1f} GHz"]
+    return {"cpu": "  ·  ".join(parts),
+            "gpus": [{"name": g, "driver": drivers[g][0], "date": drivers[g][1]} for g in gpus]}
+
+
 def hardware():
     """CPU string and GPU list (name/driver/date), via one CIM query.
     Best-effort: returns a dict with empty parts if the query fails."""
@@ -441,6 +516,74 @@ def biggest(folder, top, cancel=None):
     return sorted(heap, reverse=True)
 
 
+class FolderSizes:
+    """The size of every folder below a start folder, down to DEPTH levels; what lies deeper
+    is counted in the level above it. So the list can be opened level by level without
+    looking at the disk again."""
+    DEPTH = 6
+
+    def __init__(self, root):
+        self.root = os.path.abspath(str(root))
+        self.sizes, self.files, self.children, self.unread = {}, {}, {}, 0
+
+    def scan(self, progress=None, cancel=None):
+        """Read the disk. progress(number of files, bytes so far)."""
+        self.sizes[self.root] = self.files[self.root] = 0
+        todo, count, total = [(self.root, [self.root])], 0, 0
+        while todo:
+            check_cancel(cancel)
+            path, above = todo.pop()       # above: the folders on the list this one counts for
+            try:
+                entries = os.scandir(path)
+            except OSError:
+                self.unread += 1
+                continue
+            size = 0
+            with entries:
+                for e in entries:
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            if _is_link_entry(e):
+                                continue
+                            listed = above
+                            if len(above) <= self.DEPTH and path == above[-1]:
+                                self.sizes[e.path] = self.files[e.path] = 0
+                                self.children.setdefault(path, []).append(e.path)
+                                listed = [*above, e.path]
+                            todo.append((e.path, listed))
+                        elif not e.is_symlink():
+                            size += e.stat(follow_symlinks=False).st_size
+                            count += 1
+                    except OSError:
+                        self.unread += 1
+            total += size
+            for folder in above:
+                self.sizes[folder] += size
+            if path == above[-1]:
+                self.files[path] += size
+            if progress:
+                progress(count, total)
+        return self
+
+    def level(self, folder):
+        """What is in this folder: (total, [(path, size)] biggest first, size of the files
+        that lie directly in it)."""
+        subs = sorted(((p, self.sizes[p]) for p in self.children.get(folder, ())), key=lambda x: (-x[1], x[0].lower()))
+        return self.sizes[folder], subs, self.files[folder]
+
+    def can_open(self, folder):
+        return bool(self.children.get(folder))
+
+
+def _is_link_entry(entry):
+    """_is_reparse_point() for a scandir entry; Windows already sent its attributes."""
+    try:
+        st = entry.stat(follow_symlinks=False)
+        return bool(st.st_file_attributes & _FILE_ATTRIBUTE_REPARSE_POINT and st.st_reparse_tag & _NAME_SURROGATE)
+    except AttributeError:
+        return entry.is_symlink()
+
+
 def hashes(path, cancel=None):
     hs = {name: hashlib.new(name) for name in ("md5", "sha1", "sha256")}
     with open(path, "rb") as fh:
@@ -566,10 +709,30 @@ def temp_dir():
     return Path(os.environ.get("TEMP") or os.environ.get("TMP") or HOME)
 
 
-def old_temp_files():
-    cutoff = time.time() - 86400
+# how old a temp file must be, in hours; "all" takes the new ones as well
+TEMP_AGES = {"1h": 1, "24h": 24, "7d": 7 * 24, "30d": 30 * 24, "all": 0}
+
+
+def old_temp_files(age="24h", cancel=None):
+    """The temp files older than `age` (a key of TEMP_AGES). The files of the running
+    Multitool are never listed, nor those another program of this kind unpacked in the last
+    24 hours (_MEI…): it may still be running and need them."""
+    now, hours = time.time(), TEMP_AGES[age]
+    cutoff = now - hours * 3600 if hours else float("inf")
+    root = temp_dir()
+    own = os.path.normcase(os.path.abspath(getattr(sys, "_MEIPASS", ""))) if hasattr(sys, "_MEIPASS") else None
+
+    def keep(path):
+        if own and os.path.normcase(os.path.abspath(path)) == own:
+            return False
+        try:
+            return not os.path.basename(path).startswith("_MEI") or os.stat(path).st_mtime < now - 86400
+        except OSError:
+            return False
     files = []
-    for r, _, fs in _walk(temp_dir()):
+    for r, dirs, fs in _walk(root):
+        check_cancel(cancel)
+        dirs[:] = [d for d in dirs if keep(os.path.join(r, d))]
         for name in fs:
             p = Path(r) / name
             try:
@@ -1033,8 +1196,19 @@ def do_update(exe_url, sha256=None):
         ":done\r\n"
         f'start "" "{old}"\r\n'
         'del /f /q "%~f0"\r\n').encode("utf-8"))
-    subprocess.Popen(["cmd", "/c", str(bat)], creationflags=CREATE_NO_WINDOW)
+    subprocess.Popen(["cmd", "/c", str(bat)], creationflags=CREATE_NO_WINDOW, env=fresh_env())
     return True
+
+
+def fresh_env():
+    """The environment for a program that outlives this one. A one-file exe tells its child
+    processes where it unpacked itself. A new Multitool started with these hints would look for
+    its files in that folder, which is gone by then ("Failed to load Python DLL")."""
+    own = getattr(sys, "_MEIPASS", None)
+    env = {k: v for k, v in os.environ.items()
+           if not k.upper().startswith(("_PYI_", "_MEIPASS")) and not (own and v.startswith(own))}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
 
 
 def silent_unlink(path):
@@ -1514,7 +1688,7 @@ class ShellSession:
             # prompt is the one that never ends up as input of `python -i` or `set /p`
             args = ["cmd.exe", "/K", "chcp 65001>nul"]
             init = ""
-        env = os.environ.copy()
+        env = fresh_env()
         env["PYTHONUTF8"] = "1"            # Python children emit UTF-8 instead of cp1252
         env["PYTHONIOENCODING"] = "utf-8"  # so tools printing box-drawing/emoji don't crash
         env["PROMPT"] = "$P$G"             # the form _CMD_PROMPT_RE knows
@@ -1616,6 +1790,7 @@ def relaunch_as_admin():
         exe = _pythonw()
         params = '"' + os.path.abspath(sys.argv[0]) + '"'
     workdir = os.path.dirname(os.path.abspath(sys.argv[0])) or None
+    os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"      # see fresh_env()
     rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params or None, workdir, 1)
     if int(rc) <= 32:
         raise OSError("elevation was cancelled or failed")

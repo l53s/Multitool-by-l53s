@@ -1,0 +1,374 @@
+"""Tests for guard.py and the parts of core.py that came with 1.5. They run anywhere: what
+Windows would answer is made up here."""
+import io
+import os
+import struct
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+import core  # noqa: E402
+import guard  # noqa: E402
+from l53s_ui import jobs  # noqa: E402
+
+
+def port(n):
+    return struct.unpack("<I", n.to_bytes(2, "big") + b"\0\0")[0]
+
+
+class Connections(unittest.TestCase):
+    def test_tcp_and_udp_rows(self):
+        raw = struct.pack("<I", 2) + struct.pack("<I4sI4sII", 5, bytes([192, 168, 1, 2]), port(50000), bytes([1, 2, 3, 4]), port(443), 77) \
+            + struct.pack("<I4sI4sII", 2, bytes(4), port(445), bytes(4), 0, 4)
+        a, b = guard.parse_rows(raw, "tcp", False)
+        self.assertEqual((a["remote"], a["rport"], a["lport"], a["state"], a["pid"]), ("1.2.3.4", 443, 50000, "ESTABLISHED", 77))
+        self.assertEqual((b["local"], b["lport"], b["state"]), ("0.0.0.0", 445, "LISTEN"))
+        six = struct.pack("<I", 1) + struct.pack("<16sII16sIIII", b"\0" * 15 + b"\1", 0, port(80), b"\0" * 16, 0, 0, 2, 9)
+        self.assertEqual(guard.parse_rows(six, "tcp", True)[0]["local"], "::1")
+        udp = struct.pack("<I", 1) + struct.pack("<16sIII", b"\0" * 16, 0, port(5353), 8)
+        self.assertEqual([(r["local"], r["lport"], r["pid"]) for r in guard.parse_rows(udp, "udp", True)], [("::", 5353, 8)])
+
+    def test_cut_off_table_is_no_problem(self):
+        self.assertEqual(guard.parse_rows(b"", "tcp", False), [])
+        self.assertEqual(guard.parse_rows(struct.pack("<I", 9) + b"\0" * 30, "tcp", False)[1:], [])
+
+    def rows(self):
+        def c(program, remote, rport, state="ESTABLISHED", proto="tcp", local="10.0.0.2", lport=5000):
+            return dict(program=program, remote=remote, rport=rport, state=state, proto=proto, local=local, lport=lport)
+        return [c("a.exe", "8.8.8.8", 443), c("b.exe", "1.1.1.1", 443), c("b.exe", "192.168.0.1", 80), c("b.exe", "1.1.1.1", 443),
+                c("x.exe", "127.0.0.1", 9), c("x.exe", "::ffff:127.0.0.1", 9), c("x.exe", "1.1.1.1", 1, "TIME_WAIT"),
+                c("s.exe", "0.0.0.0", 0, "LISTEN", local="0.0.0.0", lport=445),
+                c("s.exe", "0.0.0.0", 0, "LISTEN", local="127.0.0.1", lport=445),
+                c("d.exe", "", 0, "", "udp", local="::1", lport=99)]
+
+    def test_outgoing(self):
+        self.assertEqual(guard.outgoing(self.rows()),
+                         [("b.exe", [("1.1.1.1", 443, False), ("192.168.0.1", 80, True)]), ("a.exe", [("8.8.8.8", 443, False)])])
+
+    def test_listening(self):
+        self.assertEqual(guard.listening(self.rows()), [(99, "udp", "d.exe", False), (445, "tcp", "s.exe", True)])
+
+
+POLICY = """<?xml version="1.0"?><SiPolicy xmlns="urn:schemas-microsoft-com:sipolicy"><VersionEx>10.0.1.0</VersionEx><FileRules>
+<Allow ID="A" FriendlyName="all" FileName="*"/>
+<Deny ID="D1" FriendlyName="bad\\evil.sys Hash Sha1" Hash="ab12"/>
+<Deny ID="D2" FriendlyName="x" FileName="Old.sys" MinimumFileVersion="0.0.0.0" MaximumFileVersion="2.5.0.0"/>
+<Deny ID="D3" FriendlyName="x" FileName="legacy.sys" MinimumFileVersion="3.0"/>
+<FileAttrib ID="F1" FriendlyName="" FileName="signed.sys" MaximumFileVersion="1.0.4.3"/>
+</FileRules></SiPolicy>"""
+
+
+class Drivers(unittest.TestCase):
+    def setUp(self):
+        self.rules = guard.parse_driver_list(POLICY.encode())
+
+    def test_list(self):
+        self.assertEqual(self.rules["hashes"], {"AB12": "evil.sys"})
+        self.assertEqual(self.rules["version"], "10.0.1.0")
+        self.assertEqual(set(self.rules["names"]), {"old.sys", "legacy.sys", "signed.sys"})
+
+    def test_matching(self):
+        m = lambda *a: guard.match_driver(self.rules, *a)      # noqa: E731
+        self.assertEqual(m(("AB12", "FF"), "any.sys", (9, 9, 9, 9)), "hash")
+        self.assertEqual(m(("CC",), "OLD.SYS", (2, 5, 0, 0)), "name")
+        self.assertIsNone(m(("CC",), "old.sys", (2, 5, 0, 1)))             # already fixed
+        self.assertEqual(m(None, "legacy.sys", (2, 9, 0, 0)), "name")      # old spelling of the rule
+        self.assertIsNone(m(None, "legacy.sys", (3, 0, 0, 1)))
+        self.assertIsNone(m(None, "signed.sys", None))                     # no version: no guess
+
+    def test_zip(self):
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as z:
+            z.writestr("L/SiPolicy_Audit.xml", POLICY.replace("10.0.1.0", "audit"))
+            z.writestr("L/SiPolicy_Enforced.xml", POLICY)
+            z.writestr("L/SiPolicy_Enforced.p7b", b"x")
+        self.assertEqual(guard.read_driver_zip(data)["version"], "10.0.1.0")
+        for junk in (b"<html>moved</html>", b""):
+            with self.assertRaises(guard.GuardError):
+                guard.read_driver_zip(io.BytesIO(junk))
+
+    def test_authenticode_ignores_checksum_and_signature(self):
+        def pe(checksum, signature):
+            head = bytearray(512)
+            head[:2] = b"MZ"
+            struct.pack_into("<I", head, 0x3C, 64)
+            head[64:68] = b"PE\0\0"
+            struct.pack_into("<H", head, 88, 0x20B)
+            struct.pack_into("<I", head, 88 + 64, checksum)
+            if signature:
+                struct.pack_into("<II", head, 88 + 112 + 32, 512 + 64, len(signature))
+            return bytes(head) + b"code" * 16 + signature
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "x.sys"
+            seen = set()
+            for data in (pe(0, b""), pe(123, b""), pe(9, b"S" * 40), pe(9, b"T" * 80)):
+                f.write_bytes(data)
+                seen.add(guard.authenticode(f))
+            self.assertEqual(len(seen), 1)
+            f.write_bytes(b"MZ no program")
+            self.assertIsNone(guard.authenticode(f))
+
+    def test_paths(self):
+        p = lambda image: guard.driver_path(image, "svc", r"C:\Windows")   # noqa: E731
+        self.assertEqual(p(""), r"C:\Windows\System32\drivers\svc.sys")
+        self.assertEqual(p(r"\SystemRoot\System32\drivers\a.sys"), r"C:\Windows\System32\drivers\a.sys")
+        self.assertEqual(p(r"system32\DRIVERS\b.sys"), r"C:\Windows\system32\DRIVERS\b.sys")
+        self.assertEqual(p(r"\??\D:\Game\c.sys"), r"D:\Game\c.sys")
+
+
+def rsn(*suites):
+    body = b"\1\0" + b"\0\x0f\xac\4" + b"\1\0" + b"\0\x0f\xac\4" + len(suites).to_bytes(2, "little") \
+        + b"".join(b"\0\x0f\xac" + bytes([s]) for s in suites)
+    return bytes([48, len(body)]) + body
+
+
+class Wifi(unittest.TestCase):
+    def test_security(self):
+        name = b"\0\4cafe"
+        for expected, cap, ies in (("open", 1, name), ("wep", 0x11, name), ("wpa", 0x11, b"\xdd\x06\0\x50\xf2\1\1\0"),
+                                   ("wpa2", 0x11, name + rsn(2)), ("wpa3", 0x11, rsn(8)), ("wpa2/wpa3", 0x11, rsn(2, 8)),
+                                   ("enterprise", 0x11, rsn(1)), ("owe", 0x11, rsn(18)), ("open", 1, b"\x30")):
+            self.assertEqual(guard.wifi_security(cap, ies), expected)
+
+    def twins(self, *nets):
+        return [(level, reason) for level, reason, _, _ in guard.evil_twins(
+            [dict(ssid="Cafe", bssid=b, security=s, signal=50) for b, s in nets])]
+
+    def test_twins(self):
+        a, same, other = "A4:91:B1:22:33:44", "A6:91:B1:22:33:45", "02:1A:11:F0:12:9C"
+        self.assertEqual(self.twins((a, "wpa2")), [])
+        self.assertEqual(self.twins((a, "wpa2"), (same, "wpa2")), [])                  # one router, two bands
+        self.assertEqual(self.twins((a, "wpa2"), (same, "wpa2/wpa3")), [])             # normal mix
+        self.assertEqual(self.twins((a, "wpa2"), (other, "open")), [("high", "open")])
+        self.assertEqual(self.twins((a, "wpa2"), (other, "wep")), [("med", "security")])
+        self.assertEqual(self.twins((a, "wpa2"), (other, "wpa2")), [("low", "hardware")])
+        self.assertEqual(self.twins((a, "open"), (same, "owe")), [])
+
+    def test_hidden_networks_are_no_twins(self):
+        self.assertEqual(guard.evil_twins([dict(ssid="", bssid=b, security=s, signal=1) for b, s in (("a", "open"), ("b", "wpa2"))]), [])
+
+    def test_random_address(self):
+        self.assertTrue(guard.is_random_mac("DA:A1:19:00:00:01"))
+        self.assertFalse(guard.is_random_mac("8C:55:4A:12:34:56"))
+        self.assertFalse(guard.is_random_mac(""))
+
+    def test_guid(self):
+        self.assertEqual(guard.guid_text(bytes(range(16))), "{03020100-0504-0706-0809-0A0B0C0D0E0F}")
+
+    def test_vpn_adapters(self):
+        def vpn(name, description="", kind=6):
+            return guard.looks_like_vpn(dict(name=name, description=description, type=kind))
+        for yes in (("wg0", "WireGuard Tunnel", 53), ("Ethernet 3", "TAP-Windows Adapter V9"), ("ProtonVPN TUN",), ("Work", "", 23)):
+            self.assertTrue(vpn(*yes), yes)
+        for no in (("Ethernet", "Realtek PCIe GbE"), ("WLAN", "Intel Wi-Fi 6"), ("x", "Teredo Tunneling Pseudo-Interface", 131)):
+            self.assertFalse(vpn(*no), no)
+
+
+class Sandbox(unittest.TestCase):
+    def test_names_are_harmless(self):
+        self.assertEqual(guard.sandbox_name("Setup (1) & del.exe"), "Setup_1_del.exe")
+        self.assertEqual(guard.sandbox_name("%PATH%.exe"), "PATH.exe")
+        self.assertEqual(guard.sandbox_name("я.exe"), "file.exe")
+
+    def test_config(self):
+        import xml.etree.ElementTree as ET
+        x = ET.fromstring(guard.sandbox_config("C:\\a & b", "x.exe"))
+        self.assertEqual(x.findtext("Networking"), "Disable")
+        self.assertEqual(x.findtext(".//HostFolder"), "C:\\a & b")
+        self.assertEqual(x.findtext(".//ReadOnly"), "true")
+        self.assertIn("&& start", x.findtext(".//Command"))
+        self.assertEqual(ET.fromstring(guard.sandbox_config("C:\\a", "x.msi", True)).findtext("Networking"), "Enable")
+
+    def test_only_a_copy_is_shared(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "in" / "a b.exe"
+            src.parent.mkdir()
+            src.write_bytes(b"x")
+            (src.parent / "secret.txt").write_text("s")
+            with mock.patch.object(guard, "sandbox_exe", lambda: Path("sb.exe")), mock.patch.object(guard.subprocess, "Popen") as run, \
+                    mock.patch.object(guard.tempfile, "gettempdir", lambda: d), mock.patch.object(guard.tempfile, "tempdir", d):
+                config = guard.open_in_sandbox(src)
+                self.assertEqual([f.name for f in (config.parent / "share").iterdir()], ["a_b.exe"])
+                run.assert_called_once()
+                (src.parent / "x.pdf").write_text("")
+                with self.assertRaises(guard.GuardError):
+                    guard.open_in_sandbox(src.parent / "x.pdf")
+            with mock.patch.object(guard, "sandbox_exe", lambda: None), self.assertRaises(guard.GuardError):
+                guard.open_in_sandbox(src)
+
+    def test_command_line(self):
+        with mock.patch.object(guard, "open_in_sandbox", side_effect=guard.GuardError("sbx_missing")):
+            seen = []
+            self.assertTrue(guard.cli(["m.exe", "--sandbox", "f"], seen.append))
+            self.assertEqual(str(seen[0]), "sbx_missing")
+        self.assertFalse(guard.cli(["m.exe"]))
+
+
+class Camera(unittest.TestCase):
+    def test_names_and_times(self):
+        self.assertEqual(guard.app_name("C:#Program Files#Zoom#bin#Zoom.exe"), "Zoom.exe")
+        self.assertEqual(guard.app_name("Microsoft.WindowsCamera_8wekyb3d8bbwe"), "WindowsCamera")
+        self.assertEqual(guard.filetime(116444736000000000 + 10 ** 7), 1)
+        self.assertIsNone(guard.filetime(0))
+
+    def test_only_new_users_are_reported(self):
+        def use(app, until=None):
+            return dict(device="webcam", key=app, app=app, since=1, until=until)
+        now, new = guard.newly_active(set(), [use("a"), use("b", 5)])
+        self.assertEqual([x[2] for x in new], ["a"])
+        now, new = guard.newly_active(now, [use("a"), use("b")])
+        self.assertEqual([x[2] for x in new], ["b"])
+        now, new = guard.newly_active(now, [use("a", 9), use("b")])
+        self.assertEqual((len(now), new), (1, set()))
+
+
+class KillSwitch(unittest.TestCase):
+    def setUp(self):
+        self.up, self.log, self.changed = True, [], threading.Event()
+        self.fail_block = False
+
+        def block():
+            if self.fail_block:
+                raise OSError("no")
+            self.log.append("block")
+        self.ks = guard.KillSwitch(is_up=lambda i: self.up, block=block, allow=lambda e: self.log.append("allow"),
+                                   waiter=lambda: lambda s: time.sleep(0.005))
+        self.states = []
+
+    def on_change(self, state, error):
+        self.states.append((state, type(error).__name__))
+        self.changed.set()
+
+    def test_blocks_once_and_waits_for_the_user(self):
+        self.ks.arm({"id": "x", "name": "vpn"}, self.on_change)
+        time.sleep(0.03)
+        self.assertEqual((self.ks.state, self.log), ("armed", []))
+        self.up = False
+        self.assertTrue(self.changed.wait(2))
+        self.up = True                     # the VPN is back: still blocked until the user decides
+        time.sleep(0.03)
+        self.assertEqual((self.ks.state, self.log, self.states), ("blocked", ["block"], [("blocked", "NoneType")]))
+        self.ks.disarm()
+        self.assertEqual(self.ks.state, "blocked")
+        self.ks.release()
+        self.assertEqual((self.ks.state, self.log), ("off", ["block", "allow"]))
+
+    def test_disarmed_does_nothing(self):
+        self.ks.arm({"id": "x", "name": "vpn"}, self.on_change)
+        self.ks.disarm()
+        self.up = False
+        time.sleep(0.05)
+        self.assertEqual((self.ks.state, self.log, self.states), ("off", [], []))
+
+    def test_problems(self):
+        self.up = False
+        with self.assertRaises(guard.GuardError):
+            self.ks.arm({"id": "x", "name": "vpn"}, self.on_change)
+        self.up, self.fail_block = True, True
+        self.ks.arm({"id": "x", "name": "vpn"}, self.on_change)
+        self.up = False
+        self.assertTrue(self.changed.wait(2))
+        self.assertEqual(self.states, [("off", "OSError")])       # and the user hears about it
+
+    def test_failed_release_stays_blocked(self):
+        self.ks.state = "blocked"
+        self.ks._allow = mock.Mock(side_effect=OSError)
+        with self.assertRaises(OSError):
+            self.ks.release()
+        self.assertEqual(self.ks.state, "blocked")
+
+    def test_rule_is_found_by_name_only(self):
+        for result, expected in (((0, f"Rule Name: {guard.RULE}"), True), ((1, "No rules match"), False), ((0, ""), False)):
+            with mock.patch.object(guard, "_run", lambda *a, r=result: r):
+                self.assertEqual(guard.internet_blocked(), expected)
+
+
+class Files(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def write(self, name, size=1, age_hours=0):
+        f = self.tmp / name
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"x" * size)
+        when = time.time() - age_hours * 3600
+        os.utime(f, (when, when))
+        return f
+
+    def test_folder_sizes(self):
+        self.write("top.bin", 5)
+        self.write("a/one", 100)
+        self.write("a/sub/two", 50)
+        self.write("b/three", 30)
+        deep = "/".join("d" * 1 for _ in range(12))
+        self.write(f"{deep}/four", 7)
+        try:
+            os.symlink(self.tmp / "a", self.tmp / "link", target_is_directory=True)
+        except OSError:
+            pass
+        calls = []
+        data = core.FolderSizes(self.tmp).scan(lambda n, size: calls.append((n, size)))
+        total, subs, own = data.level(data.root)
+        self.assertEqual((total, own), (192, 5))
+        self.assertEqual([(Path(p).name, s) for p, s in subs], [("a", 150), ("b", 30), ("d", 7)])
+        self.assertEqual(data.level(str(self.tmp / "a"))[1:], ([(str(self.tmp / "a" / "sub"), 50)], 100))
+        self.assertTrue(data.can_open(str(self.tmp / "a")))
+        self.assertFalse(data.can_open(str(self.tmp / "b")))
+        self.assertEqual(calls[-1], (5, 192))
+        self.assertLessEqual(len(data.sizes), 4 + core.FolderSizes.DEPTH + 1)
+
+    def test_folder_sizes_can_be_cancelled(self):
+        self.write("a/x")
+        stop = threading.Event()
+        stop.set()
+        with self.assertRaises(jobs.Cancelled):
+            core.FolderSizes(self.tmp).scan(cancel=stop)
+
+    def names(self, age):
+        with mock.patch.object(core, "temp_dir", lambda: self.tmp):
+            return sorted(p.name for p, _ in core.old_temp_files(age))
+
+    def test_temp_ages(self):
+        for name, age in (("new", 0), ("hours", 3), ("days", 50), ("weeks", 24 * 10), ("old", 24 * 40)):
+            self.write(name, age_hours=age)
+        self.assertEqual(self.names("all"), ["days", "hours", "new", "old", "weeks"])
+        self.assertEqual(self.names("1h"), ["days", "hours", "old", "weeks"])
+        self.assertEqual(self.names("24h"), ["days", "old", "weeks"])
+        self.assertEqual(self.names("7d"), ["old", "weeks"])
+        self.assertEqual(self.names("30d"), ["old"])
+
+    def test_unpacked_programs_are_left_alone(self):
+        self.write("_MEI1/own.dll", age_hours=99)
+        self.write("_MEI2/other.dll", age_hours=99)          # the folder itself is new: may be running
+        self.write("_MEI3/left.dll", age_hours=99)
+        old = time.time() - 90 * 3600
+        for d in ("_MEI1", "_MEI3"):
+            os.utime(self.tmp / d, (old, old))
+        with mock.patch.object(sys, "_MEIPASS", str(self.tmp / "_MEI1"), create=True):
+            self.assertEqual(self.names("all"), ["left.dll"])
+
+    def test_new_program_starts_without_the_old_hints(self):
+        with mock.patch.object(sys, "_MEIPASS", "/t/_MEI1", create=True), \
+                mock.patch.dict(os.environ, {"_PYI_APPLICATION_HOME_DIR": "x", "_PYI_ARCHIVE_FILE": "y", "TCL_LIBRARY": "/t/_MEI1/tcl",
+                                             "KEEP": "1"}):
+            env = core.fresh_env()
+        self.assertEqual((env["PYINSTALLER_RESET_ENVIRONMENT"], env["KEEP"]), ("1", "1"))
+        self.assertFalse([k for k in env if k.startswith("_PYI") or k == "TCL_LIBRARY"])
+
+    def test_driver_date(self):
+        self.assertEqual(core._iso_date("6-5-2024"), "2024-06-05")
+        self.assertEqual(core._iso_date("?"), "")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -14,6 +14,8 @@ from l53s_ui import Page, Meter, ScrollFrame, button, i18n, label, section, font
 from l53s_ui import brand, motion, tokens, widgets
 from l53s_ui.brand import C
 from l53s_ui.widgets import animator, auto_wrap, copyable, smooth_set, tooltip
+from guard_pages import (CameraPage, ConnectionsPage, DriversPage, FolderSizePage, KillSwitchPage, RamPage,
+                         SandboxPage, WifiPage)
 
 
 class SystemPage(Page):
@@ -50,7 +52,15 @@ class SystemPage(Page):
         self.ram = Meter(p, "mem")
         self.ram.pack(fill="x", padx=tokens.SPACE_L, pady=(0, tokens.SPACE_L))
 
-        # temperatures (best-effort)
+        p = self._card(scroll, t("drives"))
+        self.drive_box = ctk.CTkFrame(p, fg_color="transparent")
+        self.drive_box.pack(fill="x", padx=tokens.SPACE_L, pady=(0, tokens.SPACE_XS))
+        self.drive_note = label(self.drive_box, "…", muted=True)
+        self.drive_note.pack(anchor="w", pady=(0, 10))
+        self.drives = {}
+
+        # temperatures (best-effort). The last card: they take a moment, and nothing below
+        # has to make room when they arrive
         p = self._card(scroll, t("temps"))
         self.temp_box = ctk.CTkFrame(p, fg_color="transparent")
         self.temp_box.pack(fill="x", padx=tokens.SPACE_L, pady=(0, tokens.SPACE_XS))
@@ -59,13 +69,6 @@ class SystemPage(Page):
         self.temp_wait.grid(row=0, column=0, sticky="w")
         self.note_line(p, "// " + t("temps_note"), (0, 12))
 
-        p = self._card(scroll, t("drives"))
-        self.drive_box = ctk.CTkFrame(p, fg_color="transparent")
-        self.drive_box.pack(fill="x", padx=tokens.SPACE_L, pady=(0, tokens.SPACE_XS))
-        self.drive_note = label(self.drive_box, "…", muted=True)
-        self.drive_note.pack(anchor="w", pady=(0, 10))
-        self.drives = {}
-
         # Live updates, each on its own cadence: CPU load every 1.5 s, RAM/uptime every 2 s,
         # drives every 5 s and temperatures every 20 s (both in a thread). They only run
         # while the page is on screen: <Map> starts them, <Unmap> cancels every timer.
@@ -73,9 +76,22 @@ class SystemPage(Page):
         self._runs = 0
         self._timers = {}
         self._sensors_at = None
+        self._prepare()
         # tk.Misc.bind: CTkFrame.bind would bind its inner canvas, which never gets these
         tk.Misc.bind(self, "<Map>", lambda e: self._start_live(), add="+")
         tk.Misc.bind(self, "<Unmap>", lambda e: self._stop_live(), add="+")
+
+    def _prepare(self):
+        """Fill the page before it is shown for the first time (the app builds it in the
+        background), so nothing pops in and moves around once it is open."""
+        if hw := core.hardware_fast():
+            self._fill_hw(hw)
+        else:                              # CPU/GPU/driver never change: ask PowerShell only once
+            self.bg(core.hardware, self._fill_hw, failed=lambda e: self._fill_hw({}))
+        self._show_ram(animate=False)
+        self.bg(core.drives, self._fill_drives, failed=lambda e: None)
+        self._sensors_at = time.monotonic()
+        self.bg(core.sensors, self._fill_sensors, failed=lambda e: self._fill_sensors({}))
 
     def _card(self, parent, title):
         p = self.panel(parent)
@@ -87,8 +103,6 @@ class SystemPage(Page):
             return
         self._runs += 1
         run = self._live = self._runs
-        if run == 1:                    # CPU/GPU/driver never change: ask PowerShell only once
-            self.bg(core.hardware, self._fill_hw, failed=lambda e: self._fill_hw({}))
         # the time since the last sample was spent hidden: take a new baseline and drop
         # the value, or the first reading would be the average of that whole time
         core.cpu_load()
@@ -129,13 +143,16 @@ class SystemPage(Page):
             self.cpuload.set(load, 100, f"{int(load)} %")
         self._again("cpu", 1500, self._cpu_tick, run)
 
-    def _ram_tick(self, run):
+    def _show_ram(self, animate=True):
         try:
             used, total = core.ram()
-            self.ram.set(used, total, t("used_of", human(used), human(total)))
+            self.ram.set(used, total, t("used_of", human(used), human(total)), animate)
             self.uptime.configure(text=t("uptimef", *core.uptime()))
         except Exception:
             pass
+
+    def _ram_tick(self, run):
+        self._show_ram()
         self._again("ram", 2000, self._ram_tick, run)
 
     def _load_drives(self, run):
@@ -657,6 +674,13 @@ class CleanupPage(Page):
         section(p, t("tempf")).pack(anchor="w", padx=tokens.SPACE_L, pady=(tokens.SPACE_M, 0))
         self.note_line(p, str(core.temp_dir()), (tokens.SPACE_XS, 0))
         self.note_line(p, t("temp_note"), (2, 0), color=C.warn)
+        r = self.row(p, (tokens.SPACE_S, tokens.SPACE_S))
+        label(r, t("age_label"), muted=True).pack(side="left", padx=(0, tokens.SPACE_M))
+        self.ages = {t("age_" + a): a for a in core.TEMP_AGES}
+        self.age = ctk.CTkSegmentedButton(r, values=list(self.ages), height=tokens.H_CONTROL, font=font(),
+                                          command=self._age_changed)
+        self.age.set(t("age_" + self.settings["temp_age"]))
+        self.age.pack(side="left")
         _, (self.tscan_btn, self.clean_btn) = self.action_row(
             (t("scan"), self.scan_temp), danger=[(t("clean"), self.clean_temp)], parent=p)
         self.term = self.terminal()
@@ -685,10 +709,24 @@ class CleanupPage(Page):
         self.bg(lambda: core.remove_folders(folders), lambda n: self.term.ok(t("removed", n)),
                 self.scan_btn, busy=self.remove_btn)
 
+    def _age_changed(self, name):
+        self.settings["temp_age"] = self.ages[name]
+        self._root().save_soon()
+        self.temp = []                     # the old list belongs to the old choice
+
+    def _age_args(self):
+        age = self.settings["temp_age"]
+        return "%TEMP% --all" if age == "all" else f"%TEMP% --older-than {age}"
+
     def scan_temp(self):
-        self.term.run("find %TEMP% --older-than 24h")
+        self.term.run("find " + self._age_args())
+        age = self.settings["temp_age"]
+        if age == "all":
+            self.term.warn(t("age_all_warn"))
 
         def done(res):
+            if age != self.settings["temp_age"]:
+                return                     # changed while it was looking
             self.temp = res
             limit = 40
             for p, s in res[:limit]:
@@ -696,17 +734,19 @@ class CleanupPage(Page):
             if len(res) > limit:
                 self.term.out(f"    {t('temp_more', len(res) - limit)}", "dim")
             self.term.ok(t("tempinfo", len(res), human(sum(s for _, s in res))))
-        self.bg(core.old_temp_files, done, self.clean_btn, busy=self.tscan_btn)
+        self.bg(lambda cancel: core.old_temp_files(age, cancel), done, self.clean_btn, busy=self.tscan_btn,
+                cancel=threading.Event(), cancelled=self.cancelled)
 
     def clean_temp(self):
         if not self.temp:
             return self.scan_temp()
         size = sum(s for _, s in self.temp)
-        if self.settings["confirm_temp"] or size > self.ALWAYS_ASK:
+        # without a minimum age the files may still be needed, so that is always asked as well
+        if self.settings["confirm_temp"] or size > self.ALWAYS_ASK or self.settings["temp_age"] in ("all", "1h"):
             if not self.confirm(t("temp_q", len(self.temp), human(size)), danger=True):
                 return
         files, self.temp = self.temp, []
-        self.term.run("rm %TEMP% --older-than 24h")
+        self.term.run("rm " + self._age_args())
         self.bg(lambda: core.delete_files(files), lambda freed: self.term.ok(t("freed", human(freed))),
                 self.tscan_btn, busy=self.clean_btn)
 
@@ -1590,6 +1630,7 @@ class TerminalPage(Page):
         super().destroy()
 
 
-PAGES = [SystemPage, CleanupPage, BackupPage, TerminalPage, NotesPage, SortPage, DuplicatesPage,
-         BiggestPage, HashPage, DownloadPage, ConvertPage, NetworkPage,
-         IPLookupPage, ProxyCheckPage, LinkScanPage]
+PAGES = [SystemPage, CleanupPage, BackupPage, TerminalPage, RamPage, NotesPage, SortPage, DuplicatesPage,
+         BiggestPage, FolderSizePage, HashPage, DownloadPage, ConvertPage, NetworkPage, ConnectionsPage,
+         IPLookupPage, ProxyCheckPage, LinkScanPage, DriversPage, WifiPage, SandboxPage, CameraPage,
+         KillSwitchPage]

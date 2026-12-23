@@ -2,6 +2,33 @@
 
 The same texts as in the app (🔔 next to the title).
 
+## 1.5 — in progress
+
+### New: security
+
+- Driver check against Microsoft's list of vulnerable drivers
+- Wi-Fi guard: warns about copied networks, random hardware address
+- Open suspicious programs in Windows Sandbox, also by right-click
+- Message when an app turns on the camera or microphone
+- VPN kill switch
+
+### New tools
+
+- Connections: which programs talk to the outside, which ports are open
+- Folder sizes, level by level
+- RAM cleaner for the standby memory
+
+### Better
+
+- Cleanup: choose how old temp files must be, or take all
+- Contact button next to the bell
+- System info opens complete instead of filling in piece by piece
+- Smooth scrolling without torn rows, calmer page changes
+
+### Fixed
+
+- Error "Failed to load Python DLL" when restarting after an update
+
 ## [1.4](https://github.com/l53s/windows-multitool/releases/tag/v1.4) — 2026-12-23
 
 ### Safer by default
