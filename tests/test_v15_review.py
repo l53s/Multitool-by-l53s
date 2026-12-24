@@ -1,6 +1,7 @@
 """One test for every defect that the review of 1.5 has found (no internet, no window; what
 needs a window is in open_pages.py)."""
 import http.server
+import importlib.util
 import json
 import os
 import re
@@ -748,9 +749,7 @@ class DMedia(DataCase):
 
     def test_with_the_real_yt_dlp(self):
         """A feed with two files on a little local server."""
-        try:
-            import yt_dlp  # noqa: F401
-        except ImportError:
+        if importlib.util.find_spec("yt_dlp") is None:
             self.skipTest("no yt-dlp")
         wav = b"RIFF$\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0D\xac\0\0\x88X\x01\0\x02\0\x10\0data\0\0\0\0"
 

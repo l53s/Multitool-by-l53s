@@ -1,4 +1,5 @@
 """Opens every page once (needs customtkinter and a screen, on Linux: xvfb-run)."""
+import importlib
 import json
 import os
 import subprocess
@@ -13,8 +14,7 @@ HERE = Path(__file__).resolve().parent
 def window_possible():
     try:
         import tkinter
-
-        import customtkinter  # noqa: F401
+        importlib.import_module("customtkinter")
         tkinter.Tk().destroy()
         return True
     except Exception:
