@@ -155,7 +155,7 @@ def download(url, fmt, quality, out_dir, on_line, cookies_browser=None, audio_bi
     out_dir.mkdir(parents=True, exist_ok=True)
     ffmpeg = find_ffmpeg()
     opts = {
-        # not in one piece: a $ or %( in the folder's name would be taken for a placeholder
+        # not in one piece: a %( in the folder's name would be taken for a placeholder
         "paths": {"home": str(out_dir)},
         "outtmpl": "%(title).200B [%(id)s].%(ext)s",
         "noplaylist": True,
@@ -171,8 +171,9 @@ def download(url, fmt, quality, out_dir, on_line, cookies_browser=None, audio_bi
 
     def look(info, *, incomplete=False):
         """yt-dlp asks this about every video, and about a playlist before it opens it."""
-        if info.get("_type") in ("playlist", "multi_video") and info.get("playlist_count") != 1:
-            found.append(IsPlaylist(info.get("title") or url, info.get("playlist_count")))
+        # the videos in a playlist have a number, the playlist itself has none
+        if "playlist" in info and not info.get("playlist_index") and info.get("playlist_count") != 1:
+            found.append(IsPlaylist(info.get("playlist_title") or info.get("playlist") or url, info.get("playlist_count")))
             raise yt_dlp.utils.DownloadCancelled("playlist")
     if playlist:
         opts.update(noplaylist=False, ignoreerrors="only_download", logger=_Quiet(on_line))
@@ -183,10 +184,15 @@ def download(url, fmt, quality, out_dir, on_line, cookies_browser=None, audio_bi
     if cookies_browser:
         opts["cookiesfrombrowser"] = (cookies_browser,)
 
+    class Loader(yt_dlp.YoutubeDL):
+        def get_output_path(self, dir_type="", filename=None):
+            """yt-dlp would replace $HOME and the like in "paths", even if a folder is called so."""
+            return yt_dlp.utils.sanitize_path(os.path.join(str(out_dir), filename or ""))
+
     def _run(o):
         check_cancel(cancel)
         try:
-            with yt_dlp.YoutubeDL(o) as ydl:
+            with Loader(o) as ydl:
                 return ydl.extract_info(url, download=True)
         except Exception:
             check_cancel(cancel)            # yt-dlp may wrap our exception in one of its own

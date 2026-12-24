@@ -746,6 +746,45 @@ class DMedia(DataCase):
         with self.assertRaises(media.BotCheck):
             self.download("Sign in to confirm you're not a bot")
 
+    def test_with_the_real_yt_dlp(self):
+        """A feed with two files on a little local server."""
+        try:
+            import yt_dlp  # noqa: F401
+        except ImportError:
+            self.skipTest("no yt-dlp")
+        wav = b"RIFF$\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0D\xac\0\0\x88X\x01\0\x02\0\x10\0data\0\0\0\0"
+
+        class Site(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                feed = self.path == "/feed.xml"
+                items = "".join(f"<item><title>{i}</title><link>http://127.0.0.1:{srv.server_port}/{i}.wav</link></item>" for i in "ab")
+                body = f"<?xml version='1.0'?><rss><channel><title>My list</title>{items}</channel></rss>".encode() if feed else wav
+                self.send_response(200)
+                self.send_header("Content-Type", "text/xml" if feed else "audio/wav")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body if self.command == "GET" else b"")
+            do_HEAD = do_GET
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        folder, url = self.tmp / "$HOME %(x)s", f"http://127.0.0.1:{srv.server_port}/feed.xml"
+
+        def load(**more):
+            with mock.patch.dict(os.environ, {"no_proxy": "*", "HOME": str(self.tmp / "wrong")}), \
+                    mock.patch.object(media, "find_ffmpeg", lambda: None), open(os.devnull, "w") as quiet, \
+                    mock.patch.object(sys, "stdout", quiet), mock.patch.object(sys, "stderr", quiet):
+                return media.download(url, "mp4", None, folder, lambda *a: None, **more)
+        with self.assertRaises(media.IsPlaylist) as e:
+            load()
+        self.assertEqual((e.exception.title, e.exception.count, list(folder.iterdir())), ("My list", None, []))        # a feed doesn't say how many
+        load(playlist=True)
+        self.assertEqual(sorted(f.name for f in folder.iterdir()), ["a [a].wav", "b [b].wav"])
+
     def test_placeholders_in_the_folder(self):
         folder = self.tmp / "$HOME %(title)s"
         opts = self.download(folder=folder)
@@ -753,11 +792,9 @@ class DMedia(DataCase):
         self.assertNotIn("HOME", opts["outtmpl"])
 
     def test_playlist_is_asked_about(self):
-        opts = self.download()
-        cancelled = type("DownloadCancelled", (Exception,), {})
-        with mock.patch.dict(sys.modules, yt_dlp=types.SimpleNamespace(utils=types.SimpleNamespace(DownloadCancelled=cancelled))):
-            self.assertIsNone(opts["match_filter"]({"_type": "video"}, incomplete=True))
-            self.assertIsNone(opts["match_filter"]({"_type": "playlist", "playlist_count": 1}, incomplete=True))
+        ask = self.download()["match_filter"]
+        for info in ({"title": "one video"}, {"playlist": "x", "playlist_index": 2, "playlist_count": 9}, {"playlist": "x", "playlist_count": 1}):
+            self.assertIsNone(ask(info, incomplete=True))
         self.assertNotIn("match_filter", self.download(playlist=True))
 
     def fake_ffmpeg(self, code):
