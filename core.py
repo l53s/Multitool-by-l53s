@@ -2395,13 +2395,17 @@ class ShellSession:
         except Exception:
             pass
 
-    def stop(self):
-        """End what runs in the shell, but not the shell itself. Returns how many programs."""
+    def running(self):
+        """[(pid, name)] of what runs in the shell, without the shell itself."""
         found = descendants(self.proc.pid)
         own = {"conhost.exe"} | ({"powershell.exe"} if self.shell == "powershell" else set())
         # the shell's own processes are the ones it started first, right below it: last in the list
         kept = {name.lower(): pid for pid, name in found if name.lower() in own}
-        return sum(end_process(pid) for pid, name in found if pid != kept.get(name.lower()))
+        return [(pid, name) for pid, name in found if pid != kept.get(name.lower())]
+
+    def stop(self):
+        """End what runs in the shell. Returns how many programs."""
+        return sum(end_process(pid) for pid, _ in self.running())
 
     def close(self):
         """End the shell AND its children without blocking the caller: taskkill is only

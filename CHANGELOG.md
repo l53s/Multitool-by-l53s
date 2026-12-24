@@ -25,6 +25,7 @@ The same texts as in the app (🔔 next to the title).
 - System info opens complete instead of filling in piece by piece
 - Pages change with a soft fade once they are complete
 - Settings in sections instead of one long page
+- Terminal with several tabs: + opens one, × closes it
 - Terminal: STOP button and Ctrl+C, live progress, correct colors
 - Updates show their progress, can be cancelled and say why they failed
 - Asks before closing while something is still running

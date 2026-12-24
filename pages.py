@@ -1431,13 +1431,30 @@ class LinkScanPage(Page):
         self.bg(lambda: core.scan_link(url, fetch=fetch), done, busy=self.scan_btn)
 
 
+class _Tab:
+    """One terminal: its screen and the shell behind it."""
+
+    def __init__(self, number, shell, term):
+        self.number, self.shell, self.term = number, shell, term
+        self.session, self.sid, self.news = None, 0, False
+
+
 class TerminalPage(Page):
     key = "terminal"
     category = "system"
+    MAX_TABS = 8
+
+    # everything on this page is about the tab in front
+    @property
+    def term(self):
+        return self.tab.term
+
+    @property
+    def session(self):
+        return self.tab.session
 
     def build(self):
-        self.session = None
-        self._session_id = 0
+        self._tabs, self._session_id = [], 0
         self._hist = list(self.settings["term_history_items"]) if self.settings["term_history"] else []
         self._hix = len(self._hist)
         top = self.panel()
@@ -1475,16 +1492,80 @@ class TerminalPage(Page):
         self.cmd.bind("<Up>", self._hist_up)
         self.cmd.bind("<Down>", self._hist_down)
         self.initial_focus = self.cmd
-        self.term = self.terminal()
-        self.term.enable_input(self._submit_from_terminal)
-        for w in (self.cmd, self.term):
-            w.bind("<Control-l>", self._clear_key)
-            w.bind("<Control-L>", self._clear_key)
-            w.bind("<Control-c>", self._stop_key)
+        self._bar = widgets.TabBar(self, self._select, self._close_tab, self._add_tab)
+        self._bar.pack(fill="x", pady=(0, tokens.SPACE_XS))
+        self._bind_keys(self.cmd)
+        self.tab = self._new_tab(self._shell())
+        self.term.pack(fill="both", expand=True)
         self.term.hint(t("e_terminal"))
+        self._show_tabs()
         # a session keeps the job queue open for as long as it lives: look for output less
         # often while it is silent, and even less while the page isn't shown
         self._ui_idle_ms = 500
+
+    # ── tabs ──
+    def _bind_keys(self, w):
+        for keys, action in (("lL", self.clear), ("tT", self._add_tab), ("wW", lambda: self._close_tab(self.tab)),
+                             (("Prior",), lambda: self._step(-1)), (("Next",), lambda: self._step(1))):
+            for key in keys:
+                w.bind(f"<Control-{key}>", lambda e, action=action: (action(), "break")[1])
+        w.bind("<Control-c>", self._stop_key)
+
+    def _new_tab(self, shell):
+        term = widgets.Terminal(self)
+        term.enable_input(self._submit_from_terminal)
+        self._bind_keys(term)
+        used = {tab.number for tab in self._tabs}
+        tab = _Tab(next(n for n in range(1, 99) if n not in used), shell, term)
+        self._tabs.append(tab)
+        return tab
+
+    def _tab_name(self, tab):
+        return f"{t('trm_ps' if tab.shell == 'powershell' else 'trm_cmd')} {tab.number}"
+
+    def _show_tabs(self):
+        self._bar.show([(tab, self._tab_name(tab), tab.news) for tab in self._tabs], self.tab, len(self._tabs) < self.MAX_TABS)
+
+    def _add_tab(self):
+        """Another terminal with the same kind of shell, which starts at once."""
+        if len(self._tabs) < self.MAX_TABS:
+            self._select(self._new_tab(self.tab.shell))
+            self._restart()
+
+    def _select(self, tab):
+        if tab is self.tab:
+            return
+        typing_there = self.focus_get() is self.term._textbox
+        self.term.pack_forget()
+        self.tab, tab.news = tab, False
+        tab.term.pack(fill="both", expand=True)
+        self.shell_sel.set(t("trm_ps" if tab.shell == "powershell" else "trm_cmd"))
+        self._show_tabs()
+        (tab.term if typing_there else self.cmd).focus_set()
+        if self._ui_timer is not None:
+            self.ui_wake()
+
+    def _step(self, step):
+        self._select(self._tabs[(self._tabs.index(self.tab) + step) % len(self._tabs)])
+
+    def _close_tab(self, tab):
+        """Its shell ends with it, and everything that still runs there: so ask then. The last tab
+        stays, a terminal without one would be an empty page."""
+        def close(running):
+            if tab not in self._tabs or len(self._tabs) < 2:
+                return                     # closed twice while Windows was asked
+            names = ", ".join(dict.fromkeys(name for _, name in running))
+            if names and not self.confirm(t("tab_close_q", self._tab_name(tab), names), danger=True):
+                return
+            at = self._tabs.index(tab)
+            if tab is self.tab:            # like in a browser: the next one, or the one before
+                self._select(self._tabs[at + 1 if at + 1 < len(self._tabs) else at - 1])
+            self._tabs.remove(tab)
+            self._close_session(tab)
+            tab.term.destroy()
+            self._show_tabs()
+        if len(self._tabs) > 1:
+            self.quick(tab.session.running if tab.session else list, close)
 
     def on_shown(self):
         self._ui_idle_ms = 250
@@ -1509,41 +1590,49 @@ class TerminalPage(Page):
             self.admin_sw.deselect()
 
     # ── the session ──
-    def _close_session(self):
-        if getattr(self, "session", None):
-            self.session.close()
-        self.session = None
+    @staticmethod
+    def _close_session(tab):
+        if tab.session:
+            tab.session.close()
+        tab.session = None
 
     def _restart(self):
-        self._close_session()
+        """Start the shell of the tab in front (again)."""
+        tab = self.tab
+        self._close_session(tab)
         self.term.clear()
-        shell = self._shell()
+        shell = tab.shell = self._shell()
+        self._show_tabs()
         adm = "  (Administrator)" if core.is_admin() else ""
         self.term.write(f"[ {shell}{adm} ]\n", "dim")
         # each session gets a number: whatever an old one still prints is ignored
         self._session_id += 1
-        sid = self._session_id
+        sid = tab.sid = self._session_id
         try:
-            self.session = core.ShellSession(
-                shell, on_output=lambda text: self.post(self._on_output, sid, text),
+            tab.session = core.ShellSession(
+                shell, on_output=lambda text: self.post(self._on_output, tab, sid, text),
                 on_exit=lambda: self.post(self.ui_end))
         except Exception as e:
             return self.term.error(e)
         self.ui_begin()                    # listen until on_exit
 
-    def _on_output(self, sid, text):
-        if sid != self._session_id or self.session is None:
+    def _on_output(self, tab, sid, text):
+        if sid != tab.sid or tab.session is None:
             return
         if text:
-            self.term.write_ansi(text)
+            tab.term.write_ansi(text)
+            if tab is not self.tab and not tab.news and text.strip():
+                tab.news = True            # a dot, until the user looks at it
+                self._show_tabs()
         # a prompt may be held back because an echo is expected behind it; if nothing
         # follows, the line went to a program and the prompt is shown after all
-        if waiting := self.session.held_back():
-            self.later(150, self._release, sid, waiting)
+        if waiting := tab.session.held_back():
+            self.later(150, self._release, tab, sid, waiting)
 
-    def _release(self, sid, waiting):
-        if sid == self._session_id and self.session and self.session.held_back() == waiting:
-            self.term.write_ansi(self.session.release_held())
+    @staticmethod
+    def _release(tab, sid, waiting):
+        if sid == tab.sid and tab.session and tab.session.held_back() == waiting:
+            tab.term.write_ansi(tab.session.release_held())
 
     def _stop(self):
         """End the program that runs in the shell. The session stays, with its folder and variables."""
@@ -1572,10 +1661,6 @@ class TerminalPage(Page):
         self.term.clear()
         if core.is_cmd_prompt(line):
             self.term.write(line)
-
-    def _clear_key(self, _):
-        self.clear()
-        return "break"
 
     def _at_prompt(self):
         """True if cmd's prompt stands right in front of the input, i.e. no program is running
@@ -1726,7 +1811,8 @@ class TerminalPage(Page):
         name.focus_set()
 
     def destroy(self):
-        self._close_session()
+        for tab in getattr(self, "_tabs", ()):
+            self._close_session(tab)
         super().destroy()
 
 

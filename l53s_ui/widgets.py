@@ -213,6 +213,69 @@ def icon_button(parent, symbol, command, tip, **kw):
     return b
 
 
+class TabBar(ctk.CTkFrame):
+    """Tabs like in a browser: a click selects one, × or the middle button closes it, + opens
+    another one. They go on in a second line if there is no room. The owner keeps the list:
+    select(key), close(key) and add() only tell it what the user wants, show() draws the result."""
+
+    def __init__(self, parent, select, close, add):
+        super().__init__(parent, fg_color="transparent", height=tokens.H_SMALL)
+        self._select, self._close, self._tabs, self._lines = select, close, {}, None
+        self._plus = icon_button(self, "+", add, "tab_new", width=tokens.H_SMALL, height=tokens.H_SMALL)
+        tk.Misc.bind(self, "<Configure>", lambda e: e.widget is self and self._place(e.width), add="+")
+
+    def show(self, items, current, more=True):
+        """items: [(key, text, whether something new is in it)]. more: whether + is offered."""
+        for key in set(self._tabs) - {key for key, _, _ in items}:
+            self._tabs.pop(key)[0].destroy()
+        for key, text, news in items:
+            if key not in self._tabs:
+                self._tabs[key] = self._make(key)
+            box, name, cross = self._tabs[key]
+            on, single = key == current, len(items) == 1
+            # room for the dot and the × is always there, so nothing moves when they appear
+            room = font(tokens.FONT_SMALL, "bold").measure(text + " ●") + 22
+            box.configure(width=room + 28, fg_color=C.tint if on else C.panel, border_color=C.accent if on else C.line)
+            name.configure(text=text + (" ●" if news else ""), width=room, text_color=C.accent if on or news else C.muted,
+                           fg_color=C.tint if on else C.panel, hover_color=C.hover if on else C.tint)
+            cross.configure(fg_color=C.tint if on else C.panel)
+            if single:
+                cross.pack_forget()
+            elif not cross.winfo_manager():
+                cross.pack(side="right", padx=(0, 3), pady=3)
+        self._order, self._more, self._lines = [key for key, _, _ in items], more, None
+        self._place(self.winfo_width())
+
+    def _make(self, key):
+        box = ctk.CTkFrame(self, height=tokens.H_SMALL, border_width=1, corner_radius=2)
+        box.pack_propagate(False)
+        look = dict(height=tokens.H_SMALL - 6, border_width=0, corner_radius=2)
+        name = ctk.CTkButton(box, font=font(tokens.FONT_SMALL, "bold"), command=lambda: self._select(key), **look)
+        name.pack(side="left", padx=(3, 0), pady=3)
+        cross = ctk.CTkButton(box, text="×", width=20, font=font(tokens.FONT_BODY, "bold"), text_color=C.muted,
+                              hover_color=brand.shade(C.danger, "hover"), command=lambda: self._close(key), **look)
+        tooltip(cross, "tab_close")
+        for w in (name, cross):
+            w.bind("<Button-2>", lambda e: self._close(key))
+        return box, name, cross
+
+    def _place(self, room):
+        if room <= 1 or not self._tabs:
+            return
+        f, gap = ctk.ScalingTracker.get_widget_scaling(self), tokens.SPACE_XS
+        shown = [self._tabs[key][0] for key in self._order] + ([self._plus] if self._more else [])
+        lines = motion.flow([w.cget("width") * f for w in shown], room, gap * f)
+        if lines == self._lines:
+            return
+        self._lines, items, height = lines, iter(shown), tokens.H_SMALL + gap
+        for n, line in enumerate(lines):
+            for x in line:
+                next(items).place(x=x / f, y=n * height)
+        if not self._more:
+            self._plus.place_forget()
+        self.configure(height=len(lines) * height - gap)
+
+
 def label(parent, text, muted=False, size=tokens.FONT_BODY, bold=False, color=None, **kw):
     return ctk.CTkLabel(parent, text=text, text_color=color or (C.muted if muted else C.text),
                         font=font(size, "bold" if bold else "normal"), **kw)

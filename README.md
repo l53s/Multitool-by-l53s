@@ -65,7 +65,7 @@ The sidebar groups the 23 modules into **System · Files · Media · Network · 
 | `01` | **System info** | Live **CPU + RAM usage**, **GPU + driver status**, **temperatures**, drives and uptime, with bars that turn yellow and red when it gets full |
 | `02` | **Cleanup** | Removes empty folders and temp files — you choose how old they must be (1 hour to 30 days, or all) — and names the programs that still use the rest |
 | `03` | **Backup** | Saves your notes and settings to a `.zip` and restores them later — so everything carries over to the next version |
-| `04` | **Terminal** | A **real terminal inside the app** — pick **PowerShell** or **CMD**, run commands and see the output live (ANSI colors, full UTF-8). CMD shows its own prompt, so programs that ask for input (`pause`, `set /p`, `python -i`) work too. Save multi-command **shortcuts** you can edit, type or paste **directly** in the terminal, and optionally run **as Administrator** |
+| `04` | **Terminal** | A **real terminal inside the app** — pick **PowerShell** or **CMD**, open several **tabs** like in a browser, run commands and see the output live (ANSI colors, full UTF-8). CMD shows its own prompt, so programs that ask for input (`pause`, `set /p`, `python -i`) work too. Save multi-command **shortcuts** you can edit, type or paste **directly** in the terminal, and optionally run **as Administrator** |
 | `05` | **RAM cleaner** | Shows how much memory is used and how much is standby, and empties the standby list when a game stutters (needs administrator rights) |
 
 **Files**
@@ -226,6 +226,8 @@ Behaviour is saved the moment you change it; only look and language need **Apply
 | `Ctrl+Enter` | apply the settings, check proxies, save a terminal shortcut |
 | `Ctrl+L` | clear the terminal |
 | `Ctrl+C` | terminal: stop the running program (with a selection: copy) |
+| `Ctrl+T` / `Ctrl+W` | terminal: open / close a tab (also: middle mouse button) |
+| `Ctrl+PgUp` / `Ctrl+PgDn` | terminal: previous / next tab |
 
 ---
 

@@ -208,6 +208,11 @@ register({
         "vaciar la búsqueda, cerrar un diálogo, dejar de editar una nota",
         "vider la recherche, fermer un dialogue, arrêter la modification d'une note"),
     "k_clear": ("clear the terminal", "Terminal leeren", "limpiar la terminal", "effacer le terminal"),
+    "k_stop": ("stop the program in the terminal", "Programm im Terminal stoppen", "parar el programa de la terminal", "arrêter le programme du terminal"),
+    "k_tabs": ("open / close a terminal tab", "Terminal-Tab öffnen / schließen", "abrir / cerrar una pestaña de terminal", "ouvrir / fermer un onglet de terminal"),
+    "k_tab_step": ("previous / next terminal tab", "voriger / nächster Terminal-Tab", "pestaña anterior / siguiente", "onglet précédent / suivant"),
+    "tab_new": ("new tab (Ctrl+T)", "Neuer Tab (Strg+T)", "nueva pestaña (Ctrl+T)", "nouvel onglet (Ctrl+T)"),
+    "tab_close": ("close tab (Ctrl+W)", "Tab schließen (Strg+W)", "cerrar pestaña (Ctrl+W)", "fermer l'onglet (Ctrl+W)"),
     # files, updates, uninstall, what's new, settings
     "nofile":    ("File not found.", "Datei nicht gefunden.", "Archivo no encontrado.", "Fichier introuvable."),
     "invalid":   ("Invalid input.", "Ungültige Eingabe.", "Entrada no válida.", "Saisie invalide."),

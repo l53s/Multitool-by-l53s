@@ -12,7 +12,7 @@ SHORTCUTS = [       # (action, Tk sequences, how it is written, text key)
 ]
 # shortcuts that belong to one kind of field; only listed here, bound where the field is
 LOCAL = [("Enter", "k_enter"), ("Ctrl+Enter", "k_ctrl_enter"), ("Esc", "k_esc"),
-         ("Ctrl+L", "k_clear")]
+         ("Ctrl+L", "k_clear"), ("Ctrl+C", "k_stop"), ("Ctrl+T / Ctrl+W", "k_tabs"), ("Ctrl+PgUp / Ctrl+PgDn", "k_tab_step")]
 
 
 def listing():

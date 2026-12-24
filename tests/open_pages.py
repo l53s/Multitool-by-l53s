@@ -181,6 +181,116 @@ def flows():
     expect(installed == [Path("new.exe")] and cancel.is_set(), f"not installed: {installed}")
 
 
+def tabs():
+    """The tabs of the terminal, with a stand-in for the shell."""
+    import core
+    from l53s_ui import t, tokens
+    core.check_update = lambda current: {"available": False, "current": current}
+    core.repair_autostart = lambda: False
+    import main
+    if os.name != "nt":
+        main.Multitool.ICON = None
+    shells = []
+
+    class Shell:
+        def __init__(self, shell, on_output, on_exit):
+            self.shell, self.out, self.end, self.alive, self.busy, self.sent = shell, on_output, on_exit, True, [], []
+            shells.append(self)
+            on_output("C:\\>")
+
+        def send(self, text, **more):
+            self.sent.append(text)
+
+        def running(self):
+            return self.busy
+
+        def held_back(self):
+            return 0
+
+        def close(self):
+            self.alive = False
+            self.end()
+    core.ShellSession = Shell
+    app = main.Multitool()
+    watch(app)
+    app.tool_settings["prebuild_pages"] = False
+    app.geometry("980x640")
+    app.show(next(i for i, p in enumerate(app.PAGES) if p.key == "terminal"))
+    expect(until(app, lambda: shells), "no shell")
+    page = app.pages[app.current]
+    bar = page._bar
+    asked, answers = [], []
+    page.confirm = lambda text, **k: (asked.append(text), answers.pop(0))[1]
+
+    def names():
+        return [bar._tabs[key][1].cget("text") for key in bar._order]
+
+    def close(tab):
+        bar._tabs[tab][2].invoke()
+        pump(app, 0.2)
+    pump(app, 0.3)
+    expect(names() == ["CMD 1"] and not bar._tabs[page.tab][2].winfo_ismapped(), f"at the start: {names()}")
+    page._close_tab(page.tab)
+    pump(app, 0.2)
+    expect(len(page._tabs) == 1, "the last tab was closed")
+
+    first, one = page.tab, shells[0]
+    bar._plus.invoke()
+    pump(app, 0.3)
+    second, two = page.tab, shells[-1]
+    expect(names() == ["CMD 1", "CMD 2"] and len(shells) == 2 and second is not first, f"+ : {names()}")
+    expect(second.term.winfo_ismapped() and not first.term.winfo_ismapped(), "the wrong terminal is shown")
+
+    # each tab has its own shell and its own output
+    page.cmd.insert(0, "dir")
+    page._send()
+    one.out("from one\n")
+    pump(app, 1)
+    expect((one.sent, two.sent) == ([], ["dir"]), "the command went to the wrong shell")
+    expect("from one" in first.term.get("1.0", "end") and "from one" not in second.term.get("1.0", "end"), "mixed output")
+    expect(names() == ["CMD 1 ●", "CMD 2"], f"no sign of new output: {names()}")
+    bar._tabs[first][1].invoke()
+    pump(app, 0.1)
+    expect(page.tab is first and names() == ["CMD 1", "CMD 2"], f"selecting: {names()}")
+
+    # another shell only for this tab
+    page.shell_sel.set(t("trm_ps"))
+    page._restart()
+    pump(app, 0.1)
+    expect(names() == ["PowerShell 1", "CMD 2"] and not one.alive and two.alive, f"other shell: {names()}")
+    page.cmd.focus_force()
+    for key, wanted in (("<Control-Next>", second), ("<Control-Next>", first), ("<Control-Prior>", second)):
+        page.cmd._entry.event_generate(key)
+        pump(app, 0.1)
+        expect(page.tab is wanted, f"{key} went to the wrong tab")
+    expect(page.shell_sel.get() == t("trm_cmd"), "the switch shows the other tab's shell")
+
+    # closing: asks only if something runs, and takes the shell along
+    two.busy, answers[:] = [(7, "ping.exe")], [False, True]
+    close(second)
+    expect(len(asked) == 1 and "ping.exe" in asked[0] and len(page._tabs) == 2 and two.alive, f"closing: {asked}")
+    close(second)
+    expect(page._tabs == [first] and page.tab is first and not two.alive and not second.term.winfo_exists(), "not closed")
+    two.out("late\n")
+    pump(app, 0.6)
+
+    # up to the limit, in as many lines as it takes
+    for _ in range(12):
+        page.cmd._entry.event_generate("<Control-t>")
+        pump(app, 0.05)
+    pump(app, 0.3)
+    expect(len(page._tabs) == page.MAX_TABS and not bar._plus.winfo_ismapped(), f"{len(page._tabs)} tabs")
+    expect(sorted(tab.number for tab in page._tabs) == list(range(1, page.MAX_TABS + 1)), "numbers")
+    expect(all(b.winfo_x() + b.winfo_width() <= bar.winfo_width() + 1 and b.winfo_y() + b.winfo_height() <= bar.winfo_height() + 1
+               for b, _, _ in bar._tabs.values()), "a tab is cut off")
+    expect(page.term.winfo_height() > 3 * tokens.H_SMALL, f"the terminal is only {page.term.winfo_height()} high")
+    page.cmd._entry.event_generate("<Control-w>")
+    pump(app, 0.3)
+    expect(len(page._tabs) == page.MAX_TABS - 1 and bar._plus.winfo_ismapped(), "Ctrl+W")
+    app.destroy()
+    expect(not any(s.alive for s in shells), "a shell goes on after the window is closed")
+
+
 def example():
     """The example in l53s_ui/README.md has to work without the texts of the Multitool."""
     import re
@@ -252,7 +362,7 @@ def terminal():
 
 if __name__ == "__main__":
     try:
-        {"multitool": multitool, "example": example, "terminal": terminal, "flows": flows}[sys.argv[1]]()
+        {"multitool": multitool, "example": example, "terminal": terminal, "flows": flows, "tabs": tabs}[sys.argv[1]]()
     except Exception:
         problems.append(traceback.format_exc())
     print("\n".join(problems) or "ALL FINE")

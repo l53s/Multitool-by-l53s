@@ -58,6 +58,7 @@ MyTool().mainloop()
 | `Meter` | label + bar that turns yellow / red when full |
 | `ScrollFrame` | scroll area for a few widgets; the scrollbar only appears when needed. One jump per step, then everything is painted |
 | `CanvasList` | long lists on one surface: `row_height()`, `draw_row()`, `row_selectable()`, `row_key()`; only the visible rows exist |
+| `TabBar(parent, select, close, add)` | tabs like in a browser; the owner keeps the list and calls `show(items, current)` |
 | `CardCanvas`, `TextView` | cards with facts and bars, and long texts with headings to open and close |
 | `paint_now(widget)` | paints everything in the widget before it returns |
 | `file_row(parent)`, `with_folder(var, then)`, `quick(work, then)` | an input for a file; the folder of a `folder_row()`, checked without freezing the window; anything else that is nearly always done at once |
