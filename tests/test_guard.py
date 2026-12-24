@@ -459,6 +459,15 @@ class Files(unittest.TestCase):
         self.assertEqual((env["PYINSTALLER_RESET_ENVIRONMENT"], env["KEEP"]), ("1", "1"))
         self.assertFalse([k for k in env if k.startswith("_PYI") or k == "TCL_LIBRARY"])
 
+    def test_new_program_still_finds_every_other_program(self):
+        # with pywin32 in the exe, PyInstaller puts a folder of ours in front of PATH
+        own, other = os.path.join(os.sep, "t", "_MEI1"), os.path.join(os.sep, "t", "_MEI12")
+        path = os.pathsep.join([os.path.join(own, "pywin32_system32"), "/usr/bin", other, "", "/python"])
+        with mock.patch.object(sys, "_MEIPASS", own, create=True), mock.patch.dict(os.environ, {"PATH": path}):
+            env = core.fresh_env()
+        self.assertEqual(env["PATH"], os.pathsep.join(["/usr/bin", other, "", "/python"]))
+        self.assertEqual(core.fresh_env()["PATH"], os.environ["PATH"])
+
     def test_driver_date(self):
         self.assertEqual(core._iso_date("6-5-2024"), "2024-06-05")
         self.assertEqual(core._iso_date("?"), "")

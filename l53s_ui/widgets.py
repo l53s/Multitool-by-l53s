@@ -384,9 +384,25 @@ def tooltip(widget, text_key, delay_ms=450):
     function that returns the text (an empty one shows nothing)."""
     state = {"job": None, "win": None}
 
+    def pointed_at():
+        """Is the pointer on the widget, and nothing (a menu, a dialog) in between?"""
+        if not widget.winfo_exists():
+            return False
+        under = str(widget.tk.call("winfo", "containing", *widget.winfo_pointerxy()))
+        return under == str(widget) or under.startswith(f"{widget}.")
+
+    def watch():
+        """<Leave> alone is not enough: it doesn't come if a menu or dialog opens, if the widget
+        is built anew, or if its outermost line of pixels is the last thing the pointer touches."""
+        if pointed_at():
+            state["job"] = root.after(150, watch)
+        else:
+            state["job"] = None
+            hide()
+
     def hide(_=None):
         if state["job"]:
-            widget._root().after_cancel(state["job"])
+            root.after_cancel(state["job"])
         if state["win"] is not None and state["win"].winfo_exists():
             state["win"].destroy()
         state["job"] = state["win"] = None
@@ -394,9 +410,11 @@ def tooltip(widget, text_key, delay_ms=450):
 
     def show():
         state["job"] = None
-        app = widget._root()
+        app = root
+        if not pointed_at() or not app.tool_settings["tooltips"]:
+            return
         text = text_key() if callable(text_key) else t(text_key)
-        if not text or not widget.winfo_exists() or not app.tool_settings["tooltips"]:
+        if not text:
             return
         win = state["win"] = tk.Toplevel(app, bg=C.accent)
         _tips[str(widget)] = hide
@@ -413,11 +431,12 @@ def tooltip(widget, text_key, delay_ms=450):
         right = app.winfo_vrootx() + app.winfo_vrootwidth()
         win.geometry(f"+{max(0, min(x + 12, right - win.winfo_reqwidth()))}+{y + 18}")
         _fade(win, ("tooltip", str(win)), 100, 0.0, 1.0)
+        state["job"] = root.after(150, watch)
 
     def enter(_):
         if state["win"] is None:
             hide()
-            state["job"] = widget._root().after(delay_ms, show)
+            state["job"] = root.after(delay_ms, show)
 
     def leave(_):
         # moving between the parts of a widget also counts as leaving one of them
@@ -425,10 +444,13 @@ def tooltip(widget, text_key, delay_ms=450):
         x, y = x - widget.winfo_rootx(), y - widget.winfo_rooty()
         if not (0 <= x < widget.winfo_width() and 0 <= y < widget.winfo_height()):
             hide()
+    root = widget._root()
     widget.bind("<Enter>", enter, add="+")
     widget.bind("<Leave>", leave, add="+")
-    widget.bind("<ButtonPress-1>", hide, add="+")
-    tk.Misc.bind(widget, "<Unmap>", hide, add="+")
+    for n in (1, 2, 3):                    # each by its number: a plain <ButtonPress> loses against <Button-3>
+        widget.bind(f"<ButtonPress-{n}>", hide, add="+")
+    for gone in ("<Unmap>", "<Destroy>"):
+        tk.Misc.bind(widget, gone, hide, add="+")
 
 
 class Veil:

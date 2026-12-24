@@ -1671,10 +1671,18 @@ def install_update(new):
 def fresh_env():
     """The environment for a program that outlives this one. A one-file exe tells its child
     processes where it unpacked itself. A new Multitool started with these hints would look for
-    its files in that folder, which is gone by then ("Failed to load Python DLL")."""
-    own = getattr(sys, "_MEIPASS", None)
-    env = {k: v for k, v in os.environ.items()
-           if not k.upper().startswith(("_PYI_", "_MEIPASS")) and not (own and v.startswith(own))}
+    its files in that folder, which is gone by then ("Failed to load Python DLL").
+    From a list only our own folders go: with pywin32 inside, PyInstaller puts one in front of
+    PATH, and without the rest of PATH no program would be found any more."""
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("_PYI_", "_MEIPASS"))}
+    if own := os.path.normcase(getattr(sys, "_MEIPASS", "")):
+        for k, v in list(env.items()):
+            parts = v.split(os.pathsep)
+            kept = [p for p in parts if not (os.path.normcase(p) + os.sep).startswith(own + os.sep)]
+            if len(kept) < len(parts):
+                env[k] = os.pathsep.join(kept)
+                if not env[k]:
+                    del env[k]
     env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
     return env
 
@@ -2342,6 +2350,7 @@ class ShellSession:
         env = fresh_env()
         env["PYTHONUTF8"] = "1"            # Python children emit UTF-8 instead of cp1252
         env["PYTHONIOENCODING"] = "utf-8"  # so tools printing box-drawing/emoji don't crash
+        env["PYTHONUNBUFFERED"] = "1"      # through a pipe their output would come in blocks of 8 KB
         env["PROMPT"] = "$P$G"             # the form _CMD_PROMPT_RE knows
         self.proc = subprocess.Popen(
             args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

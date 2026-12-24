@@ -184,6 +184,7 @@ def flows():
 def tabs():
     """The tabs of the terminal, with a stand-in for the shell."""
     import core
+    import l53s_ui.widgets
     from l53s_ui import t, tokens
     core.check_update = lambda current: {"available": False, "current": current}
     core.repair_autostart = lambda: False
@@ -273,6 +274,34 @@ def tabs():
     expect(page._tabs == [first] and page.tab is first and not two.alive and not second.term.winfo_exists(), "not closed")
     two.out("late\n")
     pump(app, 0.6)
+
+    # the hint of a shortcut goes away by itself, also if <Leave> never comes
+    def hints():
+        return [w for w in app.winfo_children() if w.winfo_class() == "Toplevel" and w.winfo_viewable()
+                and any(c.winfo_class() == "Label" and c.cget("text") == t("sk_hint") for c in w.winfo_children())]
+
+    def point(w):
+        app.event_generate("<Motion>", warp=True, x=w.winfo_rootx() - app.winfo_rootx() + 12,
+                           y=w.winfo_rooty() - app.winfo_rooty() + 8)
+        app.update()
+    page._shortcuts = [{"name": "one", "commands": ["dir"]}]
+    for gone in (page._render_shortcuts,                        # built anew below the pointer
+                 lambda: shortcut().event_generate("<Button-3>"),
+                 lambda: (shortcut().unbind("<Leave>"), point(page.cmd))):
+        page._render_shortcuts()
+        point(page.cmd)
+        pump(app, 0.2)
+        shortcut = lambda: page._sc_bar.winfo_children()[1]._canvas
+        point(shortcut())
+        if not until(app, hints, 3):
+            break                                               # no pointer to move here
+        opened = hints()
+        with_menu, l53s_ui.widgets.show_menu = l53s_ui.widgets.show_menu, lambda *a: None
+        gone()
+        l53s_ui.widgets.show_menu = with_menu
+        pump(app, 0.4)
+        expect(not any(w.winfo_exists() for w in opened), "the hint of a shortcut stays")
+    point(page.cmd)
 
     # up to the limit, in as many lines as it takes
     for _ in range(12):
