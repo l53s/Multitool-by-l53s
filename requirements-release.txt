@@ -1,0 +1,23 @@
+# The exact versions a release is built and tested with (used as PIP_CONSTRAINT in
+# .github/workflows/release.yml). Dependabot suggests newer ones. yt-dlp should always be new:
+# YouTube changes often.
+altgraph==0.17.5
+brotli==1.2.1
+certifi==2026.11.20
+charset-normalizer==3.5.3
+customtkinter==6.0.0
+darkdetect==0.8.0
+idna==3.22
+mutagen==1.48.1
+packaging==26.4
+pefile==2024.8.26
+pycryptodomex==3.24.2
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.11
+pywin32-ctypes==0.2.3
+requests==2.34.2
+setuptools==84.2.1
+urllib3==2.8.1
+websockets==17.4
+yt-dlp==2026.12.12
+yt-dlp-ejs==0.9.0

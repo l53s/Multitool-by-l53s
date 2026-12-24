@@ -7,7 +7,7 @@ body:
     attributes:
       label: Multitool version
       description: Shown in the sidebar below the name
-      placeholder: v1.4
+      placeholder: v1.5
     validations:
       required: true
   - type: input

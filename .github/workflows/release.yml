@@ -1,13 +1,13 @@
 name: release
 
-# Builds Multitool.exe with build_exe.bat, tests it and publishes the release.
+# Builds Multitool.exe with build_exe.bat after the tests, starts it once and publishes the release.
 # Start it by hand: Actions -> release -> Run workflow. The notes come from
 # .github/release-notes/<tag>.md, {SHA256} in there is replaced by the hash of the exe.
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Tag of the new release, e.g. v1.4
+        description: Tag of the new release, e.g. v1.5
         required: true
 
 permissions:
@@ -21,8 +21,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       PYTHONUTF8: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: "3.12"
 
@@ -33,6 +33,17 @@ jobs:
           test -f ".github/release-notes/$TAG.md"
           python -c "import core; print(core._REPO); assert core._REPO == '$GITHUB_REPOSITORY'"
 
+      - name: Unit tests, and every page opened once
+        shell: pwsh
+        run: |
+          # from here on pip installs exactly the versions listed there, also in build_exe.bat
+          "PIP_CONSTRAINT=$pwd\requirements-release.txt" >> $env:GITHUB_ENV
+          $env:PIP_CONSTRAINT = "$pwd\requirements-release.txt"
+          python -m pip install -r requirements.txt
+          if ($LASTEXITCODE) { exit 1 }
+          python -m unittest discover -s tests
+          if ($LASTEXITCODE) { exit 1 }
+
       - name: Build
         shell: cmd
         run: echo Y| build_exe.bat
@@ -42,9 +53,6 @@ jobs:
         run: |
           test -f ffmpeg.exe && test -f ffprobe.exe
           test ! -f "$(cygpath "$LOCALAPPDATA")/l53s/ffmpeg/UNVERIFIED.txt"
-
-      - name: Unit tests
-        run: python -m unittest discover -s tests
 
       - name: The exe starts and keeps running
         shell: pwsh

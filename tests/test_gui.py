@@ -38,6 +38,9 @@ class OpenEverything(unittest.TestCase):
     def test_light_and_large(self):
         self.run_it("multitool", mode="light", scale=120)
 
+    def test_update_closing_and_slow_paths(self):
+        self.run_it("flows")
+
     def test_terminal_output(self):
         self.run_it("terminal")
 

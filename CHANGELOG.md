@@ -25,6 +25,12 @@ The same texts as in the app (🔔 next to the title).
 - System info opens complete instead of filling in piece by piece
 - Pages change with a soft fade once they are complete
 - Settings in sections instead of one long page
+- Terminal: STOP button and Ctrl+C, live progress, correct colors
+- Updates show their progress, can be cancelled and say why they failed
+- Asks before closing while something is still running
+- Download: asks before loading a whole playlist and says if YouTube needs a JavaScript runtime
+- Convert shows its progress and keeps failed files in the list
+- Texts are easier to read, above all in light mode
 
 ### Fixed
 
@@ -32,6 +38,13 @@ The same texts as in the app (🔔 next to the title).
 - Cleanup also deletes read-only temp files and the empty folders left behind, and names the programs that use the rest
 - Cleanup refuses to work if the temp folder is set to a personal folder
 - System info also shows a second graphics card without a screen of its own
+- Damaged or locked settings and notes are no longer replaced by empty ones
+- Restoring a backup is all or nothing, and the data from before is kept
+- Only one window at a time, so two can't overwrite each other's data
+- Link scanner sees through fake letters and other spellings and rates every redirect
+- Proxy checker no longer reports dead proxies as alive
+- Checksum accepts pasted lines such as "hash  file.exe"
+- Duplicates looks again before deleting and leaves changed files alone
 
 ## [1.4](https://github.com/l53s/windows-multitool/releases/tag/v1.4) — 2026-12-23
 

@@ -5,6 +5,7 @@ import os
 import sys
 import threading
 import time
+import tkinter
 import traceback
 from pathlib import Path
 
@@ -88,6 +89,98 @@ def multitool():
     expect(stopped.is_set(), "the job goes on after the window is closed")
 
 
+def flows():
+    """What happens around the end of the app: update, closing, applying settings, slow paths."""
+    import core
+    import guard
+    from l53s_ui import shell, storage, t
+    (storage.DATA_DIR / "multitool_notes.json").write_text("[")
+    core.check_update = lambda current: {"available": True, "current": current, "latest": "v9", "exe_url": "u", "sha256": "x", "url": "page"}
+    core.repair_autostart = guard.repair_sandbox_menu = lambda *a: False
+    import main
+    if os.name != "nt":
+        main.Multitool.ICON = None
+    asked, answers, opened, installed = [], [], [], []
+    main.webbrowser.open = opened.append
+    core.install_update = installed.append
+    shell.ask = lambda app, title, text, *a, **k: (asked.append(text), answers.pop(0) if answers else "no")[1]
+    app = main.Multitool()
+    watch(app)
+    app.tool_settings["prebuild_pages"] = False
+    app._startup_update()
+    expect(until(app, lambda: app._alive("_banner_btn")), "no update banner")
+
+    def said():
+        return app._banner_label.cget("text")
+
+    # the reason why there is no update
+    for code, key in (("no-permission", "upd_no_right"), ("download-failed", "upd_no_load"), ("no-checksum", "upd_no_sum"),
+                      ("checksum-mismatch", "upd_mismatch")):
+        def fail(*a, code=code):
+            raise RuntimeError(code)
+        core.do_update = fail
+        app._banner_update()
+        expect(until(app, lambda: not app._update_running) and t(key) in said(), f"{code}: {said()}")
+    expect(opened == ["page"] * 4, "the release page")
+
+    # progress, and CANCEL on the button that was pressed
+    def slow(url, sha, progress, cancel):
+        progress(0.42)
+        cancel.wait(10)
+        raise core.Cancelled
+    core.do_update = slow
+    app._banner_update()
+    expect(until(app, lambda: "42 %" in said()), f"no progress: {said()}")
+    expect(t("cancel").upper() in app._banner_btn.cget("text"), "no CANCEL")
+    app._banner_btn.invoke()
+    expect(until(app, lambda: not app._update_running) and t("cancelled") in said(), f"not cancelled: {said()}")
+
+    # an armed kill switch: asked before the download, and "no" means no
+    asked.clear()
+    app.guards.switch.state = "armed"
+    core.do_update = lambda *a: Path("new.exe")
+    app._banner_update()
+    pump(app, 0.2)
+    expect(asked == [t("ks_close_armed")] and not app._update_running, f"not asked: {asked}")
+
+    # a job runs: closing asks, "no" keeps the app and the job
+    app.guards.switch.state = "off"
+    app.show(next(i for i, p in enumerate(app.PAGES) if p.key == "dupes"))
+    until(app, lambda: app._live is app.pages.get(app.current))
+    page, cancel, asked[:] = app.pages[app.current], threading.Event(), []
+    page.bg(lambda c: c.wait(30), lambda _: None, busy=page.btn, cancel=cancel, text="JOB")
+    app.close()
+    expect(len(asked) == 1 and "JOB" in asked[0] and app.winfo_exists() and not cancel.is_set(), f"closing: {asked}")
+    app.show_settings()
+    until(app, lambda: "settings" in app._views)
+    app._views["settings"]._stage("scale", 100 if app._views["settings"].pending["scale"] != 100 else 110)
+    app._views["settings"].apply()
+    expect(len(asked) == 2 and not cancel.is_set() and app._views["settings"].dirty(), "applying settings didn't ask")
+
+    # a path on a drive that is asleep doesn't freeze the window
+    page, seen, start = app.pages[app.PAGES.index(type(page))], [], time.monotonic()
+    page.quick(lambda: time.sleep(1) or 7, seen.append)
+    expect(time.monotonic() - start < 0.5 and not seen, "the window was frozen")
+    expect(until(app, lambda: seen == [7]), "the answer got lost")
+
+    # damaged notes are mentioned, and still there
+    app.show(next(i for i, p in enumerate(app.PAGES) if p.key == "notes"))
+    until(app, lambda: app._live is app.pages.get(app.current))
+    expect(any(".broken-" in f.name for f in storage.DATA_DIR.iterdir()), "the damaged notes are gone")
+    expect(not storage.problems, "nobody was told about the damaged notes")
+    expect(app._toasts, "no message")
+
+    # the update goes through: the job is stopped, the new exe is installed, the app is gone
+    answers[:] = ["yes", "yes"]
+    app._banner_update()
+    try:
+        gone = until(app, lambda: installed and not app.winfo_exists())
+    except tkinter.TclError:
+        gone = True                        # as it should be: the window doesn't answer any more
+    expect(gone, "the app is still open")
+    expect(installed == [Path("new.exe")] and cancel.is_set(), f"not installed: {installed}")
+
+
 def example():
     """The example in l53s_ui/README.md has to work without the texts of the Multitool."""
     import re
@@ -159,7 +252,7 @@ def terminal():
 
 if __name__ == "__main__":
     try:
-        {"multitool": multitool, "example": example, "terminal": terminal}[sys.argv[1]]()
+        {"multitool": multitool, "example": example, "terminal": terminal, "flows": flows}[sys.argv[1]]()
     except Exception:
         problems.append(traceback.format_exc())
     print("\n".join(problems) or "ALL FINE")

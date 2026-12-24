@@ -781,7 +781,10 @@ class UiJobs:
                 job[0](*job[1])
             except Exception:
                 self._report_exception()
-            if not self.winfo_exists():
+            try:
+                if not self.winfo_exists():
+                    return
+            except tk.TclError:            # that was the end of the whole app
                 return
         waiting = not self._ui_calls.empty()
         if self._ui_timer is None and (self._ui_open > 0 or waiting):

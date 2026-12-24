@@ -17,7 +17,7 @@ python -m unittest discover -s tests
 python -m pyflakes *.py l53s_ui/*.py tests/*.py tools/*.py
 ```
 
-All tests must pass. pyflakes may only report the intentional `strings` imports (they register the texts).
+All tests must pass. With customtkinter and a screen they also open every page once (on Linux: `xvfb-run -a python -m unittest discover -s tests`). pyflakes may only report the intentional `strings` imports (they register the texts).
 
 Changed something about scrolling, lists or page switches? Then also run this on Windows, without touching mouse and keyboard until it is done:
 

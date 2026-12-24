@@ -167,7 +167,7 @@ Get-FileHash .\Multitool.exe -Algorithm SHA256
 
 ### Build it yourself
 
-> **Only requirement:** [Python 3.9+](https://www.python.org/downloads/). Tick **"Add python.exe to PATH"** during setup.
+> **Only requirement:** [Python 3.11 or newer](https://www.python.org/downloads/). Tick **"Add python.exe to PATH"** during setup.
 
 ```
 [1]  On the latest release, download "Source code (zip)" under Assets and extract it
@@ -185,12 +185,17 @@ After that just double-click `Multitool.exe`, or right-click it → **Pin to Sta
 <summary><b>Run from source without building</b></summary>
 
 ```bat
-python -m pip install --user customtkinter yt-dlp
+python -m pip install --user -r requirements.txt
 pythonw main.py
 ```
 
 For the Media module you also need `ffmpeg` on your PATH (or next to the script). The built `.exe` bundles it for you.
+YouTube also needs a JavaScript runtime, see below.
 </details>
+
+### 🎬 YouTube and JavaScript
+
+YouTube only gives out all formats to somebody who can run its scripts. yt-dlp needs a JavaScript runtime for that, best [Deno](https://deno.com) (`winget install DenoLand.Deno`); Node.js 22+, Bun and QuickJS work too. The **Download** page tells you if none is found. For the login use **Firefox**: Chrome, Edge, Brave and Opera don't let other programs read their cookies on Windows.
 
 ---
 
@@ -198,15 +203,15 @@ For the Media module you also need `ffmpeg` on your PATH (or next to the script)
 
 Behaviour is saved the moment you change it; only look and language need **Apply**.
 
-| Card | What you can set |
+| Section | What you can set |
 |---|---|
-| **Appearance** | 13 color schemes with a live preview, light mode, font, size (85–120 %), density (comfortable / compact) |
-| **Motion** | animation speed: fast, normal, relaxed or off (follows Windows until you choose) |
-| **Language** | English, Deutsch, Español, Français |
-| **Start and window** | page to open at start, boot animation, remember window size and position, start with Windows |
-| **Terminal** | CMD or PowerShell, remember the last 200 commands (stored unencrypted — turn it off if you type passwords), keep output between runs |
+| **Appearance** | 13 color schemes with a live preview, light mode, font, size (85–120 %), density (comfortable / compact), animation speed (follows Windows until you choose), language (English, Deutsch, Español, Français) |
+| **Start** | page to open at start, boot animation, remember window size and position, start with Windows |
+| **Terminal** | CMD or PowerShell, remember the last 200 commands (off by default, because they are stored unencrypted), keep output between runs |
 | **Behaviour** | which actions ask first, taskbar flash or sound when a long job is done, tooltips, prepare pages in the background, clock |
 | **Updates** | check at start, check now |
+| **Shortcuts** | the list of keys below |
+| **Danger zone** | uninstall |
 
 ## ▌ Keyboard shortcuts
 
@@ -220,6 +225,7 @@ Behaviour is saved the moment you change it; only look and language need **Apply
 | `Enter` | run the page's action from an input field |
 | `Ctrl+Enter` | apply the settings, check proxies, save a terminal shortcut |
 | `Ctrl+L` | clear the terminal |
+| `Ctrl+C` | terminal: stop the running program (with a selection: copy) |
 
 ---
 
@@ -228,19 +234,19 @@ Behaviour is saved the moment you change it; only look and language need **Apply
 | | |
 |---|---|
 | 🔒 **Local only** | No account, no telemetry, no ads, no background services. The only automatic network call is a quick **update check** a moment after start — turn it off with "Check for updates on start" in Settings. Actually **installing** an update only ever happens when you press the button |
-| 🌐 **When it goes online** | The app goes online for: the startup **update check** (on by default, switchable in Settings), and when you press a button — **Network** (`api.ipify.org`, `speed.cloudflare.com`, fallbacks `proof.ovh.net` / `speedtest.tele2.net`), **IP lookup** (`ip-api.com`), **Proxy checker** (tests the proxies you paste), **Media download** (yt-dlp fetches the link you paste) **Driver check** (downloads Microsoft's block list from `aka.ms`) and **Update** (downloads the verified new version after you confirm) |
+| 🌐 **When it goes online** | The app goes online for: the startup **update check** (on by default, switchable in Settings), and when you press a button — **Network** (`api.ipify.org`, `speed.cloudflare.com`, fallbacks `proof.ovh.net` / `speedtest.tele2.net`), **IP lookup** (`ip-api.com`, over plain HTTP: its free service has no HTTPS, so your network can see which address you look up), **Proxy checker** (tests the proxies you paste), **Media download** (yt-dlp fetches the link you paste), **Driver check** (downloads Microsoft's block list from `aka.ms`) and **Update** (downloads the verified new version after you confirm) |
 | 🛡️ **Link scanner stays quiet** | By default it only analyses the URL and **never opens the link**, so a targeted phishing link can't confirm you looked. Following redirects (which does open the link) is opt-in and clearly warned |
 | 🏦 **No false "all clear"** | Hundreds of regional Sparkasse banks have names like `sparkasse-<town>.de`, and anyone can register one. Only a short list of verified addresses counts as clean; every other one is marked "can't be verified", and names with words like *online*, *tan* or *service* are flagged as a possible imitation |
 | ✅ **Verified updates** | The one-click update downloads the new `.exe` and checks its **SHA256** against the checksum published with the release. No match, no checksum → it won't install and sends you to the release page instead |
 | 🖥️ **Terminal is yours** | The in-app terminal runs only the commands **you** type; Administrator mode is off until you turn it on and confirm the Windows prompt |
-| 🔌 **Kill switch, honestly** | It reacts within about a second, not before the first packet, and only works while the Multitool is open. The block is one outbound firewall rule named `l53s Multitool Kill Switch`; it stays until you press **Allow internet**, also after a restart. Uninstalling removes it |
+| 🔌 **Kill switch, honestly** | It reacts within about a second, not before the first packet, and only works while the Multitool is open. If Windows doesn't say for five seconds whether the VPN is up, it blocks too. The block is one outbound firewall rule named `l53s Multitool Kill Switch`; it stays until you press **Allow internet**, also after a restart. Uninstalling removes it |
 | 👀 **Watchers are opt-in** | The camera/microphone alert, the Wi-Fi watch and the right-click entry are off until you turn them on. They only run while the Multitool is open |
 | ✋ **Asks first** | `build_exe.bat` shows exactly what it installs and downloads and waits for **Y**. Files are only moved or deleted after a confirmation |
 | ♻️ **Recycle Bin** | Duplicates go to the Recycle Bin, and you can't select every copy of a file. USB sticks and network drives often have no Recycle Bin — there Windows warns you before anything is deleted for good, and saying no simply cancels |
 | 🧹 **Careful cleanup** | "Empty folders" never looks into Git repositories, dot-folders, hidden/system folders or folders that are links to another place, so it can't break a project |
-| 💾 **Backup** | Export your notes and settings to a `.zip` and restore them in a new version. Restore only reads the tool's own data files — manipulated archive paths are ignored |
+| 💾 **Backup** | Export your notes and settings to a `.zip` and restore them in a new version. The backup is checked completely before anything is replaced, only the tool's own files are read, and what was there before is kept in `multitool_before_restore.zip` |
 | ⚙️ **Optional autostart** | Off by default. Turn it on in Settings to launch with Windows; turn it back off any time |
-| 📁 **Your data** | Everything lives in `%APPDATA%\l53s\`. Look and language (`settings.json`, `language.txt`) are shared by all l53s tools; what belongs to the Multitool has its own files: `multitool_notes.json` and `multitool_settings.json` (favorites, terminal shortcuts and history, recent folders, window position and all behaviour settings). Settings from older versions are moved over automatically. A backup zips the whole folder and an update keeps it untouched, so everything carries over. **Reset** in Settings restores only the appearance |
+| 📁 **Your data** | Everything lives in `%APPDATA%\l53s\`. Look and language (`settings.json`, `language.txt`) are shared by all l53s tools; what belongs to the Multitool has its own files: `multitool_notes.json` and `multitool_settings.json` (favorites, terminal shortcuts and history, recent folders, window position and all behaviour settings). Settings from older versions are moved over automatically. A backup zips these four files and an update keeps them untouched, so everything carries over. **Reset** in Settings restores only the appearance |
 | 🗑️ **Uninstall** | Removes the autostart entry, the Multitool's own data files and the program files it put there itself (`Multitool.exe`, its checksum, the help text). It lists exactly those files first. The folder is only removed if it is **empty** afterwards, so other files next to the exe are safe. Your source code, backups and the look shared with other l53s tools are never touched |
 
 ---
@@ -271,6 +277,7 @@ core.py            the actual work: files, network, system, backup, updates
 media.py           media download (yt-dlp) and conversion (ffmpeg)
 strings.py         all texts in 4 languages
 l53s_ui/           the l53s design kit, reusable for other tools
+requirements.txt   the packages; requirements-release.txt has the exact versions of a release
 assets/            files copied next to the exe
 tests/             unit tests for the core logic (python -m unittest discover -s tests)
 tools/             ui_check: compares the screen while scrolling with a full repaint (Windows)

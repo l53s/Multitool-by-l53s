@@ -4,22 +4,24 @@ A short checklist so every release is safe to auto-update into.
 
 ## Before you publish
 
-1. **Bump the version** in `main.py` (`VERSION = "1.4"`), add the changelog entry
-   in `strings.py` (`cl_vXX`) and wire it into the bell list in
-   `l53s_ui/shell.py`.
-2. **Run the tests:** `python -m unittest discover -s tests` — all green.
-3. **Build:** `build_exe.bat`. At the end it prints the **SHA256** of
+1. **Bump the version** in `main.py` (`VERSION = "1.5"`), add the changelog entry
+   in `strings.py` (`cl_vXX`) and wire it into the bell list, `CHANGELOG` in `main.py`.
+2. **Run the tests:** `python -m unittest discover -s tests` — all green. They also open
+   every page once.
+3. **Check the versions** in `requirements-release.txt`. The release is built with exactly
+   these, and yt-dlp should be the newest one.
+4. **Build:** `build_exe.bat`. At the end it prints the **SHA256** of
    `dist\Multitool.exe` and writes `dist\Multitool.exe.sha256`.
 
 ## Publishing the GitHub release
 
 **Automatic (recommended):** add `.github/release-notes/<tag>.md` (with `{SHA256}` where the hash
-belongs), push, then *Actions → release → Run workflow* and enter the tag. GitHub builds the exe with
-`build_exe.bat`, runs the tests, starts the exe once and publishes the release with its checksum as **Latest**.
+belongs), push, then *Actions → release → Run workflow* and enter the tag. GitHub runs the tests, builds the exe with
+`build_exe.bat`, starts the exe once and publishes the release with its checksum as **Latest**.
 
 **By hand:**
 
-1. Create the release for the new tag (e.g. `v1.4`).
+1. Create the release for the new tag (e.g. `v1.5`).
 2. If you ship the prebuilt `.exe` as an asset, you **must** also publish its
    checksum, or the one-click updater will refuse to install it:
    - attach `Multitool.exe.sha256` (or a `SHA256SUMS` file), **or**
@@ -27,8 +29,9 @@ belongs), push, then *Actions → release → Run workflow* and enter the tag. G
      ```
      SHA256  Multitool.exe  <64-hex-hash>
      ```
-   The updater looks for a `*.sha256` / `SHA256SUMS` / `checksums.txt` asset
-   first, then scans the release notes for the hash next to `Multitool.exe`.
+   The updater looks for a `Multitool.exe.sha256` / `SHA256SUMS` / `checksums.txt` asset
+   first, then scans the release notes for the hash next to `Multitool.exe`. The exe itself
+   has to be called `Multitool.exe`.
 3. Mark it **Latest**.
 
 ## Why the checksum matters

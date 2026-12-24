@@ -60,7 +60,10 @@ MyTool().mainloop()
 | `CanvasList` | long lists on one surface: `row_height()`, `draw_row()`, `row_selectable()`, `row_key()`; only the visible rows exist |
 | `CardCanvas`, `TextView` | cards with facts and bars, and long texts with headings to open and close |
 | `paint_now(widget)` | paints everything in the widget before it returns |
-| `BrandApp.WEBSITE` | project URL, adds a "check for updates" button that opens `<url>/releases/latest` |
+| `file_row(parent)`, `with_folder(var, then)`, `quick(work, then)` | an input for a file; the folder of a `folder_row()`, checked without freezing the window; anything else that is nearly always done at once |
+| `BrandApp.check_update()`, `do_update_flow(progress, cancel)`, `finish_update(install)` | define them to get the "Updates" section and the banner; `uninstall_app()` adds the "Danger zone" |
+| `BrandApp.CHANGELOG` | `[("v1.0", text key), …]`, the newest first; adds the bell |
+| `BrandApp.leaving_ends()` | what would stop if the app ended now; the user is asked before closing |
 | `BrandApp.status_items()` | override to show live values in the status bar |
 
 ## Design rules

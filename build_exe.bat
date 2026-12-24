@@ -16,29 +16,38 @@ rem  'where python' also matches the Microsoft-Store stub (WindowsApps\python.ex
 rem  which isn't a real interpreter. Confirm Python actually runs.
 python -c "import sys" >nul 2>nul
 if errorlevel 1 goto nopython
+rem  yt-dlp needs 3.11. On an older Python pip would quietly install an old yt-dlp.
+python -c "import sys; sys.exit(sys.version_info < (3, 11))"
+if errorlevel 1 goto oldpython
+rem  A virtual environment has no place for --user packages.
+set "PIPUSER=--user "
+python -c "import sys; sys.exit(sys.prefix != sys.base_prefix)"
+if errorlevel 1 set "PIPUSER="
 
 set "DOUPD="
 if /i "%~1"=="update" set "DOUPD=1"
 
+rem  The packages and their versions are listed in requirements.txt.
 set "MISSING="
 set "S_CTK=installed"
 set "S_PYI=installed"
 set "S_YTD=installed"
 
-python -c "import customtkinter" >nul 2>nul
+python -c "from importlib.metadata import version as v; a = tuple(int(x) for x in v('customtkinter').split('.')[:3]); raise SystemExit(not (5, 2, 2) <= a < (7,))" >nul 2>nul
 if not errorlevel 1 goto chk_pyi
-set "MISSING=%MISSING% customtkinter"
-set "S_CTK=MISSING - will be installed"
+set "MISSING=1"
+set "S_CTK=MISSING or another version - will be installed"
 :chk_pyi
 python -c "import PyInstaller" >nul 2>nul
 if not errorlevel 1 goto chk_ytd
-set "MISSING=%MISSING% pyinstaller"
+set "MISSING=1"
 set "S_PYI=MISSING - will be installed"
 :chk_ytd
-python -c "import yt_dlp" >nul 2>nul
+rem  yt_dlp_ejs: the scripts yt-dlp needs for YouTube
+python -c "import yt_dlp, yt_dlp_ejs" >nul 2>nul
 if not errorlevel 1 goto chk_ffm
-set "MISSING=%MISSING% yt-dlp"
-set "S_YTD=MISSING - will be installed"
+set "MISSING=1"
+set "S_YTD=MISSING or incomplete - will be installed"
 :chk_ffm
 if defined DOUPD set "S_YTD=installed - will be UPDATED to newest now"
 set "FFCACHE=%LOCALAPPDATA%\l53s\ffmpeg"
@@ -68,7 +77,7 @@ echo.
 echo     customtkinter : draws the window and buttons
 echo                     status: %S_CTK%
 echo.
-echo     yt-dlp        : downloads media for the Media module
+echo     yt-dlp        : downloads media for the Media module (with yt-dlp-ejs for YouTube)
 echo                     status: %S_YTD%
 echo                     Tip: run  build_exe.bat update  now and then to get
 echo                     the newest yt-dlp and ffmpeg (YouTube changes often).
@@ -82,8 +91,8 @@ echo                     Built INTO Multitool.exe - no separate install.
 echo.
 echo   For a QUICK test without building, just run:  pythonw main.py
 echo.
-if defined MISSING echo   Will run:  python -m pip install --user%MISSING%
-if defined DOUPD echo   Will run:  python -m pip install --user --upgrade yt-dlp
+if defined MISSING echo   Will run:  python -m pip install %PIPUSER%-r requirements.txt
+if defined DOUPD echo   Will run:  python -m pip install %PIPUSER%--upgrade "yt-dlp[default]"
 echo.
 
 :ask
@@ -92,15 +101,15 @@ if errorlevel 2 goto cancel
 
 if not defined MISSING goto ytdlp
 echo.
-echo  [*] Installing missing packages:%MISSING%
-python -m pip install --user --disable-pip-version-check%MISSING%
+echo  [*] Installing missing packages ...
+python -m pip install %PIPUSER%--disable-pip-version-check -r requirements.txt
 if errorlevel 1 goto failed
 
 :ytdlp
 if not defined DOUPD goto ffmpeg
 echo.
 echo  [*] Updating yt-dlp to the newest version ...
-python -m pip install --user --disable-pip-version-check --upgrade yt-dlp
+python -m pip install %PIPUSER%--disable-pip-version-check --upgrade "yt-dlp[default]"
 if errorlevel 1 echo  [!] yt-dlp update failed - no internet? Continuing with what is installed.
 
 rem  FFSTATE is repeated in the final text, so an unverified or missing ffmpeg is noticed.
@@ -134,8 +143,8 @@ set "FFVERIFIED="
 curl -L --fail -o "%FFZIP%" "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/%FFNAME%"
 if errorlevel 1 goto ffnodownload
 
-rem  Verify against BtbN's published checksum. Only a real MISMATCH rejects the download;
-rem  if no checksum can be fetched it is used, but clearly marked as UNVERIFIED.
+rem  Verify against BtbN's published checksum. A MISMATCH always rejects the download. If no
+rem  checksum can be fetched, it is only used after a clear yes, and marked as UNVERIFIED.
 curl -L --fail -s -o "%FFSUMS%" "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/checksums.sha256"
 if errorlevel 1 goto ffunverified
 set "FFEXPECT="
@@ -151,7 +160,11 @@ set "FFVERIFIED=1"
 goto ffextract
 
 :ffunverified
-echo  [!] ffmpeg is UNVERIFIED: no published checksum could be checked.
+echo  [!] ffmpeg is UNVERIFIED: no published checksum could be checked, so nobody knows
+echo      whether this is the real file. It would become part of Multitool.exe.
+choice /c YN /n /d N /t 60 /m "      Use it anyway? [Y]es / [N]o (No after 60 seconds): "
+if not errorlevel 1 goto ffrefused
+if errorlevel 2 goto ffrefused
 
 :ffextract
 rmdir /s /q "%FFDIR%" 2>nul
@@ -187,6 +200,9 @@ goto build
 
 :ffnodownload
 echo  [!] Could not download ffmpeg - no internet or blocked.
+goto fffallback
+:ffrefused
+echo  [*] The unverified ffmpeg is not used.
 goto fffallback
 :ffmismatch
 echo  [!] ffmpeg checksum MISMATCH - this download is not used.
@@ -226,7 +242,7 @@ echo  [*] Building ... (PyInstaller reuses its cache, so this is faster than bef
 echo.
 python -m PyInstaller --noconfirm --onefile --windowed --name Multitool --icon icon.ico ^
   --add-data "icon.ico;." --add-data "l53s_ui\blank.ico;l53s_ui" ^
-  --collect-data customtkinter --collect-all yt_dlp %FFARG% main.py
+  --collect-data customtkinter --collect-all yt_dlp --collect-all yt_dlp_ejs %FFARG% main.py
 if errorlevel 1 goto failed
 copy /y "assets\Pin to Start for quick access.txt" "dist\" >nul
 rem  marker so Uninstall knows this folder was made for the Multitool: it deletes its own
@@ -253,6 +269,16 @@ exit /b 0
 echo.
 echo  [-] Python was not found. Install it from https://www.python.org/downloads/
 echo      and tick "Add python.exe to PATH". Nothing was changed.
+echo.
+pause
+exit /b 1
+
+:oldpython
+echo.
+echo  [-] This Python is too old. The Multitool needs Python 3.11 or newer:
+python --version
+echo      Get it from https://www.python.org/downloads/ and tick "Add python.exe to PATH".
+echo      Nothing was changed.
 echo.
 pause
 exit /b 1

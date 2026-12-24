@@ -374,7 +374,7 @@ class A10Batches(DataCase):
         self.assertEqual([p.name for p, _ in core.old_temp_files("all")], ["y.tmp"])
 
     def test_update_batch(self):
-        lines = core._update_batch(Path("/a & b/100%/Multitool.exe"), Path("/a & b/100%/Multitool_new.exe"))
+        lines = [x.replace("\\", "/") for x in core._update_batch(Path("/a & b/100%/Multitool.exe"), Path("/a & b/100%/Multitool_new.exe"))]
         self.assertIn('move /y "/a & b/100%%/Multitool_new.exe" "/a & b/100%%/Multitool.exe" >nul 2>&1', lines)
         self.assertEqual(lines[-1], 'start "" /d "/a & b/100%%" "/a & b/100%%/Multitool.exe" --restarted')
 

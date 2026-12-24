@@ -1,3 +1,5 @@
-customtkinter>=5.2
-yt-dlp>=2024.0
+# What the Multitool needs, for build_exe.bat, the tests and the release alike.
+# The release is built with the exact versions in requirements-release.txt.
+customtkinter>=5.2.2,<7
+yt-dlp[default]>=2025.11.12
 pyinstaller>=6.0
