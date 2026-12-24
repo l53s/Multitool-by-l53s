@@ -1434,27 +1434,30 @@ class LinkScanPage(Page):
 class _Tab:
     """One terminal: its screen and the shell behind it."""
 
-    def __init__(self, number, shell, term):
-        self.number, self.shell, self.term = number, shell, term
-        self.session, self.sid, self.news = None, 0, False
+    def __init__(self, number, shell):
+        self.number, self.shell, self.news = number, shell, False
+        self.term = self.session = None
 
 
 class TerminalPage(Page):
     key = "terminal"
     category = "system"
     MAX_TABS = 8
+    _UI_MS = 20             # typing has to feel immediate
 
     # everything on this page is about the tab in front
     @property
     def term(self):
         return self.tab.term
 
+    initial_focus = term
+
     @property
     def session(self):
         return self.tab.session
 
     def build(self):
-        self._tabs, self._session_id = [], 0
+        self._tabs, self._started = [], False
         self._hist = list(self.settings["term_history_items"]) if self.settings["term_history"] else []
         self._hix = len(self._hist)
         top = self.panel()
@@ -1491,10 +1494,10 @@ class TerminalPage(Page):
         self.cmd.bind("<Return>", lambda e: self._send())
         self.cmd.bind("<Up>", self._hist_up)
         self.cmd.bind("<Down>", self._hist_down)
-        self.initial_focus = self.cmd
         self._bar = widgets.TabBar(self, self._select, self._close_tab, self._add_tab)
         self._bar.pack(fill="x", pady=(0, tokens.SPACE_XS))
         self._bind_keys(self.cmd)
+        self.cmd.bind("<Control-c>", self._stop_key)
         self.tab = self._new_tab(self._shell())
         self.term.pack(fill="both", expand=True)
         self.term.hint(t("e_terminal"))
@@ -1505,18 +1508,17 @@ class TerminalPage(Page):
 
     # ── tabs ──
     def _bind_keys(self, w):
-        for keys, action in (("lL", self.clear), ("tT", self._add_tab), ("wW", lambda: self._close_tab(self.tab)),
+        for keys, action in (("lL", self._clear_key), ("tT", self._add_tab), ("wW", lambda: self._close_tab(self.tab)),
                              (("Prior",), lambda: self._step(-1)), (("Next",), lambda: self._step(1))):
             for key in keys:
                 w.bind(f"<Control-{key}>", lambda e, action=action: (action(), "break")[1])
-        w.bind("<Control-c>", self._stop_key)
 
     def _new_tab(self, shell):
-        term = widgets.Terminal(self)
-        term.enable_input(self._submit_from_terminal)
-        self._bind_keys(term)
         used = {tab.number for tab in self._tabs}
-        tab = _Tab(next(n for n in range(1, 99) if n not in used), shell, term)
+        tab = _Tab(next(n for n in range(1, 99) if n not in used), shell)
+        tab.term = widgets.Console(self, lambda text, pasted: self._typed(tab, text, pasted),
+                                   lambda cols, rows: self._sized(tab, cols, rows))
+        self._bind_keys(tab.term)
         self._tabs.append(tab)
         return tab
 
@@ -1535,13 +1537,13 @@ class TerminalPage(Page):
     def _select(self, tab):
         if tab is self.tab:
             return
-        typing_there = self.focus_get() is self.term._textbox
+        in_field = self.focus_get() is self.cmd._entry
         self.term.pack_forget()
         self.tab, tab.news = tab, False
         tab.term.pack(fill="both", expand=True)
         self.shell_sel.set(t("trm_ps" if tab.shell == "powershell" else "trm_cmd"))
         self._show_tabs()
-        (tab.term if typing_there else self.cmd).focus_set()
+        (self.cmd if in_field else tab.term).focus_set()
         if self._ui_timer is not None:
             self.ui_wake()
 
@@ -1561,15 +1563,18 @@ class TerminalPage(Page):
             if tab is self.tab:            # like in a browser: the next one, or the one before
                 self._select(self._tabs[at + 1 if at + 1 < len(self._tabs) else at - 1])
             self._tabs.remove(tab)
+            for pid, name in set(running) & set(tab.session.running() if names else ()):
+                core.end_process(pid)      # also those with a window of their own: the user has agreed
             self._close_session(tab)
             tab.term.destroy()
             self._show_tabs()
         if len(self._tabs) > 1:
-            self.quick(tab.session.running if tab.session else list, close)
+            self.quick(tab.session.running if tab.session and tab.session.alive else list, close)
 
     def on_shown(self):
         self._ui_idle_ms = 250
-        if self._session_id == 0:
+        if not self._started:
+            self._started = True
             self._restart()                # the shell starts when the page is opened for the first time
         elif self._ui_timer is not None:
             self.ui_wake()
@@ -1600,94 +1605,92 @@ class TerminalPage(Page):
         """Start the shell of the tab in front (again)."""
         tab = self.tab
         self._close_session(tab)
-        self.term.clear()
-        shell = tab.shell = self._shell()
+        tab.term.reset()
+        tab.shell = self._shell()
         self._show_tabs()
-        adm = "  (Administrator)" if core.is_admin() else ""
-        self.term.write(f"[ {shell}{adm} ]\n", "dim")
-        # each session gets a number: whatever an old one still prints is ignored
-        self._session_id += 1
-        sid = tab.sid = self._session_id
+        size = next(filter(None, (other.term.fitting() for other in (tab, *self._tabs))), None)
+        if size:
+            self._start(tab, size)         # otherwise the page is just opening, see _sized()
+
+    def _sized(self, tab, cols, rows):
+        if tab.session is not None:
+            tab.session.resize(cols, rows)
+        elif self._started and tab is self.tab:
+            self._start(tab, (cols, rows))
+
+    def _start(self, tab, size):
         try:
-            tab.session = core.ShellSession(
-                shell, on_output=lambda text: self.post(self._on_output, tab, sid, text),
-                on_exit=lambda: self.post(self.ui_end))
+            tab.session = core.ShellSession(tab.shell, *size, on_output=lambda session: self.post(self._show_screen, tab, session),
+                                            on_exit=lambda session: self.post(self._ended, tab, session))
         except Exception as e:
-            return self.term.error(e)
+            return tab.term.error(e)
         self.ui_begin()                    # listen until on_exit
 
-    def _on_output(self, tab, sid, text):
-        if sid != tab.sid or tab.session is None:
-            return
-        if text:
-            tab.term.write_ansi(text)
-            if tab is not self.tab and not tab.news and text.strip():
-                tab.news = True            # a dot, until the user looks at it
-                self._show_tabs()
-        # a prompt may be held back because an echo is expected behind it; if nothing
-        # follows, the line went to a program and the prompt is shown after all
-        if waiting := tab.session.held_back():
-            self.later(150, self._release, tab, sid, waiting)
+    def _show_screen(self, tab, session):
+        if session is not tab.session:
+            return                         # what an old one still prints
+        screen = session.take()
+        tab.term.show(screen)
+        if screen.news and tab is not self.tab and not tab.news:
+            tab.news = True                # a dot, until the user looks at it
+            self._show_tabs()
 
-    @staticmethod
-    def _release(tab, sid, waiting):
-        if sid == tab.sid and tab.session and tab.session.held_back() == waiting:
-            tab.term.write_ansi(tab.session.release_held())
+    def _ended(self, tab, session):
+        """The user has typed `exit`, or the shell was ended from outside."""
+        self.ui_end()
+        if session is tab.session:
+            session.show(f"\x1b[m\r\n\r\n[ {t('trm_ended')} ]\x1b[?25l")
+            self._show_screen(tab, session)
+
+    def _typed(self, tab, text, pasted):
+        """Keys pressed in the console go to the shell just as they are."""
+        if tab.session is None or not tab.session.alive:
+            if "\r" in text:
+                self._restart()
+            return
+        (tab.session.paste if pasted else tab.session.write)(text)
+        self.ui_wake()
 
     def _stop(self):
         """End the program that runs in the shell. The session stays, with its folder and variables."""
-        if self.session is None:
-            return
-        session = self.session
+        if self.session is not None and self.session.alive:
+            self.quick(self.session.stop, lambda n: self.ui_wake())
 
-        def done(n):
-            if not n:                      # nothing the shell has started: a loop of its own, or just idle
-                self.toast(t("trm_no_stop"), "info", 4000)
-            self.ui_wake()
-        self.quick(session.stop, done)
-
-    def _stop_key(self, event):
-        """Ctrl+C copies a selection, as everywhere; without one it stops, as in every console."""
-        w = event.widget
-        chosen = w.tag_ranges("sel") if isinstance(w, tk.Text) else w.selection_present()
-        if chosen:
+    def _stop_key(self, _):
+        """Ctrl+C in the field copies a selection, as everywhere; without one it goes to the console."""
+        if self.cmd._entry.selection_present():
             return None
-        self._stop()
+        self._typed(self.tab, "\x03", False)
         return "break"
 
     def clear(self):
-        """Empty the screen but keep the prompt."""
-        line = self.term.line_before()
-        self.term.clear()
-        if core.is_cmd_prompt(line):
-            self.term.write(line)
+        if self.session is not None and self.session.alive:
+            self.quick(self.session.clear, lambda _: self.ui_wake())
 
-    def _at_prompt(self):
-        """True if cmd's prompt stands right in front of the input, i.e. no program is running
-        that would read the line."""
-        return core.is_cmd_prompt(self.term.line_before())
+    def _clear_key(self):
+        """Ctrl+L: programs have a use of their own for it."""
+        session = self.session
 
-    def _run_command(self, command, echo=True):
-        """One rule for every command, typed here or there, one line or a block: all of its
-        lines are shown at once by this page, and ShellSession leaves out what cmd repeats."""
-        if not self.session or not self.session.alive:
+        def then(running):
+            if running:
+                session.write("\x0c")
+            else:
+                self.clear()
+        if session is not None and session.alive:
+            self.quick(session.running, then)
+
+    def _run_command(self, commands):
+        if self.session is None or not self.session.alive:
             self._restart()
-        self._remember(command)
-        at_prompt = self._at_prompt() if echo else core.is_cmd_prompt(self.term.submitted_after)
-        if echo:
-            self.term.write(command + "\n", "hl")
         self.term.jump_to_end()
         if self.session:
-            self.session.send(command, shown=True, at_prompt=at_prompt)
+            self.session.run(commands)
             self.ui_wake()
 
     def _send(self):
-        self._run_command(self.cmd.get(), echo=True)
+        self._remember(self.cmd.get())
+        self._run_command(self.cmd.get())
         self.cmd.delete(0, "end")
-
-    def _submit_from_terminal(self, text):
-        # text is already visible in the terminal (typed/pasted there), so don't echo
-        self._run_command(text, echo=False)
 
     # ── history ──
     def _remember(self, command):
@@ -1735,20 +1738,8 @@ class TerminalPage(Page):
         self._root().save_now()
 
     def _run_shortcut(self, i):
-        sc = self._shortcuts[i]
-        if not self.session or not self.session.alive:
-            self._restart()
-        at_prompt = self._at_prompt()
-        self.term.write(f"\n[ {sc['name']} ]\n", "ok")
-        for n, cmd in enumerate(sc["commands"], 1):
-            self.term.write(f"{n}. {cmd}\n", "dim")
-        if self.session:
-            # The list above is an overview, not input, so here cmd shows each command itself
-            # right where its output begins. An empty line first gives it a fresh prompt.
-            if at_prompt:
-                self.session.send("", shown=True)
-            self.session.send("\n".join(sc["commands"]))
-            self.ui_wake()
+        self._run_command("\n".join(self._shortcuts[i]["commands"]))
+        self.term.focus_set()
 
     def _delete_shortcut(self, i):
         if self.confirm(t("sk_del_q", self._shortcuts[i]["name"]), danger=True):

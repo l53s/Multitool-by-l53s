@@ -26,7 +26,8 @@ The same texts as in the app (🔔 next to the title).
 - Pages change with a soft fade once they are complete
 - Settings in sections instead of one long page
 - Terminal with several tabs: + opens one, × closes it
-- Terminal: STOP button and Ctrl+C, live progress, correct colors
+- Terminal is a real console now: programs with a live display, questions, Tab and the arrow keys work as in CMD and PowerShell
+- Terminal: STOP button and Ctrl+C, right-click pastes
 - Updates show their progress, can be cancelled and say why they failed
 - Asks before closing while something is still running
 - Download: asks before loading a whole playlist and says if YouTube needs a JavaScript runtime

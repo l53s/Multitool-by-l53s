@@ -9,6 +9,8 @@ import ctypes
 import http.server
 import json
 import os
+import queue
+import random
 import re
 import socket
 import subprocess
@@ -20,7 +22,6 @@ import types
 import unittest
 import urllib.error
 import zipfile
-from collections import deque
 from pathlib import Path
 from unittest import mock
 
@@ -510,94 +511,212 @@ class Drives(unittest.TestCase):
         self.assertNotIn(core.DRIVE_REMOTE, seen[1])
 
 
-class ShellPrompt(unittest.TestCase):
-    P = "C:\\Users\\R&D>"
-
-    def test_nothing_is_sent_after_a_command(self):
-        # an extra line would be read by the program the command starts (python -i, set /p)
-        for shell in ("cmd", "powershell"):
-            s = core.ShellSession.__new__(core.ShellSession)
-            s._echo, out = core._CmdEchoFilter() if shell == "cmd" else None, []
-            s.send_raw = out.append
-            s.send("set /p N=Name:\nBob", shown=True)
-            self.assertEqual(out, ["set /p N=Name:\r\nBob\r\n"])
-
-    def test_strip_cmd_echo(self):
-        pending = deque(["dir /b"])
-        out, rest = core._strip_cmd_echo(f"{self.P}dir /b\na.txt\n\n{self.P}", pending)
-        self.assertEqual((out, rest, list(pending)), (f"{self.P}a.txt\n\n", self.P, []))
-
-    def test_only_a_command_behind_a_prompt_is_echo(self):
-        pending = deque(["dir"])
-        text = f"dir\n{self.P}other\nx {self.P}dir\n"
-        self.assertEqual(core._strip_cmd_echo(text, pending), (text, ""))
-        self.assertEqual(list(pending), ["dir"])
-
-    def test_prompt_detection(self):
-        for line in (self.P, "Z:\\>", "(my venv) C:\\x y>"):
-            self.assertTrue(core.is_cmd_prompt(line), line)
-        for line in ("", ">>> ", "Name: ", self.P + "dir", "a>"):
-            self.assertFalse(core.is_cmd_prompt(line), line)
-
-    def test_stream_split_anywhere(self):
-        """What the app shows is the same however the pipe cuts the stream."""
-        stream = f"echo hi\nhi\n\n{self.P}echo two\ntwo\n\n{self.P}"
-        want = f"hi\n\n{self.P}echo two\ntwo\n\n{self.P}"       # the 2nd was not shown by the app
-        for size in range(1, len(stream) + 1):
-            f = core._CmdEchoFilter()
-            self.assertEqual(f.feed("\n" + self.P), "\n" + self.P)  # a waiting prompt shows at once
-            f.expect("echo hi")
-            got = "".join(f.feed(stream[i:i + size]) for i in range(0, len(stream), size))
-            self.assertEqual(got + f.rest(), want, size)
-
-    def test_held_back_start_is_not_lost(self):
-        f = core._CmdEchoFilter()
-        f.expect("dir")
-        self.assertEqual(f.feed(self.P + "di"), self.P)
-        self.assertEqual(f.feed("sk"), "disk")
-        f.feed("\n" + self.P + "d")
-        self.assertEqual(f.rest(), "d")
+def shown(screen):
+    """All lines, also those that have moved out at the top."""
+    return ["".join(line.chars).rstrip() for line in screen._lines]
 
 
-class EchoOfSeveralCommands(unittest.TestCase):
-    P = "C:\\>"
+class TerminalScreen(unittest.TestCase):
+    def screen(self, *parts, cols=10, rows=4):
+        s = core.Screen(cols, rows)
+        for part in parts:
+            s.feed(part)
+        return s
 
-    def test_second_command_before_the_first_echo(self):
-        f = core._CmdEchoFilter()
-        f.feed(self.P)
-        f.expect("one")
-        f.expect("two", at_prompt=False)
-        got = f.feed(f"one\n1\n\n{self.P}two\n2\n\n{self.P}") + f.release()
-        self.assertEqual(got, f"1\n\n2\n\n{self.P}")
-        self.assertFalse(f.pending)
+    def test_text_and_cursor(self):
+        for parts, wanted in (
+                (["abc\r\nde"], ["abc", "de", "", ""]), (["10%\r20%"], ["20%", "", "", ""]), (["abc\x1b[2D-"], ["a-c", "", "", ""]),
+                (["0123456789AB"], ["0123456789", "AB", "", ""]),               # wraps with the next character …
+                (["0123456789\r\nAB"], ["0123456789", "AB", "", ""]),          # … and not before it
+                (["a\tb"], ["a       b", "", "", ""]), (["\x1b[3;4Hx"], ["", "", "   x", ""]),
+                (["abcdef\x1b[3G\x1b[K"], ["ab", "", "", ""]), (["abcdef\x1b[3G\x1b[2X"], ["ab  ef", "", "", ""]),
+                (["abcdef\x1b[3G\x1b[2P"], ["abef", "", "", ""]), (["abc\x1b[2G\x1b[2@"], ["a  bc", "", "", ""]),
+                (["a\r\nb\r\nc\x1b[2;1H\x1b[L"], ["a", "", "b", "c"]), (["a\r\nb\r\nc\x1b[1;1H\x1b[M"], ["b", "c", "", ""]),
+                (["a\r\nb\x1b[2J\x1b[Hc"], ["c", "", "", ""]), (["x\x1b]0;a title\x07y"], ["xy", "", "", ""]), (["a\x1b[3b"], ["aaaa", "", "", ""]),
+                (["\x1b[?9001h\x1b[?1004hok"], ["ok", "", "", ""])):
+            self.assertEqual(shown(self.screen(*parts)), wanted, parts)
 
-    def test_block_split_anywhere(self):
-        stream = f"a\n1\n\n{self.P}b\n2\n\n{self.P}c\n3\n\n{self.P}"
-        for size in range(1, len(stream) + 1):
-            f = core._CmdEchoFilter()
-            f.feed(self.P)
-            f.expect("a\nb\nc")
-            got = "".join(f.feed(stream[i:i + size]) for i in range(0, len(stream), size)) + f.release()
-            self.assertEqual(got, f"1\n\n2\n\n3\n\n{self.P}", size)
+    def test_a_stream_cut_anywhere(self):
+        stream = "\x1b]0;title\x07\x1b[1;31mred\x1b[m \x1b[38;2;1;2;3mx\x1b[0m\r\n\x1b[?25lab\x1b[1Dc\x1b[2;8Hend"
+        whole = self.screen(stream).take()
+        for size in range(1, len(stream)):
+            cut = self.screen(*(stream[i:i + size] for i in range(0, len(stream), size)))
+            self.assertEqual(cut.take(), whole, size)
 
-    def test_line_read_by_a_program(self):
-        f = core._CmdEchoFilter()
-        f.feed(self.P)
-        f.expect("set /p N=Name:")
-        self.assertEqual(f.feed("set /p N=Name:\nName:"), "Name:")
-        f.expect("Bob", at_prompt=False)
-        self.assertEqual(f.feed(f"\n{self.P}"), "\n")     # Bob's echo might still come …
-        self.assertTrue(f.holding)
-        self.assertEqual(f.release(), self.P)              # … but it doesn't
-        self.assertEqual(f.release(), "")
-        f.expect("dir")
-        self.assertEqual(f.feed("dir\nx\n"), "x\n")
+    def test_live_display(self):
+        """What rich & co. do: back up, erase, draw again. Nothing may be left over or pile up."""
+        s = self.screen("start\r\n")
+        for i in range(50):
+            s.feed(("\r\x1b[2K\x1b[1A\x1b[2K" if i else "") + f"user {i}\r\nbar {i}")
+        self.assertEqual((shown(s), s.top), (["start", "user 49", "bar 49", ""], 0))
 
-    def test_cap(self):
-        f = core._CmdEchoFilter()
-        for i in range(120):
-            f.expect(str(i), at_prompt=False)
-        self.assertEqual((len(f.pending), f.pending[0], f.pending[-1]), (50, "70", "119"))
+    def test_wide_characters(self):
+        s = self.screen("a日b\r\n123456789日")
+        self.assertEqual(shown(s)[:3], ["a日b", "123456789", "日"])
+        s.feed("\x1b[1;3H-")                 # its second half is overwritten: nothing of it stays
+        self.assertEqual(shown(s)[0], "a -b")
+        s = self.screen("e\u0301x \u2714\ufe0f")
+        self.assertEqual((shown(s)[0], s.x), ("e\u0301x \u2714\ufe0f", 4))
+
+    def test_colors(self):
+        s = self.screen("\x1b[31mA\x1b[1;44mB\x1b[39;49;22mC\x1b[38;5;200mD\x1b[48;2;1;2;300mE\x1b[0;7mF\x1b[mG")
+        [(_, runs), *_] = s.take().lines
+        self.assertEqual([(text, style[:3], style[5]) for text, style, cursor in runs if not cursor], [
+            ("A", (1, None, False), False), ("B", (1, 4, True), False), ("C", (None, None, False), False), ("D", (200, None, False), False),
+            ("E", (200, "#0102ff", False), False), ("F", (None, None, False), True), ("G", core.PLAIN[:3], False)])
+
+    def test_history_and_what_has_changed(self):
+        s = self.screen()
+        self.assertEqual([n for n, _ in s.take().lines], [0, 1, 2, 3])
+        s.feed("one\r\ntwo")
+        self.assertEqual([n for n, _ in s.take().lines], [0, 1])
+        self.assertEqual([n for n, _ in s.take().lines], [1])         # only where the cursor is
+        s.feed("\r\n3\r\n4\r\n5")
+        now = s.take()
+        self.assertEqual((now.first, now.end, s.top, [n for n, _ in now.lines]), (0, 5, 1, [1, 2, 3, 4]))
+        s.feed("\x1b[1;1Hx")
+        self.assertEqual([n for n, _ in s.take().lines], [1, 4])      # the lines keep their numbers
+        s.forget_history()
+        self.assertEqual((s.take().first, shown(s)[0]), (1, "xwo"))
+
+    def test_history_has_an_end(self):
+        s = core.Screen(20, 4, history=100)
+        for i in range(3000):
+            s.feed(f"{i}\r\n")
+        self.assertLessEqual(len(s._lines), 100 + 4 + 500)
+        self.assertEqual(shown(s)[-2], "2999")
+
+    def test_editor_and_back(self):
+        s = self.screen("before\r\n$ \x1b[?1049h\x1b[2J\x1b[Hfile\r\n1\r\n2\r\n3\r\n4\r\n5")
+        self.assertEqual((shown(s), s.top), (["2", "3", "4", "5"], 0))
+        s.feed("\x1b[?1049lx")
+        self.assertEqual(shown(s), ["before", "$ x", "", ""])
+
+    def test_size(self):
+        s = self.screen("1\r\n2\r\n3")
+        s.resize(20, 3)                      # the empty line goes …
+        self.assertEqual((shown(s), s.top, s.y), (["1", "2", "3"], 0, 2))
+        s.resize(20, 2)                      # … then the first one moves out
+        self.assertEqual((shown(s), s.top, s.y), (["1", "2", "3"], 1, 1))
+        s.resize(20, 4)
+        self.assertEqual((len(s._lines), s.top, s.take().end), (5, 1, 5))
+
+    def test_answers(self):
+        s = self.screen()
+        self.assertTrue(s.feed("\x1b[c").startswith("\x1b[?"))       # without it Windows 11 waits three seconds
+        self.assertEqual(s.feed("ab\x1b[6n\x1b[5n"), "\x1b[1;3R\x1b[0n")
+
+    def test_nonsense_does_no_harm(self):
+        rnd = random.Random(1)
+        s = self.screen()
+        for _ in range(3000):
+            s.feed("".join(rnd.choice("\x1b[[;?0129abHJKLMPX@rhlm\r\n\t日\u0301") for _ in range(12)))
+            if rnd.random() < 0.02:
+                s.resize(rnd.randint(1, 30), rnd.randint(1, 9))
+            now = s.take()
+            self.assertEqual((now.end - s.top, len(s._lines)), (s.rows, now.end - now.first))
+            self.assertTrue(0 <= s.x < s.cols and 0 <= s.y < s.rows)
+
+
+class FakeConsole:
+    """Stands in for winapi.PseudoConsole: `out` is what the program prints, b"" ends it."""
+    def __init__(self, command, cols, rows, env=None, cwd=None):
+        self.command, self.size, self.env, self.pid = command, (cols, rows), env, 1
+        self.out, self.typed = queue.Queue(), []
+
+    def read(self):
+        return self.out.get()
+
+    def write(self, data):
+        self.typed.append(data.decode())
+
+    def resize(self, cols, rows):
+        self.size = cols, rows
+
+    def close(self):
+        self.out.put(b"")
+
+
+class Shell(unittest.TestCase):
+    def setUp(self):
+        for patch in (mock.patch.object(core, "PseudoConsole", FakeConsole), mock.patch.object(core, "descendants", lambda pid: self.running)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.running, self.told, self.ended = [], [], threading.Event()
+        self.s = core.ShellSession("cmd", 20, 5, on_output=self.told.append, on_exit=lambda s: self.ended.set())
+        self.addCleanup(self.s.close)
+
+    def until(self, what):
+        end = time.monotonic() + 5
+        while not what() and time.monotonic() < end:
+            time.sleep(0.005)
+        self.assertTrue(what())
+
+    def test_it_is_like_the_window_of_cmd(self):
+        self.assertTrue(self.s.proc.command.endswith('cmd.exe"'), self.s.proc.command)
+        for name in ("PYTHONIOENCODING", "PYTHONUTF8", "PROMPT"):         # nothing of ours
+            self.assertEqual(self.s.proc.env.get(name), os.environ.get(name))
+
+    def test_one_message_until_it_is_taken(self):
+        for part in (b"C:\\>", "ä".encode()[:1], "ä".encode()[1:]):
+            self.s.proc.out.put(part)
+        self.until(lambda: shown(self.s.screen)[0] == "C:\\>ä")
+        self.assertEqual(self.told, [self.s])
+        self.s.take()
+        self.s.proc.out.put(b"x")
+        self.until(lambda: len(self.told) == 2)
+
+    def test_typing(self):
+        self.s.run("cd x\npython y.py")
+        self.s.write("\x03")
+        self.s.paste("a\r\nb\x1b[c")
+        self.s.proc.out.put(b"\x1b[?2004h")
+        self.until(lambda: self.s.screen.bracketed)
+        self.s.paste("c\nd")
+        self.until(lambda: len(self.s.proc.typed) == 4)
+        self.assertEqual(self.s.proc.typed, ["cd x\rpython y.py\r", "\x03", "a\rb[c", "\x1b[200~c\rd\x1b[201~"])
+
+    def test_stop(self):
+        self.running, ended = [(7, "ping.exe"), (8, "conhost.exe")], []
+        with mock.patch.object(core, "end_process", lambda pid: ended.append(pid) or True):
+            self.assertEqual((self.s.stop(patience=0.2), ended), (1, [7]))          # it doesn't listen to Ctrl+C
+            threading.Timer(0.15, self.running.clear).start()
+            self.assertEqual((self.s.stop(patience=5), ended), (0, [7]))            # it does
+        self.until(lambda: self.s.proc.typed == ["\x03", "\x03"])
+
+    def test_clear_leaves_a_running_program_alone(self):
+        self.s.proc.out.put(b"1\r\n2\r\n3\r\n4\r\n5\r\n6")
+        self.until(lambda: self.s.screen.top == 1)
+        self.running = [(7, "ping.exe")]
+        self.s.clear()
+        self.assertEqual((self.s.screen.first, self.s.proc.typed), (1, []))
+        self.running = []
+        self.s.clear()
+        self.until(lambda: self.s.proc.typed == ["\x1b", "cls\r"])
+
+    def test_end(self):
+        self.s.proc.out.put(b"")
+        self.assertTrue(self.ended.wait(5))
+        self.assertFalse(self.s.alive)
+        self.s.write("x")
+        self.assertEqual(self.s.proc.typed, [])
+
+
+class ConsoleColors(unittest.TestCase):
+    def test_readable_in_every_mode(self):
+        for mode, pal in colors.PALETTES.items():
+            ansi = colors.ansi_palette(mode, colors.scheme_display("purple" if "purple" in colors.SCHEMES else list(colors.SCHEMES)[0], mode == "light")["accent"])
+            for fg in (None, *range(256), "#ffffff", "#000000"):
+                for bg in (None, 0, 1, 3, 15, 226, "#808080"):
+                    for swapped in (False, True):
+                        text, ground = colors.console_colors(pal, ansi, fg, bg, swapped=swapped)
+                        ratio = colors.contrast_ratio(text or pal["text"], ground or pal["term"])
+                        self.assertGreaterEqual(ratio, 2.9, (mode, fg, bg, swapped))
+        self.assertEqual(colors.console_colors(colors.PALETTES["dark"], ansi, None, None), (None, None))
+
+    def test_the_256(self):
+        self.assertEqual([colors._numbered(n) for n in (16, 21, 196, 231, 232, 255)],
+                         ["#000000", "#0000ff", "#ff0000", "#ffffff", "#080808", "#eeeeee"])
 
 
 class Cancelling(TempDirCase):

@@ -3,6 +3,8 @@ import ctypes
 import os
 import socket
 import subprocess
+import sys
+import threading
 import time
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0      # start console programs hidden
@@ -134,6 +136,137 @@ def end_process(pid):
         return done
     except (AttributeError, OSError):
         return False
+
+
+# ── a console of Windows without its window ──
+class _STARTUPINFO(ctypes.Structure):
+    _fields_ = [("cb", ctypes.c_uint32), *((n, ctypes.c_void_p) for n in ("reserved", "desktop", "title")),
+                *((n, ctypes.c_uint32) for n in ("x", "y", "w", "h", "cols", "rows", "fill", "flags")),
+                ("show", ctypes.c_uint16), ("reserved2", ctypes.c_uint16), ("reserved3", ctypes.c_void_p),
+                *((n, ctypes.c_void_p) for n in ("stdin", "stdout", "stderr")), ("attributes", ctypes.c_void_p)]
+
+
+class _PROCESSINFO(ctypes.Structure):
+    _fields_ = [("process", ctypes.c_void_p), ("thread", ctypes.c_void_p), ("pid", ctypes.c_uint32), ("tid", ctypes.c_uint32)]
+
+
+def _console_calls():
+    """kernel32 of our own with the signatures needed here."""
+    if not hasattr(_console_calls, "k32"):
+        k32, p, u32, i = dll("kernel32"), ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int
+        for name, restype, argtypes in (
+                ("CreatePipe", i, (p, p, p, u32)), ("CloseHandle", i, (p,)), ("ReadFile", i, (p, p, u32, p, p)),
+                ("WriteFile", i, (p, p, u32, p, p)), ("CreatePseudoConsole", ctypes.c_long, (u32, p, p, u32, p)),
+                ("ResizePseudoConsole", ctypes.c_long, (p, u32)), ("ClosePseudoConsole", None, (p,)),
+                ("InitializeProcThreadAttributeList", i, (p, u32, u32, p)), ("DeleteProcThreadAttributeList", None, (p,)),
+                ("UpdateProcThreadAttribute", i, (p, u32, ctypes.c_size_t, p, ctypes.c_size_t, p, p)),
+                ("CreateProcessW", i, (ctypes.c_wchar_p, p, p, p, i, u32, p, ctypes.c_wchar_p, p, p)),
+                ("SetDllDirectoryW", i, (ctypes.c_wchar_p,)), ("WaitForSingleObject", u32, (p, u32)), ("TerminateProcess", i, (p, u32)), ("SetConsoleCtrlHandler", i, (p, i))):
+            f = getattr(k32, name)         # AttributeError before Windows 10 1809
+            f.restype, f.argtypes = restype, argtypes
+        _console_calls.k32 = k32
+    return _console_calls.k32
+
+
+class PseudoConsole:
+    """A program in a real console, only that we are the window: read() gives what the console
+    wants to be drawn (text with escape codes), write() takes what the user types. So programs
+    can't tell the difference (Windows Terminal works the same way).
+
+    read() blocks and returns b"" after the end; it has to be called until then."""
+    _START = 0x100      # STARTF_USESTDHANDLES, without giving any: never those of our own process
+
+    def __init__(self, command, cols, rows, env=None, cwd=None):
+        k32 = self._k32 = _console_calls()
+        self._lock, self._console, self._ends = threading.Lock(), None, []
+        info, attributes = _PROCESSINFO(), None
+        try:
+            (console_in, self._in), (self._out, console_out) = self._pipe(), self._pipe()
+            console = ctypes.c_void_p()
+            code = k32.CreatePseudoConsole(self._size(cols, rows), console_in, console_out, 0, ctypes.byref(console))
+            if code:
+                raise ctypes.WinError(code & 0xFFFF)
+            self._console = console.value
+            size = ctypes.c_size_t()
+            k32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(size))
+            attributes = ctypes.create_string_buffer(size.value)
+            start = _STARTUPINFO(cb=ctypes.sizeof(_STARTUPINFO), flags=self._START, attributes=ctypes.addressof(attributes))
+            block = ctypes.create_unicode_buffer("".join(f"{k}={v}\0" for k, v in sorted((env or os.environ).items())) + "\0")
+            k32.SetConsoleCtrlHandler(None, 0)           # else the program might inherit that Ctrl+C is ignored …
+            k32.SetDllDirectoryW(None)                   # … and would look for its DLLs in our exe first
+            # 0x20016: PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE; 0x80400: EXTENDED_STARTUPINFO, UNICODE_ENVIRONMENT
+            if not (k32.InitializeProcThreadAttributeList(attributes, 1, 0, ctypes.byref(size))
+                    and k32.UpdateProcThreadAttribute(attributes, 0, 0x20016, self._console, ctypes.sizeof(ctypes.c_void_p), None, None)
+                    and k32.CreateProcessW(None, ctypes.create_unicode_buffer(command), None, None, 0, 0x80400, block, cwd,
+                                           ctypes.byref(start), ctypes.byref(info))):
+                raise ctypes.WinError(ctypes.get_last_error())
+        except BaseException:
+            self._close_console()
+            self._drop(*self._ends)
+            raise
+        finally:
+            k32.SetDllDirectoryW(getattr(sys, "_MEIPASS", None))
+            if attributes:
+                k32.DeleteProcThreadAttributeList(attributes)
+        k32.CloseHandle(info.thread)
+        self._drop(console_in, console_out)              # the console has its own; else read() would never end
+        self.pid, self._process = info.pid, info.process
+        threading.Thread(target=self._wait, daemon=True).start()
+
+    @staticmethod
+    def _size(cols, rows):
+        return max(2, min(cols, 9999)) | max(2, min(rows, 9999)) << 16
+
+    def _pipe(self):
+        r, w = ctypes.c_void_p(), ctypes.c_void_p()
+        if not self._k32.CreatePipe(ctypes.byref(r), ctypes.byref(w), None, 0):
+            raise ctypes.WinError(ctypes.get_last_error())
+        self._ends += [r.value, w.value]
+        return r.value, w.value
+
+    def _drop(self, *handles):
+        for handle in handles:
+            if handle in self._ends:
+                self._ends.remove(handle)
+                self._k32.CloseHandle(handle)
+
+    def _wait(self):
+        """The console would go on without its program, so close it then. That ends read()."""
+        self._k32.WaitForSingleObject(self._process, 0xFFFFFFFF)
+        with self._lock:
+            self._k32.CloseHandle(self._process)
+            self._process = None
+        self._close_console()
+
+    def _close_console(self):
+        with self._lock:
+            console, self._console = self._console, None
+        if console:
+            self._k32.ClosePseudoConsole(console)        # may wait until everything is read
+
+    def read(self):
+        buf, n = ctypes.create_string_buffer(1 << 16), ctypes.c_uint32()
+        if self._k32.ReadFile(self._out, buf, len(buf), ctypes.byref(n), None) and n.value:
+            return buf.raw[:n.value]
+        self._drop(self._out, self._in)
+        return b""
+
+    def write(self, data):
+        """May block while the program doesn't read, so not for the main thread."""
+        n = ctypes.c_uint32()
+        while data and self._in in self._ends and self._k32.WriteFile(self._in, data, len(data), ctypes.byref(n), None):
+            data = data[n.value:]
+
+    def resize(self, cols, rows):
+        with self._lock:
+            if self._console:
+                self._k32.ResizePseudoConsole(self._console, self._size(cols, rows))
+
+    def close(self):
+        """End the program. Its console, and what else runs in there, goes with it."""
+        with self._lock:
+            if self._process:
+                self._k32.TerminateProcess(self._process, 1)
 
 
 # ── only one window of a tool ──

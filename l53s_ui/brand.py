@@ -54,6 +54,11 @@ def ansi_palette():
     return colors.ansi_palette(settings["mode"], C.accent)
 
 
+def console_colors(ansi, *style):
+    """Text and background color of a place in a console, see colors.console_colors()."""
+    return colors.console_colors(colors.PALETTES[settings["mode"]], ansi, *style)
+
+
 def _scheme_colors():
     return scheme_display(settings["scheme"])
 

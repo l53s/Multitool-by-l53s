@@ -93,10 +93,40 @@ def scheme_display(name, light):
 
 
 def ansi_palette(mode, accent):
-    """The 16 terminal colors {SGR code: hex}. Green and magenta follow the scheme's accent;
-    every color is made readable on the terminal background of the mode."""
+    """The 16 terminal colors {SGR code: hex}. They mean something (free is green), so only magenta
+    follows the scheme's accent; every color is made readable on the terminal background of the mode."""
     p, light = PALETTES[mode], mode == "light"
-    base = {"0": p["muted"], "1": p["danger"], "2": accent, "3": p["warn"],
+    base = {"0": p["muted"], "1": p["danger"], "2": "#1a7f37" if light else "#2fd16a", "3": p["warn"],
             "4": "#1f5fbf" if light else "#5aa9ff", "5": accent,
             "6": "#0b7f7a" if light else "#3fd0c9", "7": p["text"]}
     return {row + n: readable(color, p["term"]) for row in "39" for n, color in base.items()}
+
+
+# the 16 colors as a background; as text they come from ansi_palette()
+_GROUNDS = ("#0c0c0c", "#c50f1f", "#13a10e", "#c19c00", "#0037da", "#881798", "#3a96dd", "#cccccc",
+            "#767676", "#e74856", "#16c60c", "#f9f1a5", "#3b78ff", "#b4009e", "#61d6d6", "#f2f2f2")
+
+
+def _numbered(n):
+    """One of the 256 colors of a terminal, from the 17th on: a cube of 6 × 6 × 6, then grays."""
+    if n >= 232:
+        return "#" + 3 * f"{8 + 10 * (n - 232):02x}"
+    return "#" + "".join(f"{55 + 40 * c if c else 0:02x}" for c in ((n - 16) // 36, (n - 16) // 6 % 6, (n - 16) % 6))
+
+
+def console_colors(palette, ansi, fg, bg, bold=False, dim=False, swapped=False):
+    """(text, background) of a place in a console as hex colors; None: the normal one. fg, bg: None,
+    a number (0–255) or "#rrggbb". Text always stays readable, in light mode too: programs choose
+    their colors for a black background."""
+    ground, normal = palette["term"], palette["text"]
+    if bg is not None:
+        bg = bg if isinstance(bg, str) else _GROUNDS[bg] if bg < 16 else _numbered(bg)
+    if isinstance(fg, int):
+        fg = ansi[("9" if fg > 7 or bold else "3") + str(fg % 8)] if fg < 16 else _numbered(fg)
+    if swapped:
+        fg, bg = bg or ground, fg or normal
+    if dim:
+        fg = mix(fg or normal, bg or ground, 0.4)
+    if fg is not None or bg is not None:
+        fg = readable(fg or normal, bg or ground, 3.0)
+    return fg, bg

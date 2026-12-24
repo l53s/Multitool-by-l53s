@@ -2,11 +2,14 @@
 and every section of the settings once and prints what went wrong. Nothing is changed on the
 PC and nothing goes online."""
 import os
+import queue
+import random
 import sys
 import threading
 import time
 import tkinter
 import traceback
+import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -193,25 +196,30 @@ def tabs():
         main.Multitool.ICON = None
     shells = []
 
-    class Shell:
-        def __init__(self, shell, on_output, on_exit):
-            self.shell, self.out, self.end, self.alive, self.busy, self.sent = shell, on_output, on_exit, True, [], []
+    class Console:
+        """Instead of winapi.PseudoConsole: `out` is what the shell prints."""
+        def __init__(self, command, cols, rows, env=None, cwd=None):
+            self.size, self.out, self.sent, self.busy, self.pid = (cols, rows), queue.Queue(), "", [], 1000 + len(shells)
+            self.shell, self.alive = "powershell" if "powershell" in command else "cmd", True
             shells.append(self)
-            on_output("C:\\>")
+            self.out.put(b"C:\\>")
 
-        def send(self, text, **more):
-            self.sent.append(text)
+        def read(self):
+            return self.out.get()
 
-        def running(self):
-            return self.busy
+        def write(self, data):
+            self.sent += data.decode()
 
-        def held_back(self):
-            return 0
+        def resize(self, cols, rows):
+            self.size = cols, rows
 
         def close(self):
             self.alive = False
-            self.end()
-    core.ShellSession = Shell
+            self.out.put(b"")
+    core.PseudoConsole = Console
+    core.descendants = lambda pid: next(c.busy for c in shells if c.pid == pid)
+    core.end_process = lambda pid: ended.append(pid) or True
+    ended = []
     app = main.Multitool()
     watch(app)
     app.tool_settings["prebuild_pages"] = False
@@ -245,9 +253,9 @@ def tabs():
     # each tab has its own shell and its own output
     page.cmd.insert(0, "dir")
     page._send()
-    one.out("from one\n")
+    one.out.put(b"from one\r\n")
     pump(app, 1)
-    expect((one.sent, two.sent) == ([], ["dir"]), "the command went to the wrong shell")
+    expect((one.sent, two.sent) == ("", "dir\r"), "the command went to the wrong shell")
     expect("from one" in first.term.get("1.0", "end") and "from one" not in second.term.get("1.0", "end"), "mixed output")
     expect(names() == ["CMD 1 ●", "CMD 2"], f"no sign of new output: {names()}")
     bar._tabs[first][1].invoke()
@@ -269,10 +277,11 @@ def tabs():
     # closing: asks only if something runs, and takes the shell along
     two.busy, answers[:] = [(7, "ping.exe")], [False, True]
     close(second)
-    expect(len(asked) == 1 and "ping.exe" in asked[0] and len(page._tabs) == 2 and two.alive, f"closing: {asked}")
+    expect(len(asked) == 1 and "ping.exe" in asked[0] and len(page._tabs) == 2 and two.alive and not ended, f"closing: {asked}")
     close(second)
     expect(page._tabs == [first] and page.tab is first and not two.alive and not second.term.winfo_exists(), "not closed")
-    two.out("late\n")
+    expect(ended == [7], "what the user agreed to end goes on")
+    two.out.put(b"late\r\n")
     pump(app, 0.6)
 
     # the hint of a shortcut goes away by itself, also if <Leave> never comes
@@ -344,48 +353,106 @@ def example():
 
 
 def terminal():
-    """Output of programs with colors, \\r and escape codes, in both kinds of terminal."""
-    from l53s_ui import BrandApp, Page, register
+    """The window of a console: what it draws, its size, its keys, copy and paste."""
+    import core
+    from l53s_ui import BrandApp, Page, register, widgets
     register({"x": ("x",) * 4, "d_x": ("x",) * 4})
+    typed, sizes = [], []
 
     class Box(Page):
         key = "x"
 
         def build(self):
-            self.plain, self.shell = self.terminal(), self.terminal()
-            self.shell.enable_input(lambda text: None)
+            self.console = widgets.Console(self, lambda text, pasted: typed.append((text, pasted)), lambda *size: sizes.append(size))
+            self.console.pack(fill="both", expand=True)
 
     class Tool(BrandApp):
         PAGES = [Box]
     app = Tool()
     watch(app)
-    pump(app, 0.3)
-    page = app.pages[0]
-    for term in (page.plain, page.shell):
-        def shown(text, *more, term=term):
-            term.clear()
-            for part in (text, *more):
-                term.write_ansi(part)
-            return term.get("1.0", "end-1c")
+    app.geometry("1000x700")
+    pump(app, 0.8)
+    console = app.pages[0].console
+    inner = console._textbox
+    expect(sizes and sizes[-1] == console.fitting(), f"the size is {sizes}")
 
-        def tags(what, term=term):
-            return {str(x) for x in term.tag_names(term.search(what, "1.0"))} - {"sel"}
-        shown("\x1b[31mred\x1b[39mdefault\x1b[2mpale\x1b[22mfull\x1b[01;31mbold\x1b[0mend")
-        expect([tags(w) for w in ("red", "default", "pale", "full", "bold", "end")] == [
-            {"ansi_31"}, set(), {"dim"}, set(), {"ansi_31"}, set()], "colors run out")
-        for parts, wanted in (
-                (("a\nb\x1b[0J",), "a\nb"), (("a\nb\x1b[J",), "a\nb"), (("a\nb\x1b[2Jc",), "c"), (("a\nb\x1b[3J",), ""),
-                (("10%\r20%\r", "30%"), "30%"), (("100%\r5%\n", "x"), "5%0%\nx"), (("abc\r\x1b[Kx",), "x"),
-                (("abc\rX", "Y", "Z", "!"), "XYZ!"), (("a\rb\nc\rd\n",), "b\nd\n"), (("abc\r\x1b[J",), "")):
-            got = shown(*parts)
-            expect(got == wanted, f"{parts!r} shows {got!r}")
-    term = page.shell
-    term.clear()
-    term.insert("end", "typed")            # what the user is just typing stays behind the output
-    term.write_ansi("\U0001f600 emoji\r")
-    term.write_ansi("X\nC:\\>")
-    expect(term.get("input", "end-1c") == "typed", f"the input starts at {term.get('input', 'end-1c')!r}")
-    expect(term.line_before() == "C:\\>", f"the prompt is {term.line_before()!r}")
+    # what it shows is always what the screen holds, however it got there
+    rnd, screen = random.Random(3), core.Screen(40, 8, history=30)
+
+    def lines(content):
+        return [line.rstrip() for line in content]
+
+    def check(what):
+        console.show(screen.take())
+        got = lines(inner.get("1.0", "end-1c").split("\n"))
+        wanted = lines("".join(line.chars) for line in screen._lines)
+        expect(got == wanted, f"{what}: shows {got} instead of {wanted}")
+        chars = screen._lines[screen.top - screen.first + screen.y].chars
+        x = len("".join(chars[:screen.x - (chars[screen.x:screen.x + 1] == [""])])) + max(0, screen.x - len(chars))
+        if screen.cursor and not problems:
+            expect(inner.index("cursor.first") == f"{screen.top - screen.first + screen.y + 1}.{x}", f"{what}: the cursor is wrong")
+    for step in range(400):
+        if problems:
+            break
+        for _ in range(rnd.choice((1, 3, 60 if step % 20 == 0 else 5))):
+            screen.feed(rnd.choice((
+                "some text ", "\r\n", "\r\n", "\r", "\x1b[31mred\x1b[m", "\x1b[44m on blue \x1b[m", "\x1b[2A", "\x1b[K", "\x1b[3;5H",
+                "\x1b[J", "\x1b[1;1H\x1b[L", "日本", "\x1b[7mswapped\x1b[27m", f"line {step}\r\n", "\x1b[8;1H")))
+        if step % 25 == 24:
+            screen.resize(rnd.randint(10, 50), rnd.randint(3, 12))
+        if step % 90 == 89:
+            screen.forget_history()
+        check(f"step {step}")
+    screen.feed("\x1b[?25l")
+    console.show(screen.take())
+    expect(not inner.tag_ranges("cursor"), "a hidden cursor is drawn")
+
+    # scrolled up it stays there, at the end it follows
+    screen = core.Screen(40, 10)
+    console.reset()
+    screen.feed("".join(f"{i}\r\n" for i in range(200)))
+    console.show(screen.take())
+    pump(app, 0.2)
+    expect(inner.yview()[1] == 1.0, "it doesn't follow the output")
+    console.yview("moveto", 0.2)
+    top = inner.index("@0,0")
+    screen.feed("new\r\n")
+    console.show(screen.take())
+    pump(app, 0.1)
+    expect(inner.index("@0,0") == top and console._pill is not None, "it jumped to the end while the user reads further up")
+
+    # keys: (event, what the console gets, what is left to the app)
+    console.focus_force()
+    pump(app, 0.2)
+    ctrl, alt = console.CTRL, console.ALT
+    for (keysym, char, state), wanted in {
+            ("a", "a", 0): "a", ("Return", "\r", 0): "\r", ("BackSpace", "\x08", 0): "\x7f", ("Tab", "\t", 0): "\t", ("Tab", "", 1): "\x1b[Z",
+            ("Escape", "\x1b", 0): "\x1b", ("c", "\x03", ctrl): "\x03", ("d", "\x04", ctrl): "\x04", ("Up", "", 0): "\x1b[A",
+            ("Left", "", ctrl): "\x1b[1;5D", ("Delete", "\x7f", 0): "\x1b[3~", ("End", "", 0): "\x1b[F", ("F5", "", 0): "\x1b[15~",
+            ("F2", "", 0): "\x1bOQ", ("at", "@", ctrl | alt): "@", ("b", "b", alt): "\x1bb", ("adiaeresis", "ä", 0): "ä",
+            ("F1", "", 0): None, ("Left", "", alt): None, ("F4", "", alt): None, ("Tab", "\t", ctrl): None, ("k", "\x0b", ctrl): None,
+            ("Shift_L", "", 0): None, ("1", "1", ctrl): None}.items():
+        event = types.SimpleNamespace(keysym=keysym, char=char, state=state)
+        expect(console._code(event) == wanted, f"{keysym} {state:#x} sends {console._code(event)!r}")
+    screen.feed("\x1b[?1h")
+    console.show(screen.take())
+    expect(console._code(types.SimpleNamespace(keysym="Up", char="", state=0)) == "\x1bOA", "arrow keys in an editor")
+    typed.clear()
+    inner.event_generate("<Key>", keysym="x")
+    pump(app, 0.1)
+    expect(typed == [("x", False)] and console._follow, f"typing gives {typed}")
+
+    # Ctrl+C copies what is selected (without the spaces at the ends of lines), then it stops again
+    screen = core.Screen(40, 10)
+    console.reset()
+    screen.feed("one   \r\ntwo")
+    console.show(screen.take())
+    inner.tag_add("sel", "1.0", "2.3")
+    console._key(types.SimpleNamespace(keysym="c", char="\x03", state=ctrl))
+    expect(app.clipboard_get() == "one\ntwo" and not inner.tag_ranges("sel") and len(typed) == 1, "copying")
+    console._key(types.SimpleNamespace(keysym="c", char="\x03", state=ctrl))
+    console._right_click(None)
+    expect(typed[1:] == [("\x03", False), ("one\ntwo", True)], f"Ctrl+C and paste give {typed[1:]}")
     app.destroy()
 
 

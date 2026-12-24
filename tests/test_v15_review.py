@@ -632,32 +632,29 @@ class B12Camera(unittest.TestCase):
         self.assertEqual(guard.without_crashed(uses, dict), uses)         # Windows didn't say what runs
 
 
-class TerminalStream(unittest.TestCase):
-    def test_line_ends(self):
-        self.assertEqual(core._line_ends("a\r\nb\r\r\nc"), ("a\nb\nc", ""))
-        self.assertEqual(core._line_ends("10%\r20%\r"), ("10%\r20%", "\r"))
-        self.assertEqual(core._line_ends("\r\n"), ("\n", ""))
-        self.assertEqual(core._line_ends("x\r", final=True), ("x\r", ""))
+@unittest.skipUnless(os.name == "nt", "needs a console of Windows")
+class RealConsole(unittest.TestCase):
+    def test_a_program_in_it(self):
+        code = ("i, o = open('CONIN$'), open('CONOUT$', 'w'); o.write('name?'); o.flush(); "
+                "print('hello', i.readline().strip(), file=o, flush=True)")
+        console = winapi.PseudoConsole(f'"{sys.executable}" -c "{code}"', 60, 10)
+        end, seen = threading.Timer(20, console.close), b""
+        end.start()
+        while data := console.read():
+            if b"name?" in data:
+                console.resize(70, 12)
+                console.write(b"Bob\r")
+            seen += data
+        end.cancel()
+        self.assertIn(b"hello Bob", seen)
+        console.close()                      # once more does no harm
 
-    def test_echo_is_still_cut_out(self):
-        f = core._CmdEchoFilter()
-        f.feed("C:\\>")
-        f.expect("prog")
-        self.assertEqual(f.feed("prog\n10%\r20%\n\nC:\\>"), "10%\r20%\n\nC:\\>")
+    def test_a_program_that_is_not_there(self):
+        with self.assertRaises(OSError):
+            winapi.PseudoConsole("no_such_program.exe", 60, 10)
 
-    def test_only_the_programs_in_the_shell_are_ended(self):
-        ended = []
-        session = core.ShellSession.__new__(core.ShellSession)
-        session.proc = types.SimpleNamespace(pid=1)
-        running = [(2, 1, "conhost.exe"), (3, 1, "powershell.exe"), (4, 3, "ping.exe"), (5, 3, "powershell.exe"), (6, 5, "ping.exe")]
-        with mock.patch.object(core, "descendants", lambda pid: winapi.descendants(pid, running, born=lambda p: p)), \
-                mock.patch.object(core, "end_process", lambda pid: ended.append(pid) or True):
-            session.shell = "powershell"
-            self.assertEqual((session.stop(), sorted(ended)), (3, [4, 5, 6]))
-            ended.clear()
-            session.shell = "cmd"
-            self.assertEqual((session.stop(), sorted(ended)), (4, [3, 4, 5, 6]))
 
+class Descendants(unittest.TestCase):
     def test_a_number_that_was_given_out_again(self):
         running = [(7, 1, "old.exe"), (8, 1, "own.exe")]
         self.assertEqual(winapi.descendants(1, running, born={1: 100, 7: 50, 8: 120}.get), [(8, "own.exe")])

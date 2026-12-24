@@ -10,6 +10,7 @@ import codecs
 import hashlib
 import zipfile
 import platform
+import queue
 import threading
 import subprocess
 import heapq
@@ -18,6 +19,7 @@ import re
 import stat
 import errno
 import tempfile
+import types
 import unicodedata
 import uuid
 import zlib
@@ -26,13 +28,14 @@ import urllib.request
 import urllib.parse
 import urllib.error
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
-from collections import defaultdict, deque
+from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 # l53s_ui.storage / .i18n are GUI-free, so the logic here stays testable without tkinter
 from l53s_ui.jobs import Cancelled, check_cancel
-from l53s_ui.winapi import (CREATE_NO_WINDOW, descendants, dll, end_process, explore, run_hidden, system_exe, system_path,
+from l53s_ui.winapi import (CREATE_NO_WINDOW, PseudoConsole, descendants, dll, end_process, explore, run_hidden, system_path,
                             windows_dir)
 from l53s_ui.storage import (DATA_DIR, LEGACY_KEYS, SHARED_SETTINGS, atomic_write, data_file,
                              drop_legacy_keys, open_json, tool_settings_name, tool_slug)
@@ -2209,239 +2212,502 @@ def _scan_flags(url, mind_http):
     return flags
 
 
-# ── interactive embedded terminal session ──
-# cmd's own prompt (PROMPT=$P$G), with the "(venv) " a Python environment puts in front
-_CMD_PROMPT_RE = re.compile(r"((?:\([^()\n]*\) )?[A-Za-z]:\\[^\n>]*>)(.*)")
-
-# what can still become a prompt when more characters arrive
-_CMD_PROMPT_START_RE = re.compile(r"(?:\([^()\n]*(?:\) ?)?)?(?:[A-Za-z](?::(?:\\[^\n>]*)?)?)?")
-
-
-def is_cmd_prompt(line):
-    """True if the line is just cmd's prompt, waiting for a command."""
-    m = _CMD_PROMPT_RE.fullmatch(line)
-    return bool(m) and not m.group(2)
+# ── the terminal ──
+@lru_cache(8192)
+def _cells(ch):
+    """How many columns a character takes in a console: 0 (belongs to the one before it), 1 or 2."""
+    if unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in "WF" else 1
 
 
-class _Ahead(str):
-    """A command the app has shown before cmd printed the prompt it belongs to: the further
-    lines of a block, or a command typed while another one was still running."""
+# what a console sends: text, or one of these. A sequence that isn't complete yet matches none.
+_VT_RE = re.compile(r"(?P<text>[^\x00-\x1f\x7f]+)|\x1b\[(?P<mark>[<-?]?)(?P<params>[0-9;:]*)[ -/]*(?P<csi>[@-~])"
+                    r"|\x1b[\]PX^_][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -/]+[0-~]|\x1b(?P<esc>[0-OQ-WYZ\\`-~])"
+                    r"|(?P<control>[\x00-\x1a\x1c-\x1f\x7f])")
+
+PLAIN = (None, None, False, False, False, False, False)      # style: text and background color, then:
+_STYLE = {1: (2, True), 2: (3, True), 22: (2, False), 4: (4, True), 24: (4, False),      # bold, dim, underlined,
+          7: (5, True), 27: (5, False), 9: (6, True), 29: (6, False)}                    # swapped colors, struck through
 
 
-def _strip_cmd_echo(text, pending, passed_on=0):
-    """cmd repeats every command it reads from a pipe behind its prompt. Cut out the
-    commands in `pending` (a deque), which the app has already shown itself. `text` starts
-    at the beginning of a line, of which the user already sees `passed_on` characters.
-    Returns (output, rest): the finished lines and the unfinished last one, which has to
-    be passed in again with the next text."""
-    *lines, rest = text.split("\n")
-    out = []
-    for line in lines:
-        m = _CMD_PROMPT_RE.fullmatch(line) if pending else None
-        hit = next((i for i, cmd in enumerate(pending) if cmd.rstrip() == m.group(2).rstrip()), None) if m else None
-        if hit is None:
-            out.append(line + "\n")
-        else:
-            cmd = pending[hit]
-            for _ in range(hit + 1):       # those before it were read by a program, not by cmd
-                pending.popleft()
-            # Behind a visible prompt only the command goes (with its line break). If the
-            # command stands further up already, a second prompt would belong to nothing.
-            if passed_on or not isinstance(cmd, _Ahead):
-                out.append(m.group(1))
-        passed_on = 0
-    return "".join(out), rest
+@lru_cache(4096)
+def _restyle(style, params):
+    """The style after the escape code `ESC [ params m`. Colors: a number of the 256, or "#rrggbb"."""
+    style, codes = list(style), [int(p or 0) for p in re.sub(r":+", ":", params).replace(":", ";").split(";")]
+    while codes:
+        code = codes.pop(0)
+        if code == 0:
+            style = list(PLAIN)
+        elif code in _STYLE:
+            place, on = _STYLE[code]
+            style[place] = on
+            if code == 22:
+                style[3] = False
+        elif code in (38, 48):
+            kind = codes.pop(0) if codes else 0
+            if kind == 5 and codes:
+                style[code == 48] = min(codes.pop(0), 255)
+            elif kind == 2 and len(codes) >= 3:
+                style[code == 48] = "#%02x%02x%02x" % tuple(min(c, 255) for c in codes[:3])
+                del codes[:3]
+        elif code in (39, 49):
+            style[code == 49] = None
+        elif 30 <= code <= 37 or 90 <= code <= 97:
+            style[0] = code - 30 if code < 90 else code - 82
+        elif 40 <= code <= 47 or 100 <= code <= 107:
+            style[1] = code - 40 if code < 100 else code - 92
+    return tuple(style)
 
 
-class _CmdEchoFilter:
-    """Applies _strip_cmd_echo to a stream that arrives in pieces.
-
-    The rule: the app shows every line it sends as a command, and the filter expects every
-    one of them. An unfinished line is passed on at once — that is how a waiting prompt
-    looks — except for characters that may turn out to be an expected command. If one was
-    sent ahead, the prompt itself waits too; release() gives it out when nothing follows."""
-    MAX_PENDING = 50
+class _Line:
+    """One line of the screen: for every column a character ("": the second half of a wide one) and a style."""
+    __slots__ = ("chars", "styles")
 
     def __init__(self):
-        self.pending = deque()
-        self._line = ""                    # the unfinished line …
-        self._shown = 0                    # … and how much of it was already passed on
-        self._lock = threading.Lock()      # feed() runs in the reader thread, the rest in the main thread
+        self.chars, self.styles = [], []
 
-    def expect(self, command, at_prompt=True):
-        """The app has shown this command (or block of lines) itself. at_prompt: its first
-        line stands behind cmd's waiting prompt; then nothing older can still be echoed."""
-        first, *more = command.split("\n")
-        new = [first if at_prompt else _Ahead(first), *map(_Ahead, more)]
-        with self._lock:
-            old = [] if at_prompt else list(self.pending)
-            self.pending = deque((old + new)[-self.MAX_PENDING:])
+    def reach(self, x):
+        missing = x - len(self.chars)
+        if missing > 0:
+            self.chars += [" "] * missing
+            self.styles += [PLAIN] * missing
 
+    def cut(self, x):
+        """Column x becomes a border: of a wide character that lies across it, nothing is left."""
+        if 0 < x < len(self.chars) and self.chars[x] == "":
+            self.chars[x - 1] = self.chars[x] = " "
+
+    def put(self, x, text, style):
+        """text: a string, or a list with one entry per column."""
+        end = x + len(text)
+        self.reach(x)
+        self.cut(x)
+        self.cut(end)
+        self.chars[x:end] = text
+        self.styles[x:end] = [style] * len(text)
+
+    def erase(self, start, end, style):
+        self.cut(start)
+        self.cut(end)
+        if style is PLAIN and end >= len(self.chars):
+            del self.chars[start:], self.styles[start:]
+        elif start < end:
+            self.put(start, " " * (end - start), style)
+
+    def runs(self, cursor=None):
+        """[(text, style, whether the cursor stands there)]."""
+        chars, styles = self.chars, self.styles
+        if cursor is not None and cursor >= len(chars):
+            missing = cursor + 1 - len(chars)
+            chars, styles = chars + [" "] * missing, styles + [PLAIN] * missing
+        cuts = [i for i in range(1, len(chars)) if styles[i] != styles[i - 1]]
+        if cursor is not None:
+            cursor -= cursor > 0 and chars[cursor] == ""         # a wide one is marked as a whole
+            behind = cursor + 1 + (chars[cursor + 1:cursor + 2] == [""])
+            cuts = sorted({*cuts, cursor, behind} - {0, len(chars)})
+        return [("".join(chars[a:b]), styles[a], a == cursor) for a, b in zip([0, *cuts], [*cuts, len(chars)]) if b > a]
+
+
+class Screen:
+    """What a console shows: takes the stream of text and escape codes and keeps the lines, those
+    that have moved out at the top too. Lines are counted from the start and keep their number, so
+    a view only has to exchange the changed ones, see take()."""
+
+    def __init__(self, cols=80, rows=25, history=5000):
+        self.cols, self.rows, self.history = max(2, cols), max(2, rows), history
+        self.first = self.top = 0          # the number of the oldest line, and of the first one on the screen
+        self._lines = [_Line() for _ in range(self.rows)]
+        self._changed = set(range(self.rows))
+        self._rest, self._cursor_was, self._news = "", None, False
+        self._reset()
+
+    def _reset(self):
+        self.x = self.y = 0
+        self.style, self._saved, self._other = PLAIN, (0, 0, PLAIN), None
+        self._full = False                 # the last column is written: the next character wraps
+        self._from, self._to = 0, self.rows - 1          # the part that scrolls
+        self._wrap = self.cursor = True
+        self.app_keys = self.bracketed = False
+
+    # ── lines ──
+    def _at(self, y):
+        self._changed.add(self.top + y)
+        return self._lines[self.top - self.first + y]
+
+    def _blank(self):
+        """The style of erased places: only the background color stays."""
+        return PLAIN if self.style[1] is None else (None, self.style[1], *PLAIN[2:])
+
+    def _scroll(self, start, end, n, delete=False):
+        """Move the lines start…end of the screen up by n (down if negative). delete: those that
+        move out at the top are gone, instead of being the newest part of the history."""
+        n = max(-(end - start + 1), min(n, end - start + 1))
+        if n > 0 and not delete and start == 0 and end == self.rows - 1 and self._other is None:
+            self._lines += [_Line() for _ in range(n)]
+            self.top += n
+            self._changed.update(range(self.top + self.rows - n, self.top + self.rows))
+            if len(self._lines) > self.history + self.rows + 500:
+                self._forget(self.top - self.history)
+            return
+        base = self.top - self.first
+        part = self._lines[base + start:base + end + 1]
+        new = [_Line() for _ in range(abs(n))]
+        self._lines[base + start:base + end + 1] = part[n:] + new if n >= 0 else new + part[:n]
+        self._changed.update(range(self.top + start, self.top + end + 1))
+
+    def _forget(self, before):
+        """Drop the lines older than this one."""
+        if before > self.first:
+            del self._lines[:before - self.first]
+            self.first = before
+
+    def forget_history(self):
+        self._forget(self.top)
+
+    def _line_feed(self):
+        self._full = False
+        if self.y == self._to:
+            self._scroll(self._from, self._to, 1)
+        elif self.y < self.rows - 1:
+            self.y += 1
+
+    # ── what arrives ──
     def feed(self, text):
-        with self._lock:
-            pending = self.pending
-            out, self._line = _strip_cmd_echo(self._line + text, pending, self._shown)
-            visible = self._line
-            m = _CMD_PROMPT_RE.fullmatch(visible) if pending else None
-            ahead = bool(pending) and isinstance(pending[0], _Ahead) and not (self._shown and not out)
-            if ahead and _CMD_PROMPT_START_RE.fullmatch(visible):
-                visible = ""
-            elif m and any(cmd.startswith(m.group(2)) or cmd.rstrip() == m.group(2).rstrip() for cmd in pending):
-                visible = "" if ahead else m.group(1)
-            result = (out + visible)[self._shown:]
-            self._shown = len(visible)
-            return result
+        """Returns what the console wants to be answered (mostly nothing)."""
+        data, pos, answers = self._rest + text, 0, []
+        while pos < len(data):
+            m = _VT_RE.match(data, pos)
+            if m is None:
+                if len(data) - pos < 4096:
+                    break                  # goes on with the next piece
+                pos += 1                   # nothing we know: drop its ESC
+                continue
+            pos = m.end()
+            if m["text"]:
+                self._write(m["text"])
+            elif m["csi"]:
+                self._csi(m["mark"], m["params"], m["csi"], answers)
+            elif m["control"]:
+                self._control(m["control"])
+            elif m["esc"]:
+                self._escape(m["esc"])
+        self._rest = data[pos:]
+        return "".join(answers)
 
-    @property
-    def holding(self):
-        """How much is held back at the moment, as a number that changes with new input."""
-        return len(self._line) if self._shown < len(self._line) else 0
+    def _write(self, text):
+        self._news = self._news or not text.isspace()
+        if text.isascii() or all(_cells(ch) == 1 for ch in text):
+            while text:
+                self._make_room(1)
+                part, text = text[:self.cols - self.x], text[self.cols - self.x:]
+                self._put(part)
+            return
+        for ch in text:
+            n = _cells(ch)
+            if n:
+                self._make_room(n)
+                self._put([ch, ""][:n])
+            else:                          # an accent, or a part of an emoji
+                line, x = self._at(self.y), self.x if self._full else self.x - 1
+                if 0 < x < len(line.chars) and line.chars[x] == "":
+                    x -= 1
+                if 0 <= x < len(line.chars) and len(line.chars[x]) < 8:
+                    line.chars[x] += ch
 
-    def release(self):
-        """Give out a prompt that was held back for an echo that didn't come (its command
-        was read by a program, e.g. `set /p`)."""
-        with self._lock:
-            if self._shown:
-                return ""
-            m = _CMD_PROMPT_RE.fullmatch(self._line)
-            visible = m.group(1) if m else self._line
-            self._shown = len(visible)
-            return visible
+    def _make_room(self, n):
+        if self._full or self.x + n > self.cols:
+            if self._wrap:
+                self.x = 0
+                self._line_feed()
+            else:
+                self.x, self._full = self.cols - n, False
 
-    def rest(self):
-        """What is still held back when the stream ends."""
-        return self._line[self._shown:]
+    def _put(self, part):
+        self._at(self.y).put(self.x, part, self.style)
+        self.x += len(part)
+        if self.x >= self.cols:
+            self.x, self._full = self.cols - 1, True
 
+    def _control(self, ch):
+        if ch == "\r":
+            self.x, self._full = 0, False
+        elif ch in "\n\v\f":
+            self._line_feed()
+        elif ch == "\b":
+            self.x, self._full = max(0, self.x - 1), False
+        elif ch == "\t":
+            self.x = min(self.cols - 1, self.x // 8 * 8 + 8)
 
-def _line_ends(text, final=False):
-    """\\r\\n → \\n. A single \\r stays: it goes back to the start of the line, as progress displays
-    do. Returns (text, rest): a \\r at the very end waits for what follows."""
-    rest = ""
-    if not final and text.endswith("\r"):
-        text = text.rstrip("\r")
-        rest = "\r"
-    return re.sub(r"\r+\n", "\n", text), rest
+    def _escape(self, ch):
+        if ch == "7":
+            self._saved = (self.x, self.y, self.style)
+        elif ch == "8":
+            self._back()
+        elif ch in "DE":
+            self.x = 0 if ch == "E" else self.x
+            self._line_feed()
+        elif ch == "M":
+            if self.y == self._from:
+                self._scroll(self._from, self._to, -1)
+            else:
+                self._go(self.x, self.y - 1)
+        elif ch == "c":
+            self._other_screen(False)
+            self._reset()
+            self._erase_screen(0, self.rows)
+
+    def _go(self, x, y):
+        self.x, self.y, self._full = max(0, min(x, self.cols - 1)), max(0, min(y, self.rows - 1)), False
+
+    def _back(self):
+        x, y, self.style = self._saved
+        self._go(x, y)
+
+    def _erase_screen(self, start, end):
+        for y in range(start, end):
+            self._at(y).erase(0, self.cols, self._blank())
+
+    def _csi(self, mark, params, code, answers):
+        if code == "m":
+            if not mark:
+                self.style = _restyle(self.style, params)
+            return
+        if mark:
+            if mark == "?" and code in "hl":
+                for number in params.split(";"):
+                    self._mode(number, code == "h")
+            return
+        p = [min(int(n or 0), 9999) for n in params.replace(":", ";").split(";")]
+        n, x, y = max(1, p[0]), self.x, self.y
+        if code in "Hf":
+            self._go((p[1] if len(p) > 1 else 1) - 1, n - 1)
+        elif code in "AF":
+            self._go(0 if code == "F" else x, max(y - n, self._from if y >= self._from else 0))
+        elif code in "BEe":
+            self._go(0 if code == "E" else x, min(y + n, self._to if y <= self._to else self.rows))
+        elif code in "Ca":
+            self._go(x + n, y)
+        elif code == "D":
+            self._go(x - n, y)
+        elif code in "G`":
+            self._go(n - 1, y)
+        elif code == "d":
+            self._go(x, n - 1)
+        elif code == "K":
+            self._at(y).erase(x if p[0] == 0 else 0, x + 1 if p[0] == 1 else self.cols, self._blank())
+        elif code == "J":
+            if p[0] == 3:
+                self.forget_history()
+            elif p[0] == 2:
+                self._erase_screen(0, self.rows)
+            elif p[0] == 1:
+                self._erase_screen(0, y)
+                self._at(y).erase(0, x + 1, self._blank())
+            else:
+                self._at(y).erase(x, self.cols, self._blank())
+                self._erase_screen(y + 1, self.rows)
+        elif code == "X":
+            self._at(y).erase(x, min(x + n, self.cols), self._blank())
+        elif code in "P@":
+            line = self._at(y)
+            n = min(n, self.cols - x)
+            line.reach(x)
+            line.cut(x)
+            if code == "P":
+                line.cut(x + n)
+                del line.chars[x:x + n], line.styles[x:x + n]
+            else:
+                line.cut(self.cols - n)
+                line.chars[x:x], line.styles[x:x] = [" "] * n, [self._blank()] * n
+                del line.chars[self.cols:], line.styles[self.cols:]
+        elif code in "LM":
+            if self._from <= y <= self._to:
+                self._scroll(y, self._to, n if code == "M" else -n, delete=True)
+                self.x = 0
+        elif code in "ST":
+            self._scroll(self._from, self._to, n if code == "S" else -n)
+        elif code == "b":
+            line = self._at(y)
+            before = self.x if self._full else self.x - 1
+            if 0 <= before < len(line.chars) and line.chars[before]:
+                self._write(line.chars[before] * min(n, self.cols * self.rows))
+        elif code == "r":
+            start, end = n - 1, min(p[1] if len(p) > 1 and p[1] else self.rows, self.rows) - 1
+            if start < end:
+                self._from, self._to = start, end
+                self._go(0, 0)
+        elif code == "s":
+            self._saved = (x, y, self.style)
+        elif code == "u":
+            self._back()
+        elif code == "c":                  # a new Windows 11 asks this first and waits for the answer
+            answers.append("\x1b[?61;6;7;21;22;28;32c")
+        elif code == "n" and p[0] in (5, 6):
+            answers.append("\x1b[0n" if p[0] == 5 else f"\x1b[{y + 1};{x + 1}R")
+
+    def _mode(self, number, on):
+        if number == "1":
+            self.app_keys = on
+        elif number == "7":
+            self._wrap = on
+        elif number == "25":
+            self.cursor = on
+        elif number == "2004":
+            self.bracketed = on
+        elif number in ("47", "1047", "1049"):
+            self._other_screen(on)
+
+    def _other_screen(self, on):
+        """Programs such as editors draw on a second screen without history, and what was there
+        before comes back at their end."""
+        if on == (self._other is not None):
+            return
+        base = self.top - self.first
+        if on:
+            self._other = self._lines[base:], (self.x, self.y, self.style)
+            self._lines[base:] = [_Line() for _ in range(self.rows)]
+        else:
+            lines, self._saved = self._other
+            self._lines[base:] = (lines + [_Line() for _ in range(self.rows)])[:self.rows]
+            self._other = None
+            self._back()
+        self._changed.update(range(self.top, self.top + self.rows))
+
+    # ── the view ──
+    def resize(self, cols, rows):
+        """The console draws its screen again after that, for the new size."""
+        cols, rows = max(2, cols), max(2, rows)
+        while self.rows > rows:            # empty lines below the cursor go first, then the upper ones move out
+            if self._other is not None or (self.y < self.rows - 1 and not "".join(self._lines[-1].chars).strip()):
+                self._lines.pop()
+            else:
+                self.top += 1
+                self.y = max(0, self.y - 1)
+            self.rows -= 1
+        while self.rows < rows:
+            self._lines.append(_Line())
+            self.rows += 1
+            self._changed.add(self.top + self.rows - 1)
+        self.cols, self._from, self._to = cols, 0, rows - 1
+        self._go(self.x, self.y)
+
+    def take(self):
+        """What a view has to draw since the last time: the lines first…end exist, `lines` are
+        those that look different: [(number, runs)]. news: whether a program has written something."""
+        end, cursor = self.top + self.rows, self.top + self.y if self.cursor else None
+        numbers = {n for n in self._changed | {cursor, self._cursor_was} if n is not None and self.first <= n < end}
+        lines = [(n, self._lines[n - self.first].runs(self.x if n == cursor else None)) for n in sorted(numbers)]
+        news, self._news, self._changed, self._cursor_was = self._news, False, set(), cursor
+        return types.SimpleNamespace(first=self.first, end=end, lines=lines, news=news, app_keys=self.app_keys)
 
 
 class ShellSession:
-    """A persistent PowerShell/CMD process with piped I/O. Output streams back
-    through on_output(text), and on_exit() follows once when the process is gone — both
-    are called from a reader thread. State (cwd, env, variables) persists across
-    commands within the session."""
+    """A shell in a console of its own, so everything runs in it as in the window of CMD or
+    PowerShell: live displays, questions, Tab, the arrow keys, Ctrl+C. `screen` is what it shows.
+    on_output(session) says that there is something new to take(), on_exit(session) follows once
+    at the end; both are called from another thread."""
 
-    def __init__(self, shell="cmd", on_output=None, on_exit=None):
-        self.shell = shell
-        self.on_output = on_output
-        self.on_exit = on_exit
-        self.alive = True
-        self._echo = _CmdEchoFilter() if shell == "cmd" else None
-        if shell == "powershell":
-            # PowerShell reads what we send in the character set its console has when it starts, so
-            # that is set first; otherwise "cd C:\\Users\\Müller" arrives garbled
-            args = [system_exe("cmd.exe"), "/d", "/c", f"{system_exe('chcp.com')} 65001>nul & {system_exe('powershell.exe')} "
-                    "-NoLogo -NoProfile -NoExit -Command -"]
-            init = ("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
-                    "try{$PSStyle.OutputRendering='PlainText'}catch{}\r\n")
-        else:
-            # echo stays on: only cmd itself knows when a program is done, so its own
-            # prompt is the one that never ends up as input of `python -i` or `set /p`
-            args = [system_exe("cmd.exe"), "/K", f"{system_exe('chcp.com')} 65001>nul"]
-            init = ""
-        env = fresh_env()
-        env["PYTHONUTF8"] = "1"            # Python children emit UTF-8 instead of cp1252
-        env["PYTHONIOENCODING"] = "utf-8"  # so tools printing box-drawing/emoji don't crash
-        env["PYTHONUNBUFFERED"] = "1"      # through a pipe their output would come in blocks of 8 KB
-        env["PROMPT"] = "$P$G"             # the form _CMD_PROMPT_RE knows
-        self.proc = subprocess.Popen(
-            args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            bufsize=0, creationflags=CREATE_NO_WINDOW, env=env)
-        self._reader = threading.Thread(target=self._read_loop, daemon=True)
-        self._reader.start()
-        if init:
-            self.send_raw(init)
+    def __init__(self, shell="cmd", cols=100, rows=30, on_output=None, on_exit=None):
+        self.shell, self.on_output, self.on_exit = shell, on_output, on_exit
+        self.alive, self.screen = True, Screen(cols, rows)
+        self._lock, self._told, self._typed = threading.Lock(), False, queue.SimpleQueue()
+        self._taken, self._ahead = threading.Event(), 0
+        self.proc = PseudoConsole(f'"{system_path("powershell.exe" if shell == "powershell" else "cmd.exe")}"', cols, rows,
+                                  env=fresh_env(), cwd=str(Path.home()))
+        for work in (self._read_loop, self._write_loop):
+            threading.Thread(target=work, daemon=True).start()
 
     def _read_loop(self):
-        # Decode incrementally so a multi-byte character split across two 4 KB reads
-        # is reassembled instead of turning into a replacement char.
-        dec, held = codecs.getincrementaldecoder("utf-8")("replace"), ""
+        dec = codecs.getincrementaldecoder("utf-8")("replace")       # a character may be cut in two
         try:
-            while True:
-                data = self.proc.stdout.read(4096)
-                text, held = _line_ends(held + dec.decode(data, final=not data), final=not data)
-                if self._echo:
-                    text = self._echo.feed(text)
-                    if not data:
-                        text += self._echo.rest()
-                if self.on_output and (text or (self._echo and self._echo.holding)):
-                    self.on_output(text)   # may be empty: then something is held back
-                if not data:
-                    break
-        except Exception:
-            pass
+            while data := self.proc.read():
+                self.show(dec.decode(data))
+                self._ahead += len(data)
+                if self._ahead > 1 << 15:  # a flood of output: let the view keep up, or the window hangs
+                    self._taken.clear()
+                    self._taken.wait(0.5)
+                    self._ahead = 0
         finally:
             self.alive = False
+            self._typed.put(None)
             if self.on_exit:
-                self.on_exit()
+                self.on_exit(self)
 
-    def send(self, command, shown=False, at_prompt=True):
-        """Send a command (or several lines) to the shell. shown=True: the app has already
-        written it on the screen, so cmd's echo of it is left out."""
-        if self._echo and shown:
-            self._echo.expect(command, at_prompt)
-        self.send_raw("".join(line + "\r\n" for line in command.split("\n")))
+    def _write_loop(self):
+        while (text := self._typed.get()) is not None:
+            self.proc.write(text.encode("utf-8", "replace"))
 
-    def held_back(self):
-        """A marker for output that is waiting (0: none), see release_held()."""
-        return self._echo.holding if self._echo else 0
+    def show(self, text):
+        """Put something on the screen, as if the shell had written it."""
+        with self._lock:
+            answer = self.screen.feed(text)
+            tell, self._told = not self._told, True
+        if answer:
+            self.write(answer)
+        if tell and self.on_output:
+            self.on_output(self)
 
-    def release_held(self):
-        return self._echo.release() if self._echo else ""
+    def take(self):
+        with self._lock:
+            self._told = False
+            new = self.screen.take()
+        self._taken.set()
+        return new
 
-    def send_raw(self, text):
-        try:
-            self.proc.stdin.write(text.encode("utf-8", "replace"))
-            self.proc.stdin.flush()
-        except Exception:
-            pass
+    def write(self, text):
+        """What the user types: characters, and escape codes for the other keys."""
+        if self.alive:
+            self._typed.put(text)
+
+    def paste(self, text):
+        text = re.sub(r"\r?\n", "\r", text).replace("\x1b", "")
+        self.write(f"\x1b[200~{text}\x1b[201~" if self.screen.bracketed else text)
+
+    def run(self, commands):
+        """Type one or more commands, each with Enter. What a program is still busy with waits."""
+        self.write("".join(line + "\r" for line in commands.split("\n")))
+
+    def resize(self, cols, rows):
+        with self._lock:
+            if (cols, rows) == (self.screen.cols, self.screen.rows):
+                return
+            self.screen.resize(cols, rows)
+        self.proc.resize(cols, rows)
+
+    def clear(self):
+        """Empty the screen, and the lines above it. May block for a moment. A program that is
+        running keeps its screen, only it knows what is on there."""
+        idle = self.alive and not self.running()
+        with self._lock:
+            self.screen.forget_history()
+        if idle:
+            self.write("\x1b")             # whatever is typed already must not become a part of "cls"
+            time.sleep(0.1)
+            self.run("cls")
+        elif self.on_output:
+            self.on_output(self)
 
     def running(self):
         """[(pid, name)] of what runs in the shell, without the shell itself."""
-        found = descendants(self.proc.pid)
-        own = {"conhost.exe"} | ({"powershell.exe"} if self.shell == "powershell" else set())
-        # the shell's own processes are the ones it started first, right below it: last in the list
-        kept = {name.lower(): pid for pid, name in found if name.lower() in own}
-        return [(pid, name) for pid, name in found if pid != kept.get(name.lower())]
+        return [(pid, name) for pid, name in descendants(self.proc.pid) if name.lower() != "conhost.exe"]
 
-    def stop(self):
-        """End what runs in the shell. Returns how many programs."""
-        return sum(end_process(pid) for pid, _ in self.running())
+    def stop(self, patience=1.5):
+        """Ctrl+C, and what is still there after a moment is ended. Blocks. Returns how many
+        programs that were."""
+        found = [pid for pid, _ in self.running()]
+        self.write("\x03")
+        end = time.monotonic() + patience
+        while found and time.monotonic() < end:
+            time.sleep(0.1)
+            found = [pid for pid, _ in self.running() if pid in found]
+        return sum(end_process(pid) for pid in found)
 
     def close(self):
-        """End the shell AND its children without blocking the caller: taskkill is only
-        started here (so it also does its work when the app exits right after), waiting
-        for it happens in a thread."""
+        """End the shell and what runs in its console. Programs with a window of their own stay
+        open, as they do when a window of CMD is closed."""
         self.alive = False
-        killer = None
-        if self.proc.poll() is None:
-            try:
-                killer = subprocess.Popen([system_exe("taskkill.exe"), "/T", "/F", "/PID", str(self.proc.pid)],
-                                          creationflags=CREATE_NO_WINDOW, stdin=subprocess.DEVNULL,
-                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except OSError:
-                pass
-
-        def finish():
-            try:
-                if killer:
-                    killer.wait(timeout=5)
-            except Exception:
-                pass
-            for step in (self.proc.kill, self.proc.stdin.close):
-                try:
-                    step()
-                except Exception:
-                    pass
-        threading.Thread(target=finish, daemon=True).start()
+        self.proc.close()
 
 
 # ── admin / elevation ──

@@ -1,6 +1,6 @@
 """Branded building blocks for l53s tool pages."""
 import _tkinter
-import re
+import os
 import textwrap
 import threading
 import time
@@ -851,8 +851,13 @@ class UiJobs:
         """Main thread: output is expected any moment, so look for it at the fast pace
         for a second even if _ui_idle_ms is higher."""
         self._ui_awake = time.monotonic() + 1
-        self._ui_cancel()
-        self._ui_timer = self.after(self._UI_MS, self._ui_drain)
+        if self._ui_timer is None or not self._ui_soon:              # don't put off one that is due anyway
+            self._ui_cancel()
+            self._ui_next(True)
+
+    def _ui_next(self, soon):
+        self._ui_soon = soon
+        self._ui_timer = self.after(self._UI_MS if soon else self._ui_idle_ms, self._ui_drain)
 
     def _ui_drain(self):
         self._ui_timer = None
@@ -873,8 +878,7 @@ class UiJobs:
                 return
         waiting = not self._ui_calls.empty()
         if self._ui_timer is None and (self._ui_open > 0 or waiting):
-            fast = waiting or time.monotonic() < self._ui_awake
-            self._ui_timer = self.after(self._UI_MS if fast else self._ui_idle_ms, self._ui_drain)
+            self._ui_next(waiting or time.monotonic() < self._ui_awake)
 
     def _ui_cancel(self):
         if self._ui_timer is not None:
@@ -951,19 +955,11 @@ class Terminal(ctk.CTkTextbox):
         for tag, color in (("prompt", C.muted), ("ok", C.accent), ("warn", C.warn), ("err", C.danger),
                            ("hl", C.accent), ("dim", C.muted), ("flash", C.accent)):
             self.tag_config(tag, foreground=color)
-        self._ansi_colors = brand.ansi_palette()
-        for code, color in self._ansi_colors.items():
-            self.tag_config("ansi_" + code, foreground=color)
         self.tag_config("copy", underline=False)
         self.tag_bind("copy", "<Enter>", lambda e: self.configure(cursor="hand2"))
         self.tag_bind("copy", "<Leave>", lambda e: self.configure(cursor="xterm"))
         self.tag_bind("copy", "<Button-1>", self._copy_clicked)
-        self._ansi_color, self._ansi_dim = None, False
-        self._ansi_buf = ""
-        self.submitted_after = ""          # what stood in front of the line sent last
-        self._column = None                # after a \r: where in the last line the output goes on
         self._progress_active = False
-        self._interactive = False
         self._links, self._link_no = {}, 0     # tag → [(event, Tcl command)] of the links on screen
         self.configure(state="disabled")
         no_flush(self._y_scrollbar)
@@ -1037,14 +1033,6 @@ class Terminal(ctk.CTkTextbox):
 
     def _put(self, text, tag=None):
         self._drop_hint()
-        if self._interactive:
-            # insert output just before the user's current input line and let the boundary move
-            # along, so whatever they are typing stays at the bottom. (Not by counting: Tcl 8.6
-            # has two characters where Python has one emoji.)
-            self.mark_gravity("input", "right")
-            self.insert("input", text, tag)
-            self.mark_gravity("input", "left")
-            return self._after_output()
         self.configure(state="normal")
         if self._progress_active:              # the live progress line has no line break yet
             self.insert("end", "\n")
@@ -1056,8 +1044,6 @@ class Terminal(ctk.CTkTextbox):
     def progress(self, text):
         """Show a single live progress line, replacing the previous one instead of
         printing a new line each time (used for download progress)."""
-        if self._interactive:
-            return self._put(text + "\n", "dim")
         self._drop_hint()
         self.configure(state="normal")
         if self._progress_active:
@@ -1105,73 +1091,6 @@ class Terminal(ctk.CTkTextbox):
             self.tag_add("flash", *found)
             self.after(300, lambda: self.winfo_exists() and self.tag_remove("flash", "1.0", "end"))
 
-    # ── typing into it ──
-    def enable_input(self, on_submit):
-        """Turn this terminal into an interactive input area: the user can click
-        in and type/paste directly; Enter submits the current line(s) via
-        on_submit(text). Already-printed output stays read-only."""
-        self._on_submit = on_submit
-        self._interactive = True
-        self.configure(state="normal")
-        self.mark_set("input", "end-1c")
-        self.mark_gravity("input", "left")
-        # a block caret; without animations it doesn't blink
-        self._textbox.configure(blockcursor=True, insertbackground=C.accent, insertontime=530,
-                                insertofftime=530 if animator(self).enabled else 0)
-        self.bind("<Return>", self._in_return)
-        self.bind("<KeyPress>", self._in_guard)
-        self.bind("<BackSpace>", self._in_backspace)
-        self.bind("<Delete>", self._in_delete)
-
-    def line_before(self):
-        """What stands on the line in front of the input — e.g. a shell's prompt."""
-        return self.get("input linestart", "input")
-
-    def _in_return(self, _):
-        text = self.get("input", "end-1c")
-        self.submitted_after = self.line_before()       # for on_submit(): the input moves on now
-        self._column = None
-        self.insert("end", "\n")               # keep the typed command visible
-        self.mark_set("input", "end-1c")
-        self.mark_set("insert", "end-1c")
-        self.jump_to_end()
-        self._on_submit(text)
-        return "break"
-
-    def _sel_touches_output(self):
-        """True if there is a selection that reaches into the read-only output region."""
-        try:
-            return bool(self.tag_ranges("sel")) and self.compare("sel.first", "<", "input")
-        except tk.TclError:
-            return False
-
-    def _in_guard(self, event):
-        # allow copy (Ctrl+C / Ctrl+Insert) and pure modifier/navigation keys through
-        ctrl = bool(event.state & 0x4)
-        if ctrl and event.keysym in ("c", "C", "Insert", "a", "A"):
-            return
-        if event.keysym in ("Left", "Right", "Up", "Down", "Home", "End",
-                            "Prior", "Next", "Shift_L", "Shift_R", "Control_L", "Control_R"):
-            return
-        # a selection that covers old output would be edited/overwritten by this key → block
-        if self._sel_touches_output():
-            return "break"
-        if self.compare("insert", "<", "input"):
-            self.mark_set("insert", "end")      # don't let typing edit old output
-        if not self._follow:
-            self.jump_to_end()
-
-    def _in_backspace(self, _):
-        if self._sel_touches_output():
-            return "break"                      # don't delete a selection reaching into output
-        if self.compare("insert", "<=", "input"):
-            return "break"                      # nothing to delete in the output region
-
-    def _in_delete(self, _):
-        # Delete removes the character to the right, so right at the boundary it's fine
-        if self._sel_touches_output() or self.compare("insert", "<", "input"):
-            return "break"
-
     def run(self, command):
         """Show a prompt line with the command in an empty terminal, or below a separator
         if the user wants to keep the output of earlier runs."""
@@ -1196,147 +1115,15 @@ class Terminal(ctk.CTkTextbox):
     def out(self, text="", tag=None):
         self._put(text + "\n", tag)
 
-    def write(self, text, tag=None):
-        """Append raw text with no added newline — for streaming a live shell."""
-        self._column = None
-        self._put(text, tag)
-
     def clear(self):
         self._drop_hint()
         self._drop_links(list(self._links))
         self.configure(state="normal")
         self.delete("1.0", "end")
         self._progress_active = False
-        self._column = None
         self._follow = True
         self._show_pill(False)
-        if self._interactive:
-            self.mark_set("input", "end-1c")
-        else:
-            self.configure(state="disabled")
-
-    def write_ansi(self, text):
-        """Append text that may contain ANSI escape codes: SGR colors become tags,
-        cursor/title/clear sequences are handled or dropped, partial escapes buffered."""
-        data = self._ansi_buf + text
-        self._ansi_buf = ""
-        i, n = 0, len(data)
-        while i < n:
-            j = data.find("\x1b", i)
-            if j == -1:
-                self._emit(data[i:])
-                break
-            if j > i:
-                self._emit(data[i:j])
-            rest = data[j:]
-            if len(rest) < 2:
-                self._ansi_buf = rest
-                return
-            if rest[1] == "[":                       # CSI
-                m = re.match(r"\x1b\[([0-9;?]*)([ -/]*[@-~])", rest)
-                if not m:
-                    if len(rest) < 32:
-                        self._ansi_buf = rest
-                        return
-                    i = j + 1
-                    continue
-                final = m.group(2)[-1]
-                if final == "m":
-                    self._apply_sgr(m.group(1))
-                elif final == "J" and m.group(1) in ("2", "3"):
-                    self.clear()
-                elif (final == "J" and m.group(1) in ("", "0")) or (final == "K" and m.group(1) in ("", "0")):
-                    self._erase_rest()
-                i = j + m.end()
-            elif rest[1] == "]":                     # OSC (window title etc.) -> drop
-                # OSC ends with BEL (\x07) or ST (ESC \). Take whichever comes first.
-                bel = data.find("\x07", j)
-                st = data.find("\x1b\\", j + 2)
-                ends = [(pos, length) for pos, length in ((bel, 1), (st, 2)) if pos != -1]
-                if not ends:
-                    if n - j < 512:
-                        self._ansi_buf = rest
-                        return
-                    i = j + 2
-                else:
-                    pos, length = min(ends, key=lambda e: e[0])
-                    i = pos + length
-            else:
-                i = j + 2                            # other short escapes -> drop
-
-    @property
-    def _ansi_tag(self):
-        return self._ansi_color or ("dim" if self._ansi_dim else None)
-
-    def _emit(self, text):
-        """Write what comes out of a program. A \\r goes back to the start of the line, and what
-        follows replaces what stands there."""
-        for i, part in enumerate(text.split("\r")):
-            if i:
-                self._column = 0
-            if self._column is not None and part:
-                line, newline, part = part.partition("\n")
-                self._overwrite(line)
-                if newline:
-                    self._column, part = None, newline + part
-            if part:
-                self._put(part, self._ansi_tag)
-
-    def _output_end(self):
-        return "input" if self._interactive else "end-1c"
-
-    def _overwrite(self, text):
-        if not text:
-            return
-        end = self._output_end()
-        column, width = self._column, len(self.get(f"{end} linestart", end))
-        self._column += len(text)
-        if column >= width:                # behind what stands there: as usual
-            return self._put(text, self._ansi_tag)
-        start = f"{self.index(f'{end} linestart')} + {column}c"
-        self.configure(state="normal")
-        self.delete(start, f"{start} + {min(len(text), width - column)}c")
-        if self._interactive:              # see _put()
-            self.mark_gravity("input", "right")
-        self.insert(start, text, self._ansi_tag)
-        if self._interactive:
-            self.mark_gravity("input", "left")
-        else:
-            self.configure(state="disabled")
-        self._after_output()
-
-    def _erase_rest(self):
-        """Delete from the cursor to the end of the output."""
-        if self._column is not None:       # otherwise the cursor is at the end
-            end = self._output_end()
-            self.configure(state="normal")
-            self.delete(f"{self.index(f'{end} linestart')} + {self._column}c", end)
-            if not self._interactive:
-                self.configure(state="disabled")
-
-    def _apply_sgr(self, params):
-        codes = [str(int(c)) if c.isdigit() else c for c in params.split(";")] if params else ["0"]
-        i = 0
-        while i < len(codes):
-            c = codes[i]
-            if c in ("38", "48"):
-                # extended color: 38;5;N (256-color) or 38;2;R;G;B (truecolor).
-                # We don't render these, but we must skip their parameters so a value
-                # like the N in 38;5;33 isn't mistaken for SGR 33 (yellow).
-                mode = codes[i + 1] if i + 1 < len(codes) else ""
-                i += 3 if mode == "5" else 5 if mode == "2" else 1
-                continue
-            if c in ("", "0"):
-                self._ansi_color, self._ansi_dim = None, False
-            elif c == "2":
-                self._ansi_dim = True
-            elif c == "22":
-                self._ansi_dim = False
-            elif c == "39":
-                self._ansi_color = None
-            elif c in self._ansi_colors:
-                self._ansi_color = "ansi_" + c
-            i += 1
+        self.configure(state="disabled")
 
     def ok(self, text):
         self.out(f"[+] {text}", "ok")
@@ -1363,6 +1150,208 @@ _tool = {"name": "tool"}
 
 def brand_tool():
     return _tool["name"]
+
+
+class Console(Terminal):
+    """The window of a console: shows its screen and passes on every key, as Windows Terminal
+    does. on_input(text, pasted) gets what the user types, on_resize(cols, rows) how much fits in;
+    show() draws what Screen.take() returns. What doesn't fit any more can be scrolled back to."""
+    # name of the key → the end of its escape code: a letter, or a number in front of "~"
+    KEYS = {"Up": "A", "Down": "B", "Right": "C", "Left": "D", "Home": "H", "End": "F",
+            "Insert": 2, "Delete": 3, "Prior": 5, "Next": 6, "F1": "P", "F2": "Q", "F3": "R", "F4": "S",
+            "F5": 15, "F6": 17, "F7": 18, "F8": 19, "F9": 20, "F10": 21, "F11": 23, "F12": 24}
+    SHIFT, CTRL, ALT = 0x1, 0x4, 0x20000 if os.name == "nt" else 0x8
+
+    def __init__(self, parent, on_input, on_resize, **kw):
+        self._on_input, self._on_resize, self._size, self._sizing = on_input, on_resize, None, None
+        super().__init__(parent, **kw)
+        self._first = self._count = 0      # the number of the line at the top of the widget, and how many there are
+        self._app_keys = False
+        self._ansi, self._styles = brand.ansi_palette(), set()
+        inner = self._textbox
+        inner.configure(spacing1=0, spacing2=0, spacing3=0, takefocus=True)
+        for event in ("<End>", "<Control-c>", "<Control-C>"):
+            inner.unbind(event)
+        inner.bind("<Key>", self._key)
+        inner.bind("<<Paste>>", self._paste)
+        inner.bind("<Button-1>", lambda e: inner.focus_set(), add="+")
+        inner.bind("<Button-3>", self._right_click)
+        for event, color in (("<FocusIn>", C.accent), ("<FocusOut>", C.line)):
+            inner.bind(event, lambda e, color=color: inner.tag_config("cursor", background=color), add="+")
+        inner.tag_config("cursor", background=C.line, foreground=C.term)
+        tk.Misc.bind(self, "<Configure>", self._fit_soon, add="+")
+
+    # ── size ──
+    def _check_if_scrollbars_needed(self, event=None, continue_loop=False):
+        """No bar at the bottom: a line is never longer than the console is wide, at most a few
+        pixels because of a character from another font."""
+        need = self._textbox.yview() != (0.0, 1.0)
+        if need != bool(self._y_scrollbar.winfo_ismapped()):
+            self._hide_y_scrollbar = not need
+            self._create_grid_for_text_and_scrollbars(re_grid_y_scrollbar=True)
+        if continue_loop:
+            self.after(self._scrollbar_update_time, lambda: self._check_if_scrollbars_needed(continue_loop=True))
+
+    def fitting(self):
+        """(columns, rows) that fit in beside the scrollbar, whether it is there now or not. None
+        before the widget has a size."""
+        if self.winfo_width() < 50 or self.winfo_height() < 30:
+            return None
+        f, about = ctk.ScalingTracker.get_widget_scaling(self), self._textbox.tk.call
+        letters = self._textbox.cget("font")             # not as a tk Font: that rounds its size
+        wide, high = int(about("font", "measure", letters, "0" * 50)) / 50, int(about("font", "metrics", letters, "-linespace"))
+        edge = f * max(self._corner_radius, self._border_width + self._border_spacing)
+        room = self.winfo_height() - 2 * edge - 2 * int(self._textbox.cget("pady"))
+        rows = max(3, int(room / high))
+        # what is left over goes above the text: a part of a line would look out there
+        self._textbox.grid_configure(pady=(round(edge + max(0, room - rows * high)), 0))
+        bar = f * self._y_scrollbar.cget("width") + 6
+        return max(20, int((self.winfo_width() - 2 * edge - bar - 4) / wide)), rows
+
+    def _fit_soon(self, _=None):
+        if self._sizing is not None:
+            self.after_cancel(self._sizing)
+        self._sizing = self.after(120, self._fit)        # not for every pixel while the window is dragged
+
+    def _fit(self):
+        self._sizing = None
+        size = self.fitting()
+        if size and size != self._size:
+            self._size = size
+            self._on_resize(*size)
+
+    # ── what the console shows ──
+    def reset(self):
+        """Empty, for another console."""
+        self.clear()
+        self._first = self._count = 0
+
+    def _tags(self, style, cursor):
+        if cursor:
+            return ("cursor",)
+        if not any(style):                 # also 0: black letters, but they are not False
+            if style[0] is None and style[1] is None:
+                return ()
+        name = "vt" + repr(style)
+        if name not in self._styles:
+            self._styles.add(name)
+            fg, bg = brand.console_colors(self._ansi, *style[:4], style[5])
+            look = {"foreground": fg} if fg else {}
+            if bg:
+                look["background"] = bg
+            self._textbox.tag_config(name, underline=style[4], overstrike=style[6], **look)
+            for above in ("cursor", "sel"):
+                self._textbox.tag_raise(above)
+        return (name,)
+
+    def show(self, screen):
+        """Draw what has changed."""
+        inner, first, lines = self._textbox, self._first, screen.lines
+        self._app_keys = screen.app_keys
+        self._drop_hint()
+        inner.configure(state="normal")
+        if self._count and screen.first >= first + self._count:
+            inner.delete("1.0", "end")
+            self._count = 0
+        elif screen.first > first and self._count:
+            inner.delete("1.0", f"{screen.first - first + 1}.0")
+            self._count -= screen.first - first
+        first = self._first = max(first, screen.first) if self._count else screen.first
+        end = first + self._count
+        if screen.end < end:               # the window has become lower
+            inner.delete(f"{screen.end - first}.0 lineend", "end-1c")
+            end, self._count = screen.end, screen.end - first
+        new = []
+        for number, runs in lines:
+            content = [part for text, style, cursor in runs for part in (text, self._tags(style, cursor))]
+            if number >= end:
+                new += ["\n", (), *content] if new or self._count else content
+                self._count += 1
+            else:
+                at = f"{number - first + 1}.0"
+                inner.delete(at, f"{at} lineend")
+                if content:
+                    inner.insert(at, *content)
+        if new:
+            inner.insert("end-1c", *new)
+        inner.configure(state="disabled")
+        if self._follow:
+            inner.see("end")
+            inner.xview_moveto(0)
+        elif new:
+            self._show_pill(True)
+
+    # ── keys ──
+    def _code(self, event):
+        """What a terminal sends for this key; None: it isn't one for the console."""
+        key, char, state = event.keysym, event.char, event.state
+        shift, ctrl, alt = bool(state & self.SHIFT), bool(state & self.CTRL), bool(state & self.ALT)
+        if ctrl and alt and char and char.isprintable():
+            return char                    # AltGr: @ \\ | € { [ ] }
+        if key == "F1" or (key in ("Left", "F4") and alt) or (key in ("Tab", "ISO_Left_Tab") and ctrl):
+            return None                    # keys of the app (see keys.SHORTCUTS) and of Windows
+        if key == "Return" or key == "KP_Enter":
+            return "\r"
+        if key == "BackSpace":
+            return "\x08" if ctrl else "\x7f"
+        if key == "ISO_Left_Tab" or (key == "Tab" and shift):
+            return "\x1b[Z"
+        if key in self.KEYS:
+            end, more = self.KEYS[key], 1 + shift + 2 * alt + 4 * ctrl
+            if isinstance(end, int):
+                return f"\x1b[{end};{more}~" if more > 1 else f"\x1b[{end}~"
+            if more > 1:
+                return f"\x1b[1;{more}{end}"
+            return ("\x1bO" if self._app_keys or end in "PQRS" else "\x1b[") + end
+        if ctrl:
+            if key == "space":
+                return "\x00"
+            return char if char and char < " " and key.lower() not in ("k", "f") else None
+        if not char:
+            return None
+        return "\x1b" + char if alt else char
+
+    def _key(self, event):
+        ctrl, chosen = event.state & self.CTRL, self._textbox.tag_ranges("sel")
+        key = event.keysym.lower()
+        if ctrl and (key == "insert" or key == "c" and (chosen or event.state & self.SHIFT)):
+            self._copy()
+            return "break"
+        if key == "insert" and event.state & self.SHIFT or key == "v" and ctrl and event.char == "\x16":
+            return self._paste()
+        code = self._code(event)
+        if code is None:
+            return None
+        self._textbox.tag_remove("sel", "1.0", "end")
+        self.jump_to_end()
+        self._on_input(code, False)
+        return "break"
+
+    def _copy(self):
+        chosen = self._textbox.tag_ranges("sel")
+        if chosen:
+            self.clipboard_clear()         # a console fills its lines up with spaces
+            self.clipboard_append("\n".join(line.rstrip() for line in self._textbox.get(*chosen).split("\n")))
+            self._textbox.tag_remove("sel", "1.0", "end")
+
+    def _paste(self, _=None):
+        try:
+            text = self.clipboard_get()
+        except tk.TclError:                # empty, or a picture
+            text = ""
+        if text:
+            self.jump_to_end()
+            self._on_input(text, True)
+        return "break"
+
+    def _right_click(self, _):
+        """As in every console: copies what is selected, otherwise pastes."""
+        self._textbox.focus_set()
+        if self._textbox.tag_ranges("sel"):
+            self._copy()
+        else:
+            self._paste()
+        return "break"
 
 
 class ScrollFrame(ctk.CTkScrollableFrame):
@@ -1764,7 +1753,7 @@ class Page(UiJobs, ctk.CTkFrame):
 
     def _job_failed(self, error):
         super()._job_failed(error)         # the message goes away, so keep it in the terminal too
-        if self.term is not None and not self.term._interactive:
+        if self.term is not None and not isinstance(self.term, Console):
             self.term.error(error)
 
     def cancelled(self):
