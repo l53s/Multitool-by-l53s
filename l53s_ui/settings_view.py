@@ -181,7 +181,7 @@ class SettingsView(ctk.CTkFrame):
 
     def apply(self):
         """Take over the staged appearance and rebuild the window with it."""
-        if not self.dirty():
+        if not self.dirty() or not self.app.may_reload():
             return
         p, saved = self.pending, True
         if p["lang"] != i18n.current:

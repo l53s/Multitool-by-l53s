@@ -3,9 +3,9 @@ import colorsys
 
 # Two base palettes. Dark is the classic l53s terminal look; light is a clean white mode.
 DARK = {"bg": "#07090a", "panel": "#0c1013", "panel2": "#131a1f", "term": "#040606",
-        "text": "#c9d1d9", "muted": "#5f6e76", "warn": "#ffb000", "danger": "#ff3b5c"}
+        "text": "#c9d1d9", "muted": "#79858c", "warn": "#ffb000", "danger": "#ff3b5c"}
 LIGHT = {"bg": "#f1f2f4", "panel": "#ffffff", "panel2": "#e8eaee", "term": "#f6f7f9",
-         "text": "#13161a", "muted": "#515963", "warn": "#b26a00", "danger": "#d11a3a"}
+         "text": "#13161a", "muted": "#515963", "warn": "#995b00", "danger": "#cd1939"}
 PALETTES = {"dark": DARK, "light": LIGHT}
 
 # Each scheme is defined for the dark theme; the light variants are derived from the accent.
@@ -72,16 +72,24 @@ def readable(hexc, background, ratio=READABLE):
     return target
 
 
+def readable_on(hexc, backgrounds):
+    """The nearest shade of hexc that is readable on all of these."""
+    for background in sorted(backgrounds, key=lambda b: contrast_ratio(hexc, b)):
+        hexc = readable(hexc, background)
+    return hexc
+
+
 def scheme_display(name, light):
-    """Accent set of a scheme: the raw dark set, or a derived light set."""
-    s = SCHEMES[name]
-    if not light:
-        return s
-    if name == "mono":
-        return {"accent": "#2f363d", "dim": "#c9ced4", "tint": "#eceef1", "hover": "#e1e4e8"}
-    a = s["accent"]
-    return {"accent": _with_l(a, 0.40, 1.1), "dim": _with_l(a, 0.74, 0.9),
-            "tint": _with_l(a, 0.93, 0.9), "hover": _with_l(a, 0.86, 0.95)}
+    """Accent set of a scheme: the raw dark set, or a derived light set. The accent is made
+    readable wherever text in it stands."""
+    s, pal = SCHEMES[name], PALETTES["light" if light else "dark"]
+    if light and name == "mono":
+        s = {"accent": "#2f363d", "dim": "#c9ced4", "tint": "#eceef1", "hover": "#e1e4e8"}
+    elif light:
+        a = s["accent"]
+        s = {"accent": _with_l(a, 0.40, 1.1), "dim": _with_l(a, 0.74, 0.9),
+             "tint": _with_l(a, 0.93, 0.9), "hover": _with_l(a, 0.86, 0.95)}
+    return {**s, "accent": readable_on(s["accent"], [pal[k] for k in ("bg", "panel", "panel2", "term")] + [s["tint"], s["hover"]])}
 
 
 def ansi_palette(mode, accent):

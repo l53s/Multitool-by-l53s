@@ -6,6 +6,7 @@ import copy
 import json
 import os
 import re
+import time
 from pathlib import Path
 
 DATA_DIR = Path(os.environ.get("APPDATA") or Path.home()) / "l53s"
@@ -16,13 +17,13 @@ def data_file(name):
 
 
 def atomic_write(path, text):
-    """Write text to path via a temp file + replace, so a crash mid-write can't leave a
-    truncated file behind. Creates the folder if needed. Raises OSError on failure."""
+    """Write text (or bytes) to path via a temp file + replace, so a crash mid-write can't
+    leave a truncated file behind. Creates the folder if needed. Raises OSError on failure."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     try:
-        tmp.write_text(text, encoding="utf-8")
+        tmp.write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
         os.replace(tmp, path)
     except OSError:
         try:
@@ -32,13 +33,64 @@ def atomic_write(path, text):
         raise
 
 
-def read_json_dict(path):
-    """The JSON object stored in path, or None if it is missing, broken or not an object."""
+_TRIES, _WAIT = 5, 0.1       # a virus scanner or OneDrive holds a file only for a moment
+
+
+def read_json(path, kind=dict):
+    """(what is stored in path, state). state: "ok", "missing", "broken" (no JSON, or something
+    else than a `kind`) or "locked" (it is there but can't be read now); without "ok" the
+    first value is None."""
+    for i in range(_TRIES):
+        try:
+            raw = Path(path).read_bytes()
+            break
+        except FileNotFoundError:
+            return None, "missing"
+        except OSError:
+            if i + 1 < _TRIES:
+                time.sleep(_WAIT)
+    else:
+        return None, "locked"
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
+        data = json.loads(raw.decode("utf-8-sig"))       # editors like to put a BOM in front
+    except (ValueError, RecursionError):
+        return None, "broken"
+    return (data, "ok") if isinstance(data, kind) else (None, "broken")
+
+
+def read_json_dict(path):
+    """The JSON object stored in path, or None if there is none that can be used."""
+    return read_json(path)[0]
+
+
+# What the user has to be told: (file name, "broken" | "locked", new name of a broken file).
+problems = []
+BROKEN = ".broken-"
+
+
+def open_json(path, kind=dict):
+    """Read a file that will be written again later. Returns (data or None, whether it may be
+    written). A broken file is put aside instead of being replaced by the default values; one
+    that can't be read stays as it is, and so must not be written. Both go to `problems`."""
+    path = Path(path)
+    data, state = read_json(path, kind)
+    if state in ("ok", "missing"):
+        return data, True
+    aside = None
+    if state == "broken":
+        aside = path.with_name(path.name + BROKEN + time.strftime("%Y%m%d-%H%M%S"))
+        n = 1
+        while aside.exists():
+            n += 1
+            aside = path.with_name(f"{path.name}{BROKEN}{time.strftime('%Y%m%d-%H%M%S')}-{n}")
+        try:
+            os.rename(path, aside)
+        except OSError:
+            aside, state = None, "locked"
+    problem = (path.name, state, aside.name if aside else "")
+    if problem not in problems:
+        problems.append(problem)
+    return None, state == "broken"
 
 
 # ── settings that belong to one tool only ──
@@ -53,7 +105,7 @@ TOOL_DEFAULTS = {
     "motion": "normal", "start_page": "last", "last_page": "",
     "confirm_recycle": True, "confirm_temp": True, "confirm_sort": True,
     "notify_done": "flash", "clock": "24h",
-    "term_keep_output": False, "term_default_shell": "cmd", "term_history": True, "term_history_items": [],
+    "term_keep_output": False, "term_default_shell": "cmd", "term_history": False, "term_history_items": [],
     "prebuild_pages": True, "remember_window": True, "window": {},
     "tooltips": True,
     "temp_age": "24h", "cam_watch": False, "wifi_watch": False,
@@ -133,6 +185,7 @@ class ToolSettings(dict):
         super().__init__(copy.deepcopy(TOOL_DEFAULTS))
         self.stored = set()                # the keys that were really in the file
         self.locked = False                # True after an uninstall: never write the file again
+        self.readable = True               # False: the file is there but couldn't be read
         self.file = data_file(tool_settings_name(tool))
 
     def load(self, migrate=False):
@@ -144,7 +197,8 @@ class ToolSettings(dict):
         self.stored = set()
         if migrate and not self.file.exists():
             return self._migrate()
-        self._take(read_json_dict(self.file) or {})
+        data, self.readable = open_json(self.file)
+        self._take(data or {})
 
     def _take(self, data):
         for key in TOOL_DEFAULTS:
@@ -167,7 +221,7 @@ class ToolSettings(dict):
 
     def save(self):
         """Store the settings. Returns False if they could not be written."""
-        if self.locked:
+        if self.locked or not self.readable:       # not readable: the user knows it from `problems`
             return True
         try:
             # only the settings that exist today, so a removed one also leaves the file

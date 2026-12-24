@@ -10,6 +10,7 @@ import hashlib
 import io
 import ipaddress
 import os
+import queue
 import re
 import shutil
 import struct
@@ -17,14 +18,14 @@ import subprocess
 import tempfile
 import threading
 import time
-import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 from xml.sax.saxutils import escape
 
+from core import fetch, launch_target_exists
 from l53s_ui.jobs import check_cancel
-from l53s_ui.winapi import CREATE_NO_WINDOW
+from l53s_ui.winapi import dll, processes, run_hidden, system_path, windows_dir
 
 u32, u16, u64, ptr = ctypes.c_uint32, ctypes.c_uint16, ctypes.c_uint64, ctypes.c_void_p
 
@@ -35,7 +36,7 @@ class GuardError(RuntimeError):
 
 @functools.lru_cache(maxsize=None)
 def _dll(name):
-    return ctypes.WinDLL(name, use_last_error=True)
+    return dll(name)
 
 
 @functools.lru_cache(maxsize=None)
@@ -47,11 +48,10 @@ def _func(dll, name, restype, *argtypes):
     return f
 
 
-def _run(*args, timeout=20):
+def _run(program, *args):
     """Run a console program hidden. Returns (exit code, output)."""
-    r = subprocess.run(args, capture_output=True, text=True, encoding="oem" if os.name == "nt" else None,
-                       errors="replace", creationflags=CREATE_NO_WINDOW, timeout=timeout)
-    return r.returncode, ((r.stdout or "") + (r.stderr or "")).strip()
+    code, out, err = run_hidden(program, *args)
+    return code, (out + err).strip()
 
 
 # ── connections and open ports ──
@@ -102,28 +102,10 @@ def parse_rows(raw, proto, v6):
     return out
 
 
-class _PROCESSENTRY(ctypes.Structure):
-    _fields_ = [("dwSize", u32), ("cntUsage", u32), ("pid", u32), ("heap", ctypes.c_size_t), ("module", u32),
-                ("threads", u32), ("parent", u32), ("prio", ctypes.c_long), ("flags", u32), ("exe", ctypes.c_wchar * 260)]
-
-
 def process_names():
     """pid → program name of everything that runs (works without administrator rights)."""
-    k32 = _dll("kernel32")
-    snap = _func(k32, "CreateToolhelp32Snapshot", ptr, u32, u32)(2, 0)
-    if snap in (None, ctypes.c_void_p(-1).value):
-        return {}
-    first = _func(k32, "Process32FirstW", ctypes.c_int, ptr, ptr)
-    following = _func(k32, "Process32NextW", ctypes.c_int, ptr, ptr)
-    e, names = _PROCESSENTRY(), {}
-    e.dwSize = ctypes.sizeof(e)
-    ok = first(snap, ctypes.byref(e))
-    while ok:
-        names[e.pid] = e.exe
-        ok = following(snap, ctypes.byref(e))
-    _func(k32, "CloseHandle", ctypes.c_int, ptr)(snap)
-    names[0], names[4] = "System Idle", "System"
-    return names
+    names = {pid: name for pid, _, name in processes()}
+    return {**names, 0: "System Idle", 4: "System"} if names else {}
 
 
 def connections():
@@ -276,15 +258,7 @@ def parse_driver_list(xml):
 
 def download_driver_list(cancel=None):
     """Fetch the current list from Microsoft."""
-    req = urllib.request.Request(DRIVER_LIST_URL, headers={"User-Agent": "l53s-multitool"})
-    data = io.BytesIO()
-    with urllib.request.urlopen(req, timeout=30) as r:
-        while chunk := r.read(1 << 16):
-            check_cancel(cancel)
-            data.write(chunk)
-            if data.tell() > 50 << 20:
-                raise GuardError("drv_badlist")
-    return read_driver_zip(data)
+    return read_driver_zip(io.BytesIO(fetch(DRIVER_LIST_URL, timeout=30, limit=50 << 20, total=600, cancel=cancel)))
 
 
 def read_driver_zip(file):
@@ -362,7 +336,7 @@ def file_version(path):
 
 def driver_path(image, name, windir=None):
     """The real path of a service's ImagePath."""
-    windir = windir or os.environ.get("SystemRoot", r"C:\Windows")
+    windir = windir or windows_dir()
     p = (image or "").strip().strip('"')
     if not p:
         return windir + rf"\System32\drivers\{name}.sys"
@@ -395,7 +369,7 @@ def installed_drivers():
                 continue
             path = driver_path(image, name)
             files.setdefault(os.path.normcase(path), path)
-    folder = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "drivers"
+    folder = Path(windows_dir()) / "System32" / "drivers"
     for f in folder.glob("*.sys"):
         files.setdefault(os.path.normcase(str(f)), str(f))
     return sorted((f for f in files.values() if os.path.isfile(f)), key=str.lower)
@@ -667,7 +641,7 @@ def wifi_cards():
 
 def set_random_mac(name, on):
     """Turn random hardware addresses on or off for an adapter, for new connections."""
-    code, text = _run("netsh", "wlan", "set", "randomization", f"enabled={'yes' if on else 'no'}", f"interface={name}")
+    code, text = _run("netsh.exe", "wlan", "set", "randomization", f"enabled={'yes' if on else 'no'}", f"interface={name}")
     if code:
         raise OSError(text or f"netsh {code}")
     return text
@@ -675,7 +649,7 @@ def set_random_mac(name, on):
 
 # ── Windows Sandbox ──
 def sandbox_exe():
-    p = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsSandbox.exe"
+    p = Path(system_path("WindowsSandbox.exe"))
     return p if p.is_file() else None
 
 
@@ -736,16 +710,40 @@ def _menu_key(ext):
     return rf"Software\Classes\SystemFileAssociations\{ext}\shell\l53s.multitool.sandbox"
 
 
-def sandbox_menu_enabled():
-    """True if the entry is there for all SANDBOX_TYPES."""
+def _menu_commands():
+    """What the entries start now, one for each of SANDBOX_TYPES that has one."""
+    found = []
     try:
         import winreg
-        for ext in SANDBOX_TYPES:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _menu_key(ext) + r"\command"):
-                pass
-        return True
-    except (ImportError, OSError):
+    except ImportError:
+        return found
+    for ext in SANDBOX_TYPES:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _menu_key(ext) + r"\command") as k:
+                found.append(winreg.QueryValue(k, None))
+        except OSError:
+            pass
+    return found
+
+
+def _menu_command(launch):
+    return f'{launch} --sandbox "%1"'
+
+
+def sandbox_menu_enabled(launch=None):
+    """True if the entry is there for all SANDBOX_TYPES and starts this program."""
+    found = _menu_commands()
+    return len(found) == len(SANDBOX_TYPES) and (launch is None or all(c == _menu_command(launch) for c in found))
+
+
+def repair_sandbox_menu(launch, text):
+    """The program was moved: let the entry point to where it is now. Not if the entry belongs
+    to another copy that still exists. True if something was changed."""
+    found = _menu_commands()
+    if not found or sandbox_menu_enabled(launch) or any(launch_target_exists(c) for c in found):
         return False
+    set_sandbox_menu(True, launch, text)
+    return True
 
 
 def set_sandbox_menu(on, launch="", text=""):
@@ -766,7 +764,7 @@ def set_sandbox_menu(on, launch="", text=""):
             if icon:
                 winreg.SetValueEx(k, "Icon", 0, winreg.REG_SZ, str(icon))
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key + r"\command") as k:
-            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, f'{launch} --sandbox "%1"')
+            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, _menu_command(launch))
 
 
 # ── camera and microphone ──
@@ -824,7 +822,18 @@ def device_use():
     for device in DEVICES:
         for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
             walk(root, _CONSENT + "\\" + device, device)
-    return out
+    return without_crashed(out, process_names) if any(u["until"] is None for u in out) else out
+
+
+def without_crashed(uses, running):
+    """A program that crashes never says that it is done with the camera. So one that isn't
+    running any more doesn't use it either. running() → {pid: name}. Only for classic programs:
+    the entries of store apps don't tell what their program is called."""
+    names = {name.lower() for name in running().values()}
+    if not names:
+        return uses                        # Windows didn't say what is running
+    return [{**u, "until": u["since"]} if u["until"] is None and "#" in u["key"] and u["app"].lower() not in names else u
+            for u in uses]
 
 
 def newly_active(before, uses):
@@ -851,17 +860,33 @@ def firewall_on():
         return None
 
 
-def internet_blocked():
-    """True if our firewall rule exists. It only exists while the internet is blocked."""
+def _rule_stored():
+    """Whether the rule is in the list where Windows stores them, None if that can't be read."""
     try:
-        code, text = _run("netsh", "advfirewall", "firewall", "show", "rule", f"name={RULE}")
-        return code == 0 and RULE in text
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\SharedAccess"
+                            r"\Parameters\FirewallPolicy\FirewallRules") as k:
+            return any(f"|Name={RULE}|" in str(winreg.EnumValue(k, i)[1]) for i in range(winreg.QueryInfoKey(k)[1]))
+    except (ImportError, OSError):
+        return None
+
+
+def internet_blocked():
+    """True if our firewall rule exists: it only does while the internet is blocked. False if
+    it doesn't, None if Windows gives no answer — which is no "no"."""
+    try:
+        code, text = _run("netsh.exe", "advfirewall", "firewall", "show", "rule", f"name={RULE}")
     except (OSError, subprocess.SubprocessError):
-        return False
+        return _rule_stored()
+    if code == 0:
+        return RULE in text
+    # 1 means "no such rule", but also "the firewall service doesn't answer"
+    stored = _rule_stored()
+    return False if stored is None and code == 1 else stored
 
 
 def block_internet():
-    code, text = _run("netsh", "advfirewall", "firewall", "add", "rule", f"name={RULE}", "dir=out", "action=block",
+    code, text = _run("netsh.exe", "advfirewall", "firewall", "add", "rule", f"name={RULE}", "dir=out", "action=block",
                       "enable=yes", "profile=any", "remoteip=any")
     if code:
         raise OSError(text or f"netsh {code}")
@@ -872,16 +897,16 @@ def allow_internet(elevate=False):
     args = f'advfirewall firewall delete rule name="{RULE}"'
     if elevate:
         code = _func(_dll("shell32"), "ShellExecuteW", ctypes.c_ssize_t, ptr, *(ctypes.c_wchar_p,) * 4, ctypes.c_int)(
-            None, "runas", "netsh", args, None, 0)
+            None, "runas", system_path("netsh.exe"), args, None, 0)
         if code <= 32:
             raise GuardError("need_admin")
         for _ in range(40):                # it runs on its own, so look for the result
-            if not internet_blocked():
+            if internet_blocked() is False:
                 return
             time.sleep(0.25)
         raise GuardError("ks_release_fail")
-    code, text = _run("netsh", "advfirewall", "firewall", "delete", "rule", f"name={RULE}")
-    if code and internet_blocked():
+    code, text = _run("netsh.exe", "advfirewall", "firewall", "delete", "rule", f"name={RULE}")
+    if code and internet_blocked() is not False:
         raise OSError(text or f"netsh {code}")
 
 
@@ -909,8 +934,11 @@ class _AddressChange:
         self.open = self._notify(ctypes.byref(self.handle), ctypes.byref(self.over)) in (self._PENDING, self._OK)
 
     def __call__(self, seconds):
-        if self._wait(self.event, int(seconds * 1000)) == 0:
+        code = self._wait(self.event, int(seconds * 1000))
+        if code == 0:
             self._ask()
+        elif code == 0xFFFFFFFF:           # WAIT_FAILED comes back at once, again and again
+            raise OSError(ctypes.get_last_error(), "WaitForSingleObject")
 
     def close(self):
         """Give everything back, but only once the last request has certainly ended: until then
@@ -932,8 +960,11 @@ class KillSwitch:
 
     States: "off" → arm() → "armed" → connection lost → "blocked" → release() → "off". It never
     unblocks by itself: that is the user's decision. on_change(state, error) is called from
-    the watching thread."""
-    POLL = 0.5
+    the watching thread, whatever ends it: nobody may believe to be protected and isn't.
+
+    One thread asks Windows, another one decides, so a question without an answer doesn't stop
+    the decision: after SILENCE seconds it is taken for a lost connection."""
+    POLL, SILENCE = 0.5, 5.0
 
     def __init__(self, is_up=adapter_up, block=block_internet, allow=allow_internet, waiter=_AddressChange):
         self._is_up, self._block, self._allow, self._waiter = is_up, block, allow, waiter
@@ -947,34 +978,63 @@ class KillSwitch:
         with self._lock:
             self._run += 1
             run, self.state, self.adapter = self._run, "armed", adapter
-        threading.Thread(target=self._watch, args=(run, adapter["id"], on_change), daemon=True).start()
+        answers = queue.Queue()
+        threading.Thread(target=self._look, args=(run, adapter["id"], answers), daemon=True).start()
+        threading.Thread(target=self._watch, args=(run, answers, on_change), daemon=True).start()
 
-    def _watch(self, run, adapter_id, on_change):
+    def _armed(self, run):
+        return run == self._run and self.state == "armed"
+
+    def _look(self, run, adapter_id, answers):
+        """Ask again and again whether the adapter is up: True, False or None (no answer)."""
         wait = None
         try:
             wait = self._waiter()
         except Exception:
             pass                           # then it only looks twice a second
-        try:
-            while run == self._run and self.state == "armed":
-                try:
-                    up = self._is_up(adapter_id)
-                except OSError:
-                    up = True              # Windows didn't answer: that is no lost connection
-                if not up:
-                    with self._lock:
-                        if run != self._run or self.state != "armed":
-                            return
-                        try:
-                            self._block()
-                            self.state, error = "blocked", None
-                        except Exception as e:
-                            self.state, error = "off", e
-                    return on_change(self.state, error)
+        while self._armed(run):
+            try:
+                answers.put(bool(self._is_up(adapter_id)))
+            except Exception:
+                answers.put(None)
+            try:
                 wait(self.POLL) if wait else time.sleep(self.POLL)
-        finally:
+            except Exception:
+                wait = self._give_back(wait)
+                time.sleep(self.POLL)
+        self._give_back(wait)
+
+    @staticmethod
+    def _give_back(wait):
+        try:
             if hasattr(wait, "close"):
                 wait.close()
+        except Exception:
+            pass
+
+    def _watch(self, run, answers, on_change):
+        silent, step = 0.0, self.POLL / 2
+        while self._armed(run):
+            asked = time.monotonic()
+            try:
+                up = answers.get(timeout=step)
+            except queue.Empty:
+                up = None
+            # at most two steps at a time: after standby the clock jumps, but nobody was silent
+            silent = 0.0 if up else silent + min(time.monotonic() - asked, 2 * step)
+            if up is False or silent >= self.SILENCE:
+                return self._lost(run, None if up is False else GuardError("ks_silent"), on_change)
+
+    def _lost(self, run, reason, on_change):
+        with self._lock:
+            if not self._armed(run):
+                return
+            try:
+                self._block()
+                self.state = "blocked"
+            except Exception as e:
+                self.state, reason = "off", e
+        on_change(self.state, reason)
 
     def disarm(self):
         """Stop watching. A block that is already active stays."""
@@ -996,9 +1056,12 @@ def uninstall(switch, settings, remove, elevate=False):
     touched and the reason is raised: the program is the only easy way to get rid of it."""
     try:
         switch.disarm()                    # or it could still block in the last moment
-        if switch.state == "blocked" or internet_blocked():
+        blocked = switch.state == "blocked" or internet_blocked()
+        if blocked is None:
+            raise GuardError("ks_unknown")
+        if blocked:
             switch.release(elevate)
-            if internet_blocked():
+            if internet_blocked() is not False:
                 raise GuardError("ks_release_fail")
     except Exception:
         settings.locked = False            # the app goes on and has to save its settings again

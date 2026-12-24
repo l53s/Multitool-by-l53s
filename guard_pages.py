@@ -1,12 +1,8 @@
 """The modules around security and monitoring, and the watchers behind them that go on
 working while another page is shown."""
-import os
-import subprocess
 import threading
 import time
 from pathlib import Path
-from tkinter import filedialog
-
 import customtkinter as ctk
 
 import core
@@ -18,6 +14,7 @@ from l53s_ui.brand import C
 from l53s_ui.errors import error_detail
 from l53s_ui.jobs import Repeat
 from l53s_ui.widgets import ask, auto_wrap
+from l53s_ui.winapi import explore, system_path
 
 
 # ── watchers ──
@@ -45,7 +42,7 @@ class Guards:
         self.app.bg(guard.internet_blocked, self._found_block, failed=lambda e: None)
 
     def _found_block(self, blocked):
-        self.blocked_before = blocked and self.switch.state == "off"
+        self.blocked_before = bool(blocked) and self.switch.state == "off"
         if self.blocked_before:
             self.app.notify_user(t("killswitch"), t("ks_still"), True)
         self.changed("killswitch")
@@ -119,8 +116,8 @@ class Guards:
 
     def _lost(self, state, error):
         self.app.ui_end()
-        if state == "blocked":
-            self.app.notify_user(t("killswitch"), t("ks_blocked"), True)
+        if state == "blocked":             # the error says why, if the VPN hasn't just dropped
+            self.app.notify_user(t("killswitch"), t(str(error)) if error else t("ks_blocked"), True)
         else:
             self.app.notify_user(t("killswitch"), t("ks_block_fail", error), True)
         self.changed("killswitch")
@@ -152,15 +149,17 @@ class Guards:
 
 
 def restart_as_admin(page):
-    """Ask, then restart the whole app with administrator rights."""
-    if not page.confirm(t("trm_admin_q")):
-        return
+    """Ask, then restart the whole app with administrator rights. False if it goes on as it is."""
+    app = page._root()
+    if not page.confirm(t("trm_admin_q")) or not app.may_leave():
+        return False
     try:
         core.relaunch_as_admin()
     except Exception as e:
-        return page._job_failed(e)
-    app = page._root()
+        page._job_failed(e)
+        return False
     app.after(200, app.destroy)
+    return True
 
 
 class GuardPage(Page):
@@ -274,9 +273,9 @@ class FolderSizePage(GuardPage):
         self.data = self.at = None
 
     def scan(self):
-        folder = self.get_folder(self.folder)
-        if not folder:
-            return
+        self.with_folder(self.folder, self._scan, self.btn)
+
+    def _scan(self, folder):
         self.term.clear()
         self.term.run(f'du "{folder}"')
         self.term.info(t("working"))
@@ -362,6 +361,8 @@ class ConnectionsPage(GuardPage):
         self.note.configure(text="// " + t("cn_ports_note" if ports else "cn_out_note"))
 
         def done(conns):
+            if ports != (self.mode.get() == t("cn_ports")):
+                return self.load()         # the user has switched while it was looking
             data = guard.listening(conns) if ports else guard.outgoing(conns)
             if quiet and (ports, data) == self._shown:
                 return                     # nothing new: leave the list and its position alone
@@ -442,7 +443,7 @@ class DriversPage(GuardPage):
             if unread:
                 self.term.info(t("drv_unread", unread))
         self.bg(work, done, busy=self.btn, cancel=threading.Event(), cancelled=self.cancelled, failed=self.fail,
-                text=t("job_check"))
+                text=t("job_drivers"))
 
 
 class WifiPage(GuardPage):
@@ -546,7 +547,7 @@ class WifiPage(GuardPage):
 
     def _open_uri(self, uri):
         try:
-            subprocess.Popen(["explorer", uri])
+            explore(uri)
         except OSError as e:
             self._job_failed(e)
 
@@ -558,48 +559,40 @@ class SandboxPage(GuardPage):
     def build(self):
         p = self.panel()
         there = guard.sandbox_exe() is not None
-        r = self.row(p, (tokens.SPACE_L, tokens.SPACE_S))
-        self.field(r, "FILE")
-        button(r, t("pickfile"), self.pick, kind="ghost", height=tokens.H_CONTROL).pack(
-            side="right", padx=(tokens.SPACE_S, 0))
-        self.file = ctk.CTkEntry(r, height=tokens.H_CONTROL)
-        self.file.pack(side="left", fill="x", expand=True)
-        self.initial_focus = self.file
+        self.file = self.file_row(p, filetypes=[("exe, msi, bat, cmd", "*.exe *.msi *.bat *.cmd")],
+                                  pady=(tokens.SPACE_L, tokens.SPACE_S))
+        self.initial_focus = self.file.entry
         self.net = self.switch_row(p, "sbx_net", False, lambda on: None, (0, 0))
         self.note_line(p, "// " + t("sbx_note"), (tokens.SPACE_XS, 0))
         _, (self.btn,) = self.action_row((t("sbx_open"), self.open), parent=p)
-        self.on_enter(self.btn, self.file)
+        self.on_enter(self.btn, self.file.entry)
         if not there:
             self.btn.configure(state="disabled")
             self.hint_row(p, t("sbx_missing"), "sbx_features", self.features)
 
         p = self.panel()
         self.head(p, "sbx_menu_title")
-        self.menu = self.switch_row(p, "sbx_menu", guard.sandbox_menu_enabled(), self.set_menu, (0, tokens.SPACE_XS))
+        self.menu = self.switch_row(p, "sbx_menu", guard.sandbox_menu_enabled(core.launch_command()), self.set_menu, (0, tokens.SPACE_XS))
         self.note_line(p, "// " + t("sbx_menu_note"), (0, tokens.SPACE_M))
         if not there:
             self.menu.configure(state="disabled")
         self.term = self.terminal()
         self.empty_state(self.term, "e_sandbox")
 
-    def pick(self):
-        if f := filedialog.askopenfilename(filetypes=[("exe, msi, bat, cmd", "*.exe *.msi *.bat *.cmd"), ("*.*", "*.*")]):
-            self.file.delete(0, "end")
-            self.file.insert(0, str(Path(f)))
-
     def open(self):
-        path = Path(self.file.get().strip().strip('"'))
-        if not path.is_file():
-            return self.reject(t("nofile"), self.file)
-        net = bool(self.net.get())
-        self.term.run(f'sandbox "{path}"')
-        self.bg(lambda: guard.open_in_sandbox(path, net), lambda _: self.term.ok(t("sbx_started", path.name)),
-                busy=self.btn, failed=self.fail)
+        path, net = Path(self.file.get().strip().strip('"')), bool(self.net.get())
+
+        def go(there):
+            if not there:
+                return self.reject(t("nofile"), self.file.entry)
+            self.term.run(f'sandbox "{path}"')
+            self.bg(lambda: guard.open_in_sandbox(path, net), lambda _: self.term.ok(t("sbx_started", path.name)),
+                    busy=self.btn, failed=self.fail)
+        self.quick(path.is_file, go, self.btn)
 
     def features(self):
         try:
-            subprocess.Popen(["explorer", str(Path(os.environ.get("SystemRoot", r"C:\Windows"))
-                                         / "System32" / "OptionalFeatures.exe")])
+            explore(system_path("OptionalFeatures.exe"))
         except OSError as e:
             self._job_failed(e)
 
@@ -732,8 +725,8 @@ class KillSwitchPage(GuardPage):
             self.guards.release(lambda: self.term.ok(t("ks_released")), self.fail, self.free_btn)
 
 
-def confirm_close(app):
-    """Before closing: the kill switch ends with the app. False: stay open."""
+def close_blocked(app):
+    """Before closing: a block of the kill switch outlives the app. False: stay open."""
     g = app.guards
     if g.blocked:
         answer = ask(app, t("killswitch"), t("ks_close_blocked"),
@@ -742,6 +735,4 @@ def confirm_close(app):
             g.release(app.destroy, lambda e: app._job_failed(e))
             return False                   # closes itself once the internet is back
         return answer == "ks_keep"
-    if g.switch.state == "armed":
-        return ask(app, t("killswitch"), t("ks_close_armed"), danger=True) == "yes"
     return True

@@ -1,7 +1,6 @@
 """Branded building blocks for l53s tool pages."""
 import _tkinter
 import re
-import subprocess
 import textwrap
 import threading
 import time
@@ -634,6 +633,24 @@ def popup(parent):
                    font=(brand.family(), tokens.FONT_HINT - 1))
 
 
+def show_menu(menu, x, y):
+    """Open a menu at this place of the screen."""
+    try:
+        menu.tk_popup(x, y)
+    finally:
+        menu.grab_release()
+
+
+def show_bar(view, need):
+    """Show or hide view.scrollbar in the grid column next to its content."""
+    if need != view._bar:
+        view._bar = need
+        if need:
+            view.scrollbar.grid(row=0, column=1, sticky="ns", pady=2, padx=(0, 2))
+        else:
+            view.scrollbar.grid_remove()
+
+
 def copy_text(widget, text, flash=None):
     """Put text on the clipboard and say so. flash: a label that lights up for a moment."""
     app = widget._root()
@@ -664,8 +681,8 @@ class _Busy:
     NOTIFY_AFTER = 10
 
     def __init__(self, owner, b, cancel, text):
-        self.app, self.button, self.cancel = owner._root(), b, cancel
-        self.progress = None
+        self.app, self.owner, self.button, self.cancel = owner._root(), owner, b, cancel
+        self.progress = self.thread = None
         self.started = time.monotonic()
         self.old = {k: b.cget(k) for k in ("text", "command", "fg_color", "hover_color",
                                            "border_color", "text_color")}
@@ -682,6 +699,13 @@ class _Busy:
     def stop_request(self):
         self.cancel.set()
         self.button.configure(state="disabled")
+
+    def abandon(self):
+        """What it was for goes away: stop it as far as possible, and forget it."""
+        if self.cancel is not None:
+            self.cancel.set()
+        if self in self.app.jobs_running:
+            self.app.jobs_running.remove(self)
 
     def dots(self, n):
         b = self.button
@@ -816,7 +840,10 @@ class UiJobs:
             except Exception as e:
                 result, error = None, e
             self.post(finish, result, error)
-        threading.Thread(target=run, daemon=True).start()
+        thread = threading.Thread(target=run, daemon=True)
+        if shown:
+            shown.thread = thread
+        thread.start()
 
     def job_progress(self, b, frac):
         """Main thread: tell the status bar how far the job of button b is (0…1)."""
@@ -843,8 +870,10 @@ class Terminal(ctk.CTkTextbox):
         self.tag_bind("copy", "<Enter>", lambda e: self.configure(cursor="hand2"))
         self.tag_bind("copy", "<Leave>", lambda e: self.configure(cursor="xterm"))
         self.tag_bind("copy", "<Button-1>", self._copy_clicked)
-        self._ansi_tag = None
+        self._ansi_color, self._ansi_dim = None, False
         self._ansi_buf = ""
+        self.submitted_after = ""          # what stood in front of the line sent last
+        self._column = None                # after a \r: where in the last line the output goes on
         self._progress_active = False
         self._interactive = False
         self._links, self._link_no = {}, 0     # tag → [(event, Tcl command)] of the links on screen
@@ -921,10 +950,12 @@ class Terminal(ctk.CTkTextbox):
     def _put(self, text, tag=None):
         self._drop_hint()
         if self._interactive:
-            # insert output just before the user's current input line, then move
-            # the input boundary past it, so whatever they are typing stays at the bottom
+            # insert output just before the user's current input line and let the boundary move
+            # along, so whatever they are typing stays at the bottom. (Not by counting: Tcl 8.6
+            # has two characters where Python has one emoji.)
+            self.mark_gravity("input", "right")
             self.insert("input", text, tag)
-            self.mark_set("input", "input + %dc" % len(text))
+            self.mark_gravity("input", "left")
             return self._after_output()
         self.configure(state="normal")
         if self._progress_active:              # the live progress line has no line break yet
@@ -1004,14 +1035,14 @@ class Terminal(ctk.CTkTextbox):
         self.bind("<BackSpace>", self._in_backspace)
         self.bind("<Delete>", self._in_delete)
 
-    def line_before(self, typed=0):
-        """What stands on the line in front of the input (or in front of the last `typed`
-        characters before it) — e.g. a shell's prompt."""
-        pos = f"input - {typed}c"
-        return self.get(f"{pos} linestart", pos)
+    def line_before(self):
+        """What stands on the line in front of the input — e.g. a shell's prompt."""
+        return self.get("input linestart", "input")
 
     def _in_return(self, _):
         text = self.get("input", "end-1c")
+        self.submitted_after = self.line_before()       # for on_submit(): the input moves on now
+        self._column = None
         self.insert("end", "\n")               # keep the typed command visible
         self.mark_set("input", "end-1c")
         self.mark_set("insert", "end-1c")
@@ -1079,6 +1110,7 @@ class Terminal(ctk.CTkTextbox):
 
     def write(self, text, tag=None):
         """Append raw text with no added newline — for streaming a live shell."""
+        self._column = None
         self._put(text, tag)
 
     def clear(self):
@@ -1087,6 +1119,7 @@ class Terminal(ctk.CTkTextbox):
         self.configure(state="normal")
         self.delete("1.0", "end")
         self._progress_active = False
+        self._column = None
         self._follow = True
         self._show_pill(False)
         if self._interactive:
@@ -1122,8 +1155,10 @@ class Terminal(ctk.CTkTextbox):
                 final = m.group(2)[-1]
                 if final == "m":
                     self._apply_sgr(m.group(1))
-                elif final == "J":
+                elif final == "J" and m.group(1) in ("2", "3"):
                     self.clear()
+                elif (final == "J" and m.group(1) in ("", "0")) or (final == "K" and m.group(1) in ("", "0")):
+                    self._erase_rest()
                 i = j + m.end()
             elif rest[1] == "]":                     # OSC (window title etc.) -> drop
                 # OSC ends with BEL (\x07) or ST (ESC \). Take whichever comes first.
@@ -1141,12 +1176,58 @@ class Terminal(ctk.CTkTextbox):
             else:
                 i = j + 2                            # other short escapes -> drop
 
+    @property
+    def _ansi_tag(self):
+        return self._ansi_color or ("dim" if self._ansi_dim else None)
+
     def _emit(self, text):
-        if text:
-            self._put(text, self._ansi_tag)
+        """Write what comes out of a program. A \\r goes back to the start of the line, and what
+        follows replaces what stands there."""
+        for i, part in enumerate(text.split("\r")):
+            if i:
+                self._column = 0
+            if self._column is not None and part:
+                line, newline, part = part.partition("\n")
+                self._overwrite(line)
+                if newline:
+                    self._column, part = None, newline + part
+            if part:
+                self._put(part, self._ansi_tag)
+
+    def _output_end(self):
+        return "input" if self._interactive else "end-1c"
+
+    def _overwrite(self, text):
+        if not text:
+            return
+        end = self._output_end()
+        column, width = self._column, len(self.get(f"{end} linestart", end))
+        self._column += len(text)
+        if column >= width:                # behind what stands there: as usual
+            return self._put(text, self._ansi_tag)
+        start = f"{self.index(f'{end} linestart')} + {column}c"
+        self.configure(state="normal")
+        self.delete(start, f"{start} + {min(len(text), width - column)}c")
+        if self._interactive:              # see _put()
+            self.mark_gravity("input", "right")
+        self.insert(start, text, self._ansi_tag)
+        if self._interactive:
+            self.mark_gravity("input", "left")
+        else:
+            self.configure(state="disabled")
+        self._after_output()
+
+    def _erase_rest(self):
+        """Delete from the cursor to the end of the output."""
+        if self._column is not None:       # otherwise the cursor is at the end
+            end = self._output_end()
+            self.configure(state="normal")
+            self.delete(f"{self.index(f'{end} linestart')} + {self._column}c", end)
+            if not self._interactive:
+                self.configure(state="disabled")
 
     def _apply_sgr(self, params):
-        codes = params.split(";") if params else ["0"]
+        codes = [str(int(c)) if c.isdigit() else c for c in params.split(";")] if params else ["0"]
         i = 0
         while i < len(codes):
             c = codes[i]
@@ -1158,11 +1239,15 @@ class Terminal(ctk.CTkTextbox):
                 i += 3 if mode == "5" else 5 if mode == "2" else 1
                 continue
             if c in ("", "0"):
-                self._ansi_tag = None
+                self._ansi_color, self._ansi_dim = None, False
             elif c == "2":
-                self._ansi_tag = "dim"
+                self._ansi_dim = True
+            elif c == "22":
+                self._ansi_dim = False
+            elif c == "39":
+                self._ansi_color = None
             elif c in self._ansi_colors:
-                self._ansi_tag = "ansi_" + c
+                self._ansi_color = "ansi_" + c
             i += 1
 
     def ok(self, text):
@@ -1452,7 +1537,51 @@ class Page(UiJobs, ctk.CTkFrame):
         lab.pack(pady=tokens.SPACE_XL * 2)
         return lab
 
-    # ── folders ──
+    # ── files and folders ──
+    def quick(self, work, then, busy=None):
+        """then(work()) for something that is nearly always done at once, like looking whether a
+        path exists. On a network drive that is asleep it takes seconds, and then it goes on in
+        the background instead of freezing the window."""
+        answer = []
+
+        def run():
+            try:
+                answer.append((work(), None))
+            except Exception as e:
+                answer.append((None, e))
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(0.05)
+
+        def result():
+            thread.join()
+            value, error = answer[0]
+            if error is not None:
+                raise error
+            return value
+        if not answer:
+            return self.bg(result, then, busy=busy)
+        if answer[0][1] is not None:
+            return self._job_failed(answer[0][1])
+        then(answer[0][0])
+
+    def file_row(self, parent, picked=None, filetypes=(), pady=None):
+        """FILE> with CHOOSE FILE. picked() is called after a choice. Returns the StringVar; the
+        field itself is var.entry."""
+        var = tk.StringVar()
+        r = self.row(parent, pady)
+        self.field(r, "FILE")
+
+        def pick():
+            if chosen := filedialog.askopenfilename(filetypes=[*filetypes, ("*.*", "*.*")] if filetypes else ()):
+                var.set(str(Path(chosen)))
+                if picked:
+                    picked()
+        button(r, t("pickfile"), pick, kind="ghost", height=tokens.H_CONTROL).pack(side="right", padx=(tokens.SPACE_S, 0))
+        var.entry = ctk.CTkEntry(r, textvariable=var, height=tokens.H_CONTROL)
+        var.entry.pack(side="left", fill="x", expand=True)
+        return var
+
     def folder_row(self, parent, default="", parent_pady=None):
         """PATH> with recently used folders, a check while typing, OPEN and BROWSE.
         Returns the StringVar; the field itself is var.entry."""
@@ -1491,11 +1620,12 @@ class Page(UiJobs, ctk.CTkFrame):
             var.set(chosen)
 
     def _open_folder(self, var):
-        if folder := self.get_folder(var, remember=False):
+        def show(folder):
             try:
-                subprocess.Popen(["explorer", str(folder)])
+                winapi.explore(folder)
             except OSError as e:
                 self._job_failed(e)
+        self.with_folder(var, show, remember=False)
 
     def _recent_menu(self, var, anchor):
         menu = popup(self)
@@ -1504,27 +1634,26 @@ class Page(UiJobs, ctk.CTkFrame):
             menu.add_command(label=f, command=lambda f=f: var.set(f))
         if not folders:
             menu.add_command(label=t("no_recent"), state="disabled")
-        try:
-            menu.tk_popup(anchor.winfo_rootx(), anchor.winfo_rooty() + anchor.winfo_height())
-        finally:
-            menu.grab_release()
+        show_menu(menu, anchor.winfo_rootx(), anchor.winfo_rooty() + anchor.winfo_height())
 
-    def get_folder(self, var, remember=True):
-        """Resolve the folder field to a real directory, or show an error and return
-        None. An empty field is rejected (never silently falls back to the current
-        working directory, which at autostart is C:\\Windows\\System32)."""
+    def with_folder(self, var, then, busy=None, remember=True):
+        """Call then(folder) with the directory in the folder field, or say what is wrong with it.
+        An empty field is rejected (never silently falls back to the current working directory,
+        which at autostart is C:\\Windows\\System32). busy: the button that was pressed."""
         raw = var.get().strip().strip('"')
         p = Path(raw).expanduser()
         if not raw:
             return self.reject(t("pick_folder"), var.entry)
         if not p.is_absolute():
             return self.reject(t("rel_path"), var.entry)
-        if not p.is_dir():
-            return self.reject(t("nofolder", p), var.entry)
-        if remember:
-            self.settings.remember_folder(self.key, str(p))
-            self._root().save_soon()
-        return p
+        def found(there):
+            if not there:
+                return self.reject(t("nofolder", p), var.entry)
+            if remember:
+                self.settings.remember_folder(self.key, str(p))
+                self._root().save_soon()
+            then(p)
+        self.quick(p.is_dir, found, busy)
 
     # ── messages ──
     def reject(self, text, *fields):
@@ -1590,6 +1719,8 @@ class Page(UiJobs, ctk.CTkFrame):
 
     def destroy(self):
         self._ui_cancel()
+        for job in [j for j in self._root().jobs_running if j.owner is self]:
+            job.abandon()                  # nobody would hear of it, and nobody could stop it
         for job in list(self.jobs):
             self.cancel_later(job)
         super().destroy()

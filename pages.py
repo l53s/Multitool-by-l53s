@@ -119,7 +119,7 @@ class SystemPage(Page):
     def _cpu_tick(self, run, animate=True):
         load = core.cpu_load()             # cheap GetSystemTimes sample
         if isinstance(load, (int, float)):
-            self.view.bar("load", load, 100, f"{int(load)} %", animate)
+            self.view.bar("load", load, 100, "", animate)
         self._again("cpu", 1500, self._cpu_tick, run)
 
     def _show_ram(self, animate=True):
@@ -185,17 +185,17 @@ class SortPage(Page):
 
     def _plan(self, cmd, b, other, then):
         """Build the move plan in a thread (it looks at every file), then call then(plan)."""
-        folder = self.get_folder(self.folder)
-        if not folder:
-            return
-        self.term.run(f"sort {cmd} \"{folder}\"")
         # category folder names in every language, so an existing "Bilder" is reused
         # after a language switch instead of making a second "Images" next to it
         aliases = {cat: list(i18n.S.get(cat, ())) for cat in list(core.CATEGORIES) + ["c_other"]}
 
         def done(plan):
             then(plan) if plan else self.term.warn(t("nosort"))
-        self.bg(lambda: core.sort_plan(folder, t, aliases), done, other, busy=b)
+
+        def go(folder):
+            self.term.run(f"sort {cmd} \"{folder}\"")
+            self.bg(lambda: core.sort_plan(folder, t, aliases), done, other, busy=b)
+        self.with_folder(self.folder, go, b)
 
     def preview(self):
         def show(plan):
@@ -223,10 +223,10 @@ class SortPage(Page):
 
 class _Item:
     """One file in the list of duplicates."""
-    __slots__ = ("path", "size", "on", "first")
+    __slots__ = ("path", "size", "mtime", "on", "first")
 
-    def __init__(self, path, size, first):
-        self.path, self.size, self.first = path, size, first
+    def __init__(self, path, size, mtime, first):
+        self.path, self.size, self.mtime, self.first = path, size, mtime, first
         self.on = not first                # everything but the oldest is preselected
 
 
@@ -256,16 +256,18 @@ class DuplicatesPage(Page):
         self.clear(t("e_dupes"))
 
     def scan(self):
-        folder = self.get_folder(self.folder)
-        if not folder:
-            return
+        self.with_folder(self.folder, self._scan, self.btn)
+
+    def _scan(self, folder):
         self.clear(f"[*] {t('working')}")
+        unread = []
 
         def progress(f):
             smooth_set(self.bar, f)
             self.job_progress(self.btn, f)
         # throttled: a scan reports once per file, far too often to redraw the bar each time
-        self.bg(lambda cancel: core.find_duplicates(folder, self.throttled(progress), cancel), self.done,
+        self.bg(lambda cancel: core.find_duplicates(folder, self.throttled(progress), cancel, unread),
+                lambda groups: self.done(groups, len(unread)),
                 self.del_btn, busy=self.btn, cancel=threading.Event(), text=t("job_scan"),
                 always=lambda: smooth_set(self.bar, 0, animate=False), failed=self._scan_failed,
                 cancelled=lambda: self.clear(f"[!] {t('cancelled')}"))
@@ -279,15 +281,16 @@ class DuplicatesPage(Page):
         self.list.set_items([message] if message else [])
         self.update_summary()
 
-    def done(self, groups):
+    def done(self, groups, unread=0):
         self.bar.set(1)
         self.clear()
+        missing = [f"[!] {t('fs_unread', unread)}"] if unread else []
         if not groups:
-            return self.list.set_items([f"[+] {t('nodupes')}"])
+            return self.list.set_items([f"[+] {t('nodupes')}", *missing])
         # members arrive oldest first
-        self.groups = [[_Item(p, size, i == 0) for i, (p, _mtime) in enumerate(members)] for size, members in groups]
+        self.groups = [[_Item(p, size, mtime, i == 0) for i, (p, mtime) in enumerate(members)] for size, members in groups]
         wasted = sum(g[0].size * (len(g) - 1) for g in self.groups)
-        lines = [f"[+] {t('wasted', len(groups), human(wasted))}"]
+        lines = [f"[+] {t('wasted', len(groups), human(wasted))}", *missing]
         for n, g in enumerate(self.groups, 1):
             lines += [f"┌─ #{n:03d}  {human(g[0].size)}  ×{len(g)}", *g]
         self.list.set_items(lines)
@@ -362,11 +365,18 @@ class DuplicatesPage(Page):
         if self.settings["confirm_recycle"] and not self.confirm(
                 t("del_q", len(sel), human(sum(it.size for it in sel))), danger=True):
             return
-        paths = [it.path for it in sel]
+        groups = [[(it.path, it.size, it.mtime, it.on) for it in g] for g in self.groups if any(it.on for it in g)]
+        window = int(self._root().wm_frame(), 16)
+
+        def work():
+            paths, skipped = core.safe_to_delete(groups)         # minutes may have passed since the scan
+            return (*core.to_recycle_bin(paths, window), len(skipped))
 
         def done(res):
-            n, cancelled = res
+            n, cancelled, skipped = res
             self.toast(t("del_partial" if cancelled else "deleted", n), "warn" if cancelled else "ok", 5000)
+            if skipped:
+                self.toast(t("del_changed", skipped), "warn", 10000)
             self.scan()
 
         def failed(error):
@@ -375,7 +385,7 @@ class DuplicatesPage(Page):
                 self.toast(t("recycle_fail", code), "err", 8000)
             else:
                 self._job_failed(error)
-        self.bg(lambda: core.to_recycle_bin(paths), done, self.btn, busy=self.del_btn, failed=failed)
+        self.bg(work, done, self.btn, busy=self.del_btn, failed=failed)
 
 
 class BiggestPage(Page):
@@ -395,10 +405,10 @@ class BiggestPage(Page):
         self.on_enter(self.btn, self.folder.entry)
 
     def scan(self):
-        folder = self.get_folder(self.folder)
-        if not folder:
-            return
-        top = int(self.count.get())
+        self.with_folder(self.folder, self._scan, self.btn)
+
+    def _scan(self, folder):
+        top, unread = int(self.count.get()), []
         self.term.run(f"find \"{folder}\" --largest {top}")
         self.term.info(t("working"))
 
@@ -406,7 +416,9 @@ class BiggestPage(Page):
             for i, (s, p) in enumerate(res, 1):
                 self.term.out_copy(f"  {i:>3}  {human(s):>10}   ", p)
             self.term.info(t("click_copy"))
-        self.bg(lambda cancel: core.biggest(folder, top, cancel), done, busy=self.btn, cancel=threading.Event(),
+            if unread:
+                self.term.info(t("fs_unread", len(unread)))
+        self.bg(lambda cancel: core.biggest(folder, top, cancel, unread), done, busy=self.btn, cancel=threading.Event(),
                 cancelled=self.cancelled, text=t("job_scan"))
 
 
@@ -416,13 +428,8 @@ class HashPage(Page):
 
     def build(self):
         p = self.panel()
-        self.path = tk.StringVar()
-        r = self.row(p)
-        self.field(r, "FILE")
-        button(r, t("pickfile"), self.pick, kind="ghost", height=tokens.H_CONTROL).pack(
-            side="right", padx=(tokens.SPACE_S, 0))
-        self.file = ctk.CTkEntry(r, textvariable=self.path, height=tokens.H_CONTROL)
-        self.file.pack(side="left", fill="x", expand=True)
+        self.path = self.file_row(p, self.compute)
+        self.file = self.path.entry
         _, (self.btn,) = self.action_row((t("compute"), self.compute), parent=p)
         self.on_enter(self.btn, self.file)
         self.initial_focus = self.file
@@ -447,16 +454,22 @@ class HashPage(Page):
         self.result = label(grid, " ", bold=True, size=15)
         self.result.grid(row=4, column=0, columnspan=2, sticky="w", pady=(10, 0), padx=(8, 0))
         self.empty = self.empty_state(self, "e_checksum")
+        self.path.trace_add("write", lambda *_: self._forget())
 
-    def pick(self):
-        if f := filedialog.askopenfilename():
-            self.path.set(f)
-            self.compute()
+    def _forget(self):
+        """Another file: the old results would look as if they were its own."""
+        if self.ready:
+            self.ready = False
+            for v in self.vars.values():
+                v.set("")
+            self.verdict("")
 
     def compute(self):
         p = Path(self.path.get().strip().strip('"'))
-        if not p.is_file():
-            return self.reject(t("nofile"), self.file)
+        self.quick(p.is_file, lambda there: self._compute(p) if there else self.reject(t("nofile"), self.file), self.btn)
+
+    def _compute(self, p):
+        name = self.path.get()
         self.empty.pack_forget()
         self.ready = False
         for v in self.vars.values():
@@ -468,18 +481,23 @@ class HashPage(Page):
             self.verdict("")
 
         def done(res):
-            for name, h in res.items():
-                self.vars[name].set(h)
+            if self.path.get() != name:
+                return                     # another file was chosen meanwhile
+            for kind, h in res.items():
+                self.vars[kind].set(h)
             self.ready = True
             self.check()
         self.bg(lambda cancel: core.hashes(p, cancel), done, busy=self.btn, cancel=threading.Event(),
                 cancelled=self.cancelled, always=reset)
 
     def check(self):
-        exp = self.expected.get().strip().lower()
-        if not exp or not self.ready:
+        text = self.expected.get().strip()
+        if not text or not self.ready:
             return self.verdict("")
-        match = exp in (v.get() for v in self.vars.values())
+        expected = core.find_hashes(text)
+        if not expected:                   # says nothing about the file
+            return self.verdict(t("hnohash"))
+        match = any(v.get() in expected for v in self.vars.values())
         self.verdict(t("hmatch") if match else t("hnomatch"), match)
 
     def verdict(self, text, good=False):
@@ -617,18 +635,23 @@ class CleanupPage(Page):
         self.empty, self.left = [], []
         self.temp = None                   # (files, empty folders) of the last scan
 
+    MAX_LINES = 40
+
     def scan_empty(self):
-        folder = self.get_folder(self.folder)
-        if not folder:
-            return
+        self.with_folder(self.folder, self._scan_empty, self.scan_btn)
+
+    def _scan_empty(self, folder):
         self.term.run(f"find \"{folder}\" --empty-dirs")
 
         def done(res):
             self.empty = res
-            for f in res:
+            for f in res[:self.MAX_LINES]:
                 self.term.out(f"    {f}")
+            if len(res) > self.MAX_LINES:
+                self.term.out(f"    {t('temp_more', len(res) - self.MAX_LINES)}", "dim")
             self.term.ok(f"{len(res)}") if res else self.term.ok(t("noempty"))
-        self.bg(lambda: core.empty_folders(folder), done, self.remove_btn, busy=self.scan_btn)
+        self.bg(lambda cancel: core.empty_folders(folder, cancel), done, self.remove_btn, busy=self.scan_btn,
+                cancel=threading.Event(), cancelled=self.cancelled, text=t("job_scan"))
 
     def remove_empty(self):
         if not self.empty:
@@ -665,7 +688,7 @@ class CleanupPage(Page):
             if age != self.settings["temp_age"]:
                 return                     # changed while it was looking
             self.temp = files, folders = res
-            limit = 40
+            limit = self.MAX_LINES
             for p, s in files[:limit]:
                 self.term.out(f"    {human(s):>9}  {p}")
             if len(files) > limit:
@@ -769,7 +792,7 @@ class NotesPage(Page):
     category = "files"
 
     def build(self):
-        self.notes = core.load_notes()
+        self._load()
         self.editing = None
         self._exists = {}          # path -> bool, filled off-thread so the search never blocks
         self._search_job = None
@@ -807,6 +830,10 @@ class NotesPage(Page):
         self._shown_for = None             # the search the list shows
         self.render()
         self._recheck_paths()
+
+    def _load(self):
+        self.notes = core.load_notes()
+        self._root().tell_problems()
 
     def _search_changed(self):
         if self._search_job:
@@ -849,6 +876,11 @@ class NotesPage(Page):
 
     def _store(self, notes):
         """Write the notes; the list in memory only changes if that worked."""
+        if not core.notes_readable():      # they couldn't be read before: maybe they can now
+            self._load()
+            self.render()
+            self.toast(t("n_again" if core.notes_readable() else "n_locked"), "warn", 8000)
+            return False
         try:
             core.save_notes(notes)
         except OSError as e:
@@ -862,8 +894,10 @@ class NotesPage(Page):
         name, path, note = self.name.get().strip(), self.path.get().strip().strip('"'), self.note.get().strip()
         if not name or not path:
             return self.reject(t("n_need"), *(e for e, v in ((self.name, name), (self.path, path)) if not v))
-        if not Path(path).exists():
-            return self.reject(t("n_gone", path), self.path)
+        self.quick(Path(path).exists, lambda there: self._save(name, path, note) if there else
+                   self.reject(t("n_gone", path), self.path), self.save_btn)
+
+    def _save(self, name, path, note):
         lname = name.lower()
         # overwriting a different entry with the same name must be confirmed, not silent
         if any(n["name"].lower() == lname and n["name"] != self.editing for n in self.notes):
@@ -900,9 +934,11 @@ class NotesPage(Page):
             self._store([x for x in self.notes if x is not n])
 
     def open(self, n):
-        if not Path(n["path"]).exists():
-            return self.toast(t("n_gone", n["path"]), "warn", 5000)
-        core.open_in_explorer(n["path"])
+        def show(there):
+            if not there:
+                return self.toast(t("n_gone", n["path"]), "warn", 5000)
+            core.open_in_explorer(n["path"])
+        self.quick(Path(n["path"]).exists, show)
 
     # ── the list: a string is a message, a dict is a note (see CanvasList)
     def render(self):
@@ -957,10 +993,7 @@ class NotesPage(Page):
         menu = widgets.popup(self)
         for text, func in ((t("open"), self.open), (t("edit"), self.edit), (t("n_delete"), self.delete)):
             menu.add_command(label=text, command=lambda f=func: f(item))
-        try:
-            menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            menu.grab_release()
+        widgets.show_menu(menu, event.x_root, event.y_root)
 
 
 class DownloadPage(Page):
@@ -988,8 +1021,10 @@ class DownloadPage(Page):
         self.fmt.pack(side="left")
         self.quality = ctk.CTkOptionMenu(r, values=self.VIDEO_Q, height=tokens.H_CONTROL, width=120)
         self.quality.pack(side="left", padx=(10, 0))
-        self.cookies = ctk.CTkOptionMenu(r, values=["Off", "Chrome", "Edge", "Firefox", "Brave", "Opera"],
-                                         height=tokens.H_CONTROL, width=130)
+        # Firefox first: the others lock their cookies away from other programs on Windows
+        self.browsers = {"Off": None, "Firefox": "firefox",
+                         **{f"{b} (!)": b.lower() for b in ("Chrome", "Edge", "Brave", "Opera")}}
+        self.cookies = ctk.CTkOptionMenu(r, values=list(self.browsers), height=tokens.H_CONTROL, width=130)
         self.cookies.set("Off")
         self.cookies.pack(side="right")
         self.field(r, "LOGIN").pack_configure(side="right")
@@ -1021,30 +1056,31 @@ class DownloadPage(Page):
         self._checked = True
 
         def done(found):
-            version, ffmpeg = found
+            version, ffmpeg, js = found
             if not version:
                 self.note.configure(text="[!] " + t("no_ytdlp"), text_color=C.danger)
             elif not ffmpeg:
                 self.note.configure(text="[!] " + t("no_ffmpeg"), text_color=C.warn)
+            elif not js:
+                self.note.configure(text="[!] " + t("no_js"), text_color=C.warn)
             else:
-                self.note.configure(text=f"// yt-dlp {version}  ·  {t('ff_ok')}", text_color=C.muted)
-        self.bg(lambda: (media.ytdlp_version(), media.find_ffmpeg()), done, failed=lambda e: None)
+                self.note.configure(text=f"// yt-dlp {version}  ·  {t('ff_ok')}  ·  {', '.join(js)}", text_color=C.muted)
+        self.bg(lambda: (media.ytdlp_version(), media.find_ffmpeg(), media.find_js_runtimes()), done, failed=lambda e: None)
 
     def start(self):
         url = self.url.get().strip()
         if not url:
             return self.reject(t("need_url"), self.url)
-        folder = self.get_folder(self.folder)
-        if not folder:
-            return
+        self.with_folder(self.folder, lambda folder: self._start(url, folder), self.btn)
+
+    def _start(self, url, folder, playlist=False):
         fmt = self.fmt.get().lower()
         qsel = self.quality.get()
         if fmt == "mp4":
             quality, bitrate = self.VMAP.get(qsel), "192"
         else:
             quality, bitrate = None, qsel.rstrip("k")
-        browser = self.cookies.get().lower()
-        cookies = None if browser == "off" else browser
+        cookies = self.browsers[self.cookies.get()]
         self.term.run(f"download --{fmt} -q {qsel} \"{url}\"")
 
         def show(text):                    # one live line, not thousands
@@ -1065,11 +1101,17 @@ class DownloadPage(Page):
         def work(cancel):
             if not media.ytdlp_version():
                 raise RuntimeError(t("no_ytdlp"))
-            return media.download(url, fmt, quality, folder, on_line, cookies, bitrate, cancel)
+            return media.download(url, fmt, quality, folder, on_line, cookies, bitrate, cancel, playlist)
 
         def failed(error):
-            if isinstance(error, media.BotCheck):
-                self.term.err(t("bot_check"))
+            if isinstance(error, media.IsPlaylist):
+                if self.confirm(t("dl_playlist", error.title, error.count or "?")):
+                    return self._start(url, folder, playlist=True)
+                self.cancelled()
+            elif isinstance(error, media.CookiesLocked):
+                self.say(self.term.err, t("cookies_locked"))
+            elif isinstance(error, media.BotCheck):
+                self.say(self.term.err, t("bot_check"))
             elif isinstance(error, media.NeedFfmpeg):
                 self.term.err(t("need_ffmpeg"))
             else:
@@ -1116,31 +1158,38 @@ class ConvertPage(Page):
         if not media.find_ffmpeg():
             return self.toast(t("no_ffmpeg"), "warn", 6000)
         # empty folder field = save next to each file (not the current working dir)
-        out = None
         if self.folder.get().strip():
-            out = self.get_folder(self.folder)
-            if not out:
-                return
+            return self.with_folder(self.folder, self._start, self.btn)
+        self._start(None)
+
+    def _start(self, out):
         bitrate = self.bitrate.get()
-        files = list(self.files)
+        files, failed = list(self.files), []
+
+        def show(i, part, name):
+            self.job_progress(self.btn, (i + part) / len(files))
+            self.term.progress(f"{part * 100:3.0f} %  {name}")
+        progress = self.throttled(show)
 
         def work(cancel):
-            done = 0
             for i, f in enumerate(files):
                 self.post(self.job_progress, self.btn, i / len(files))
                 try:
-                    dest = media.to_mp3(f, out, bitrate, lambda tag, text: self.post(self.term.info, text), cancel)
+                    dest = media.to_mp3(f, out, bitrate, lambda tag, text: self.post(self.term.info, text), cancel,
+                                        lambda part: progress(i, part, Path(f).name))
                     self.post(self.term.ok, f"→ {dest.name}")
-                    done += 1
                 except media.Cancelled:
                     raise
                 except Exception as e:
+                    failed.append(f)
                     self.post(self.term.error, e, f"{Path(f).name}: ")
-            return done
+            return len(files) - len(failed)
 
         def finished(done):
             self.term.ok(t("converted", done))
-            self.files = []
+            self.files = failed
+            if failed:                     # they stay in the list for another try
+                self.term.warn(t("conv_left", len(failed)))
         self.bg(work, finished, self.pick_btn, busy=self.btn, cancel=threading.Event(), cancelled=self.cancelled,
                 text=t("job_convert"))
 
@@ -1166,9 +1215,9 @@ class BackupPage(Page):
         self.empty_state(self.term, "e_backup")
 
     def save(self):
-        folder = self.get_folder(self.folder)
-        if not folder:
-            return
+        self.with_folder(self.folder, self._save, self.save_btn)
+
+    def _save(self, folder):
         self._root().save_now()            # what was changed a moment ago belongs in the backup too
         if not core.backup_targets():
             return self.term.err(t("bk_none"))
@@ -1181,22 +1230,28 @@ class BackupPage(Page):
             title="l53s backup",
             initialdir=str(core.DOWNLOADS),
             filetypes=[("l53s backup", "*.zip"), ("*.*", "*.*")])
-        if not path or not self.confirm(t("bk_confirm"), danger=True):
-            return
         app = self._root()
-        app.save_now()                     # nothing may be written after the restore any more
+        if not path or not self.confirm(t("bk_confirm"), danger=True) or not app.may_reload():
+            return
+        app.save_now()
+        app.tool_settings.locked = True    # nothing may be written after the restore any more
         self.term.run(f'backup --restore "{path}"')
 
         def done(count):
             self.term.ok(t("bk_restored", count))
+            self.term.out_copy("    " + t("bk_before") + " ", str(core.DATA_DIR / core.BEFORE_RESTORE), tag="dim")
             # reload the restored data into memory and rebuild the UI, so settings,
             # language and notes can't be overwritten by the still-open old state
             brand.load()
             i18n.load()
             app.load_tool_settings()
             app._reload()
-        self.bg(lambda: core.restore_backup(path), done, busy=self.load_btn,
-                failed=lambda e: self.term.err(t("bk_bad")))
+            app.tell_problems()
+
+        def failed(error):
+            app.tool_settings.locked = False
+            self._job_failed(error)
+        self.bg(lambda: core.restore_backup(path), done, busy=self.load_btn, failed=failed)
 
 
 class IPLookupPage(Page):
@@ -1306,8 +1361,10 @@ class ProxyCheckPage(Page):
                     self.term.ok(f"  + {r['proxy']:<30} {r['ms']} ms  {r.get('ip', '')}")
             if dead:
                 self.term.info(t("p_dead_h", len(dead)))
-                for r in dead:
+                for r in dead[:40]:
                     self.term.out(f"  x {r['proxy']:<30} {r.get('err', '')}", "dim")
+                if len(dead) > 40:
+                    self.term.out(f"  {t('temp_more', len(dead) - 40)}", "dim")
             self.term.out("")
             self.term.ok(t("p_summary", len(alive), len(dead), len(res)))
         self.bg(lambda cancel: core.check_proxies(proxies, on_result=lambda n, total, r: progress(n, total),
@@ -1350,7 +1407,9 @@ class LinkScanPage(Page):
 
         def done(d):
             if d.get("fetched"):
-                self.term.out(f"  {t('sc_fetched')}", "dim")
+                self.term.out(f"  {t('sc_tried' if d['err'] else 'sc_fetched')}", "dim")
+                if d["status"]:
+                    self.term.out(f"  {t('sc_status')}: {d['status']}", "dim")
                 self.term.out(f"  {t('sc_final')}: {d['final']}", "dim")
                 if len(d["chain"]) > 1:
                     for i, u in enumerate(d["chain"]):
@@ -1394,6 +1453,9 @@ class TerminalPage(Page):
             self.admin_sw.select()
             self.admin_sw.configure(state="disabled")
         button(r, t("trm_restart"), self._restart, kind="ghost").pack(side="right")
+        stop = button(r, t("trm_stop"), self._stop, kind="danger")
+        stop.pack(side="right", padx=tokens.SPACE_S)
+        tooltip(stop, "tip_stop")
         # shortcuts bar: saved multi-command macros, one click runs them all in order
         self._shortcuts = [dict(name=sc["name"], commands=list(sc["commands"]))
                            for sc in self.settings["shortcuts"]]
@@ -1418,6 +1480,7 @@ class TerminalPage(Page):
         for w in (self.cmd, self.term):
             w.bind("<Control-l>", self._clear_key)
             w.bind("<Control-L>", self._clear_key)
+            w.bind("<Control-c>", self._stop_key)
         self.term.hint(t("e_terminal"))
         # a session keeps the job queue open for as long as it lives: look for output less
         # often while it is silent, and even less while the page isn't shown
@@ -1442,15 +1505,7 @@ class TerminalPage(Page):
             return
         if not self.admin_sw.get():
             return
-        if self.confirm(t("trm_admin_q")):
-            try:
-                core.relaunch_as_admin()
-                top = self.winfo_toplevel()
-                top.after(200, top.destroy)
-            except Exception as e:
-                self.admin_sw.deselect()
-                self.term.error(e)
-        else:
+        if not restart_as_admin(self):
             self.admin_sw.deselect()
 
     # ── the session ──
@@ -1490,6 +1545,27 @@ class TerminalPage(Page):
         if sid == self._session_id and self.session and self.session.held_back() == waiting:
             self.term.write_ansi(self.session.release_held())
 
+    def _stop(self):
+        """End the program that runs in the shell. The session stays, with its folder and variables."""
+        if self.session is None:
+            return
+        session = self.session
+
+        def done(n):
+            if not n:                      # nothing the shell has started: a loop of its own, or just idle
+                self.toast(t("trm_no_stop"), "info", 4000)
+            self.ui_wake()
+        self.quick(session.stop, done)
+
+    def _stop_key(self, event):
+        """Ctrl+C copies a selection, as everywhere; without one it stops, as in every console."""
+        w = event.widget
+        chosen = w.tag_ranges("sel") if isinstance(w, tk.Text) else w.selection_present()
+        if chosen:
+            return None
+        self._stop()
+        return "break"
+
     def clear(self):
         """Empty the screen but keep the prompt."""
         line = self.term.line_before()
@@ -1501,10 +1577,10 @@ class TerminalPage(Page):
         self.clear()
         return "break"
 
-    def _at_prompt(self, typed=0):
-        """True if cmd's prompt stands right in front of the input (or in front of the
-        last `typed` characters), i.e. no program is running that would read the line."""
-        return core.is_cmd_prompt(self.term.line_before(typed))
+    def _at_prompt(self):
+        """True if cmd's prompt stands right in front of the input, i.e. no program is running
+        that would read the line."""
+        return core.is_cmd_prompt(self.term.line_before())
 
     def _run_command(self, command, echo=True):
         """One rule for every command, typed here or there, one line or a block: all of its
@@ -1512,7 +1588,7 @@ class TerminalPage(Page):
         if not self.session or not self.session.alive:
             self._restart()
         self._remember(command)
-        at_prompt = self._at_prompt(0 if echo else len(command) + 1)
+        at_prompt = self._at_prompt() if echo else core.is_cmd_prompt(self.term.submitted_after)
         if echo:
             self.term.write(command + "\n", "hl")
         self.term.jump_to_end()
@@ -1596,13 +1672,10 @@ class TerminalPage(Page):
             self._render_shortcuts()
 
     def _sc_menu(self, e, i):
-        m = tk.Menu(self, tearoff=0)
+        m = widgets.popup(self)
         m.add_command(label=t("edit"), command=lambda: self._shortcut_dialog(i))
         m.add_command(label=t("sk_delete"), command=lambda: self._delete_shortcut(i))
-        try:
-            m.tk_popup(e.x_root, e.y_root)
-        finally:
-            m.grab_release()
+        widgets.show_menu(m, e.x_root, e.y_root)
 
     def _shortcut_dialog(self, index=None):
         editing = isinstance(index, int)

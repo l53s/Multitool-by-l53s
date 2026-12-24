@@ -6,7 +6,7 @@ import customtkinter as ctk
 
 from . import colors, tokens
 from .colors import DARK, LIGHT, SCHEMES, _with_l
-from .storage import SHARED_SETTINGS, atomic_write, data_file, read_json_dict
+from .storage import SHARED_SETTINGS, atomic_write, data_file, open_json, read_json
 
 FILE = data_file(SHARED_SETTINGS)
 
@@ -18,6 +18,7 @@ SCALE_MIN, SCALE_MAX = 85, 120
 DEFAULTS = {"scheme": "purple", "font": "Consolas", "scale": 100, "boot": True, "mode": "dark", "density": "comfortable"}
 
 settings = dict(DEFAULTS)
+_may_write = True          # False: the file is there but couldn't be read, so it isn't replaced
 mix, contrast_ratio = colors.mix, colors.contrast_ratio
 
 
@@ -58,8 +59,9 @@ def _scheme_colors():
 
 
 def load():
-    data = read_json_dict(FILE)
-    if data is None:                       # missing, broken or not an object: keep defaults
+    global _may_write
+    data, _may_write = open_json(FILE)
+    if data is None:                       # missing, broken or not readable: keep defaults
         return
     if data.get("scheme") in list(SCHEMES):    # list: an unhashable value must not raise
         settings["scheme"] = data["scheme"]
@@ -78,8 +80,13 @@ def load():
 def save():
     """Store the appearance. Keys of other tools in the shared file are kept.
     Returns False if it could not be written."""
+    if not _may_write:
+        return True                        # the user knows it, see storage.problems
+    others, state = read_json(FILE)
+    if state == "locked":
+        return False
     try:
-        atomic_write(FILE, json.dumps({**(read_json_dict(FILE) or {}), **settings}))
+        atomic_write(FILE, json.dumps({**(others or {}), **settings}))
         return True
     except OSError:
         return False

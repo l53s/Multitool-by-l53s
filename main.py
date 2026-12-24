@@ -1,9 +1,9 @@
-import ctypes
 import sys
 import webbrowser
 from pathlib import Path
 
 import guard
+from l53s_ui import winapi
 
 if __name__ == "__main__" and "--sandbox" in sys.argv[1:2]:
     # the entry in the right-click menu: no window needed, so don't load any of it
@@ -13,13 +13,13 @@ if __name__ == "__main__" and "--sandbox" in sys.argv[1:2]:
         importlib.import_module("strings")               # registers the texts
         i18n.load()
         text = t(str(error)) if isinstance(error, guard.GuardError) else str(error)
-        ctypes.windll.user32.MessageBoxW(None, text, "l53s // MULTITOOL", 0x30)
+        winapi.dll("user32").MessageBoxW(None, text, "l53s // MULTITOOL", 0x30)
     guard.cli(sys.argv, _launch_error)
     sys.exit()
 
 import core  # noqa: E402
 import strings  # noqa: E402,F401  (registers the texts)
-from guard_pages import Guards, confirm_close  # noqa: E402
+from guard_pages import Guards, close_blocked  # noqa: E402
 from l53s_ui import BrandApp, t  # noqa: E402
 from l53s_ui.widgets import ask, copy_text  # noqa: E402
 from pages import PAGES  # noqa: E402
@@ -34,6 +34,9 @@ class Multitool(BrandApp):
     PAGES = PAGES
     guards = None
     _ui_idle_ms = 250            # the kill switch keeps the queue open for hours
+    CHILDREN = ("ffmpeg.exe", "ffprobe.exe", "deno.exe")
+    CHANGELOG = [("v1.5", "cl_v15"), ("v1.4", "cl_v14"), ("v1.3", "cl_v13"),
+                 ("v1.2", "cl_v12"), ("v1.1", "cl_v11"), ("v1.0", "cl_v10")]
     MIGRATE_SETTINGS = True      # older versions: favorites/shortcuts in the shared settings.json
 
     def build(self, current):
@@ -43,9 +46,22 @@ class Multitool(BrandApp):
         super().build(current)
         if first:
             self.guards.start()
+            self.bg(self._repair_entries, lambda _: None, failed=lambda e: None)
+
+    @staticmethod
+    def _repair_entries():
+        """The exe may have been moved since autostart and the right-click entry were set."""
+        core.repair_autostart()
+        guard.repair_sandbox_menu(core.launch_command(), t("sbx_menu_text"))
+
+    def leaving_ends(self):
+        found = super().leaving_ends()
+        if self.guards.switch.state == "armed":
+            found["killswitch"] = t("ks_close_armed")
+        return found
 
     def close(self):
-        if confirm_close(self):
+        if self.may_leave() and close_blocked(self):
             self.destroy()
 
     def destroy(self):
@@ -81,27 +97,24 @@ class Multitool(BrandApp):
     def check_update(self):
         return core.check_update(self.VERSION)
 
-    def do_update_flow(self):
-        """Runs the update and returns a result code; it does NOT quit the app itself
-        (the caller quits on the UI thread when the code is 'updating', since this may
-        run in a worker thread):
-          'updating' — the verified new exe was staged; quit so the swap can run
-          'mismatch' — the download failed its checksum; the release page was opened
-          'manual'   — nothing to auto-install; the release page was opened instead"""
-        info = getattr(self, "_update_info", None) or core.check_update(self.VERSION)
-        page = info.get("url") or self.WEBSITE.rstrip("/") + "/releases/latest"
+    def do_update_flow(self, progress=None, cancel=None):
+        """In a worker thread: download and check the new version. Returns 'updating' if
+        it is ready for finish_update(). Otherwise the release page was opened, and the result
+        says why: the code of core.do_update(), or 'manual' if there is no exe to install."""
+        info = self._update_info or core.check_update(self.VERSION)
+        reason = "manual"
         if info.get("available") and info.get("exe_url"):
             try:
-                core.do_update(info["exe_url"], info.get("sha256"))
+                self._new_exe = core.do_update(info["exe_url"], info.get("sha256"), progress, cancel)
                 return "updating"
-            except RuntimeError as e:
-                # no checksum / mismatch / no permission / download failed →
-                # never run an unverified exe; fall back to a manual download
-                webbrowser.open(page)
-                return "mismatch" if str(e) == "checksum-mismatch" else "manual"
-        # no ready-made .exe in the release → send the user to the download page
-        webbrowser.open(page)
-        return "manual"
+            except RuntimeError as e:      # never run an unverified exe
+                reason = str(e)
+        webbrowser.open(info.get("url") or self.WEBSITE.rstrip("/") + "/releases/latest")
+        return reason
+
+    def finish_update(self, install):
+        """The user has agreed, or not: the caller closes the app right after this."""
+        core.install_update(self._new_exe) if install else core.silent_unlink(self._new_exe)
 
     def uninstall_info(self):
         return core.uninstall_info()
@@ -125,8 +138,13 @@ class Multitool(BrandApp):
         self.guards.disarm()
         self.toast(t("working"), "info", 10000)
         self.bg(lambda: guard.uninstall(self.guards.switch, self.tool_settings, remove, not core.is_admin()),
-                lambda _: self.quit(), failed=stopped)
+                lambda _: self.destroy(), failed=stopped)
 
 
 if __name__ == "__main__":
-    Multitool().mainloop()
+    # after a restart the older window needs a moment to close
+    only = winapi.OneInstance("l53s." + core.TOOL_NAME.lower(), wait=15 if core.RESTARTED in sys.argv[1:] else 0)
+    if only.first:
+        Multitool().mainloop()
+    else:
+        winapi.show_window(f"l53s // {core.TOOL_NAME}")

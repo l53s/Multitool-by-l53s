@@ -11,7 +11,7 @@ import customtkinter as ctk
 
 from . import brand, motion, rows, tokens
 from .brand import C
-from .widgets import _kind_style, animator, bracket, no_flush, raw_font
+from .widgets import _kind_style, animator, bracket, no_flush, raw_font, show_bar
 
 
 class CanvasView(ctk.CTkFrame):
@@ -85,13 +85,8 @@ class CanvasView(ctk.CTkFrame):
 
     def _moved(self, first, last):
         self.scrollbar.set(first, last)
-        need = self.height > self.view_height() > 1
-        if need != self._bar:              # can't alternate: with the bar the content only gets longer
-            self._bar = need
-            if need:
-                self.scrollbar.grid(row=0, column=1, sticky="ns", pady=2, padx=(0, 2))
-            else:
-                self.scrollbar.grid_remove()
+        # can't alternate: with the bar the content only gets longer
+        show_bar(self, self.height > self.view_height() > 1)
         self.fill()
 
     def jump(self, y):
@@ -441,7 +436,7 @@ class CardCanvas(CanvasView):
         """Like Meter.set(): filled by used / total, colored by how full it is."""
         now = self.values.setdefault(key, {})
         frac, start = used / total if total else 0, now.get("frac", 0)
-        now.update(value=f"{text}   {frac * 100:5.1f}%", color=brand.level_color(frac), frac=frac)
+        now.update(value=f"{text}   {frac * 100:5.1f}%" if text else f"{frac * 100:.0f} %", color=brand.level_color(frac), frac=frac)
         if key not in self._items:
             return
         self.canvas.itemconfigure(self._items[key][0], text=now["value"])

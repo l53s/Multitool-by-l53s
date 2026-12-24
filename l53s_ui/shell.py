@@ -1,14 +1,16 @@
 """The l53s app shell: window, sidebar, status bar, boot screen and in-menu settings."""
 import ctypes
 import gc
+import os
 import random
+import threading
 import time
 import tkinter as tk
 from pathlib import Path
 
 import customtkinter as ctk
 
-from . import brand, i18n, keys, motion, tokens, widgets, winapi
+from . import brand, i18n, keys, motion, storage, tokens, widgets, winapi
 from .brand import C
 from .i18n import t
 from .settings_view import SettingsView
@@ -141,6 +143,8 @@ class BrandApp(UiJobs, ctk.CTk):
     WEBSITE = None         # project page, e.g. a GitHub repo
     CONTACT = None         # Discord name, shows the contact button next to the bell
     PAGES = []             # list of widgets.Page subclasses
+    CHANGELOG = []         # [(version, text key)] for the bell, the newest first; none: no bell
+    CHILDREN = ()          # programs a job may have started; they end with the app
     MIGRATE_SETTINGS = False   # True: take over tool settings that were once in the shared settings.json
     SIDE_W = 250
     SIZE, MIN_SIZE = (1180, 760), (980, 640)
@@ -168,7 +172,13 @@ class BrandApp(UiJobs, ctk.CTk):
         self._overlay = None
         self._online = True
         self._history = []                 # previously shown views, for Alt+←
-        self._save_job = None
+        self._save_job = self._tick_job = self._online_job = None
+        self._update_info, self._update_dismissed, self._update_banner = None, False, None
+        self._after_reload = None          # a message for when the rebuilt window is visible
+        self._wn_open = {"v" + self.VERSION}      # what's new: only the current version is open
+        self._upd_status = self._upd_now = self._banner_btn = self._banner_label = None
+        self._hover = self._nav_source = None
+        self._bar_glide = False
         self.veil = None
         self._painting, self._after_paint = False, None        # see widgets.paint_now
         self._prebuild_job = None
@@ -203,6 +213,7 @@ class BrandApp(UiJobs, ctk.CTk):
             self.after(1500, self._startup_update)
         self._check_online()
         self._prebuild_soon(3500)
+        self.after(800, self.tell_problems)
 
     def load_tool_settings(self):
         """(Re)load the settings only this tool has: favorites, shortcuts, motion, …"""
@@ -210,6 +221,17 @@ class BrandApp(UiJobs, ctk.CTk):
         self.tool_settings.load(migrate=self.MIGRATE_SETTINGS)
         if "motion" not in self.tool_settings.stored and not winapi.animations_enabled():
             self.tool_settings["motion"] = "off"       # follow Windows until the user decides
+
+    def tell_problems(self):
+        """Say which stored files were damaged or can't be read."""
+        if not storage.problems:
+            return
+        if self._overlay is not None or any(isinstance(w, Splash) for w in self.winfo_children()):
+            self.after(500, self.tell_problems)      # it would lie below them
+            return
+        while storage.problems:
+            name, state, aside = storage.problems.pop(0)
+            self.toast(t("st_broken", name, aside) if state == "broken" else t("st_locked", name), "warn", 20000)
 
     # ── saving, window state ──
     def save_soon(self):
@@ -281,12 +303,42 @@ class BrandApp(UiJobs, ctk.CTk):
             want = self.tool_settings["last_page"]
         return next((i for i, p in enumerate(self.PAGES) if p.key == want), 0)
 
+    def leaving_ends(self):
+        """What would stop if the app ended now: {name: question}."""
+        names = ", ".join(dict.fromkeys(job.text for job in self.jobs_running))
+        return {"jobs": t("leave_jobs", names)} if names else {}
+
+    def may_leave(self, known=()):
+        """Ask before the app ends or is built again. known: names from leaving_ends() that were
+        already asked about. False: the user wants to stay."""
+        return all(ask(self, t("confirm"), text, danger=True) == "yes"
+                   for name, text in self.leaving_ends().items() if name not in known)
+
     def close(self):
-        """The user closes the window. Override to ask first."""
-        self.destroy()
+        """The user closes the window."""
+        if self.may_leave():
+            self.destroy()
+
+    def _stop_jobs(self, seconds=2.0):
+        """Threads end with the app, but not the programs they have started: give the jobs a
+        moment to clean up after themselves."""
+        jobs, end = list(self.jobs_running), time.monotonic() + seconds
+        for job in jobs:
+            job.abandon()
+        for job in jobs:
+            if job.cancel is not None and job.thread is not None:
+                job.thread.join(max(0.0, end - time.monotonic()))
+        if self.CHILDREN:
+            for pid, name in winapi.descendants(os.getpid()):
+                if name.lower() in self.CHILDREN:
+                    winapi.end_process(pid)
 
     def destroy(self):
         """Closing the window (also before an update or a restart as admin)."""
+        self._stop_jobs()
+        for job in (self._tick_job, self._online_job, self._prebuild_job, self._save_job):
+            if job is not None:
+                self.after_cancel(job)
         self._remember_window()
         self.tool_settings.save()
         self._notifier.close()
@@ -319,7 +371,7 @@ class BrandApp(UiJobs, ctk.CTk):
     # ── layout ──
     def build(self, current):
         self.configure(fg_color=C.bg)
-        if hasattr(self, "_hover"):
+        if self._hover is not None:
             self._hover.stop()
         if self.veil is not None:
             self.veil.destroy()
@@ -355,8 +407,8 @@ class BrandApp(UiJobs, ctk.CTk):
         if self._overlay is not None and self._overlay.winfo_exists():
             self._overlay.tkraise()
         # keep the update banner visible across rebuilds until it is dismissed
-        info = getattr(self, "_update_info", None)
-        if info and info.get("available") and not getattr(self, "_update_dismissed", False):
+        info = self._update_info
+        if info and info.get("available") and not self._update_dismissed:
             self.notify_update(info.get("latest", ""), slide=False)
 
     # ── sidebar ──
@@ -374,7 +426,8 @@ class BrandApp(UiJobs, ctk.CTk):
         self.bell_btn = ctk.CTkButton(titlerow, text="🔔", width=30, height=30, corner_radius=2, hover=False,
                                       fg_color=C.panel, text_color=C.muted,
                                       font=font(15), command=self.show_whatsnew)
-        self.bell_btn.pack(side="left", padx=(8, 0), pady=(4, 0))
+        if self.CHANGELOG:
+            self.bell_btn.pack(side="left", padx=(8, 0), pady=(4, 0))
         tooltip(self.bell_btn, "whatsnew")
         self.contact_btn = None
         if self.CONTACT:
@@ -483,7 +536,7 @@ class BrandApp(UiJobs, ctk.CTk):
 
     def _bar_soon(self, glide=False):
         """Put the accent bar next to the current module once the layout has settled."""
-        self._bar_glide = glide or getattr(self, "_bar_glide", False)
+        self._bar_glide = glide or self._bar_glide
         if self._bar_job is None and not self._bar_hold:
             self._bar_job = self.after_idle(self._place_bar)
 
@@ -497,7 +550,7 @@ class BrandApp(UiJobs, ctk.CTk):
         if not rows:
             self.anim.cancel("bar")
             return bar.place_forget()
-        b = next((r for r in rows if r is getattr(self, "_nav_source", None)), rows[-1])
+        b = next((r for r in rows if r is self._nav_source), rows[-1])
         y, h = b.winfo_rooty() - self._nav.winfo_rooty(), b.winfo_height()
         if glide:                          # chosen with the keyboard it may be out of sight
             canvas, total = self._nav._parent_canvas, max(1, self._nav.winfo_height())
@@ -681,6 +734,8 @@ class BrandApp(UiJobs, ctk.CTk):
         self._go(i)
 
     def show_whatsnew(self):
+        if not self.CHANGELOG:
+            return
         self._go("whatsnew")
 
     def show_contact(self):
@@ -902,7 +957,7 @@ class BrandApp(UiJobs, ctk.CTk):
         self.status_right = label(inner, "", muted=True, size=tokens.FONT_HINT, height=20)
         self.status_right.grid(row=0, column=2, sticky="e", padx=14)
         # one ticker only: cancel the one of a previous build() so they don't add up
-        if getattr(self, "_tick_job", None) is not None:
+        if self._tick_job is not None:
             self.after_cancel(self._tick_job)
         self._ticks = 0
         self._tick()
@@ -910,14 +965,14 @@ class BrandApp(UiJobs, ctk.CTk):
     def _tick(self):
         """Once a second: clock, cursor and job; every second time the live values."""
         self._tick_job = self.after(1000, self._tick)
-        if self.state() == "iconic":
-            return
         self._ticks += 1
-        if not self.anim.busy():
+        if not self.anim.busy():           # also while minimized: the watchers go on for hours
             if self._ticks % 60 == 0:
                 gc.collect()
             elif gc.get_count()[0] > 5000:
                 gc.collect(1)
+        if self.state() == "iconic":
+            return
         on = not self.anim.enabled or self._ticks % 2 == 0
         self.cursor.configure(text_color=C.accent if on else C.panel)
         if self._ticks % 2:
@@ -947,7 +1002,10 @@ class BrandApp(UiJobs, ctk.CTk):
         def done(online):
             self._online = online
         self.bg(winapi.is_online, done, failed=lambda e: None,
-                always=lambda: self.after(30000, self._check_online))
+                always=self._check_online_later)
+
+    def _check_online_later(self):
+        self._online_job = self.after(30000, self._check_online)
 
     def notify_done(self):
         """A long job is finished: make the taskbar button flash if the user is elsewhere."""
@@ -970,15 +1028,11 @@ class BrandApp(UiJobs, ctk.CTk):
         label(head, f"// {t('wn_sub2')}", muted=True, size=12).pack(anchor="w", pady=(2, 0))
         box = self._wn = TextView(container)
         box.pack(fill="both", expand=True)
-        versions = [("v1.5", "cl_v15"), ("v1.4", "cl_v14"), ("v1.3", "cl_v13"),
-                    ("v1.2", "cl_v12"), ("v1.1", "cl_v11"), ("v1.0", "cl_v10")]
-        if not hasattr(self, "_wn_open"):
-            self._wn_open = {"v" + self.VERSION}      # only current version expanded by default
         box.tag("part", size=14, bold=True, above=8, below=3, indent=18)
         box.tag("dot", color=C.accent, size=12, bold=True, above=2, below=2, indent=18, hanging=20)
         box.tag("item", color=C.muted, above=2, below=2, indent=18, hanging=20)
         box.tag("gap", size=4)
-        for ver, key in versions:
+        for ver, key in self.CHANGELOG:
             cur = ver == "v" + self.VERSION
             box.tag("head " + ver, color=C.accent if cur else C.text, size=15, bold=True, above=11, below=11, indent=12,
                     background=C.panel, command=lambda v=ver: self._wn_toggle(v))
@@ -1021,7 +1075,7 @@ class BrandApp(UiJobs, ctk.CTk):
 
     def _alive(self, name):
         """True if the widget stored in self.<name> exists (settings and banner come and go)."""
-        w = getattr(self, name, None)
+        w = getattr(self, name)
         return w is not None and bool(w.winfo_exists())
 
     # ── updates ──
@@ -1044,7 +1098,7 @@ class BrandApp(UiJobs, ctk.CTk):
 
     def show_update_state(self):
         """Show a known update in the settings."""
-        info = getattr(self, "_update_info", None) or {}
+        info = self._update_info or {}
         if info.get("available") and self._alive("_upd_status"):
             self._upd_status.configure(text=t("update_available", info.get("latest", "")))
             self._upd_now.pack(side="left", padx=(8, 0))
@@ -1053,32 +1107,47 @@ class BrandApp(UiJobs, ctk.CTk):
         def status(text):
             if self._alive("_upd_status"):
                 self._upd_status.configure(text=text)
-        self._run_update_async(status)
+        self._run_update_async(status, "_upd_now")
 
-    def _set_update_buttons(self, on):
-        for name in ("_upd_now", "_banner_btn"):
-            if self._alive(name):
-                getattr(self, name).configure(state="normal" if on else "disabled")
+    # what do_update_flow() returns if there was no update → what the user is told
+    UPDATE_RESULTS = {"checksum-mismatch": "upd_mismatch", "no-checksum": "upd_no_sum", "no-permission": "upd_no_right",
+                      "download-failed": "upd_no_load"}
 
-    def _run_update_async(self, status):
-        """Run do_update_flow() off the UI thread (it downloads the exe) and report through
-        status(text). Only one update runs at a time, whichever button started it. On
+    def _run_update_async(self, status, name):
+        """Run do_update_flow(progress, cancel) off the UI thread (it downloads the exe) and
+        report through status(text). name: the attribute with the button that was pressed; it
+        turns into CANCEL. Only one update runs at a time, whichever button started it. On
         success the app closes so the swap can run."""
         if self._update_running:
             return status(t("upd_running"))
+        known = self.leaving_ends()        # better asked before the download than after it
+        if not self.may_leave():
+            return
         self._update_running = True
-        self._set_update_buttons(False)
-        status(t("update_page"))
+        pressed = getattr(self, name)
+        other = [getattr(self, n) for n in ("_upd_now", "_banner_btn") if n != name and self._alive(n)]
+        status(t("upd_progress", "…"))
+
+        def show(part):
+            status(t("upd_progress", f"{part * 100:.0f} %"))
+            self.job_progress(pressed, part)
+        progress = self.throttled(show)
 
         def finished():
             self._update_running = False
-            self._set_update_buttons(True)
+            for n in ("_upd_now", "_banner_btn"):        # they may have been built again meanwhile
+                if self._alive(n):
+                    getattr(self, n).configure(state="normal")
 
         def done(res):
-            if res == "updating":
-                return self.destroy()
-            status({"mismatch": t("upd_mismatch"), "manual": t("upd_manual")}.get(res, t("update_fail")))
-        self.bg(self.do_update_flow, done, always=finished, failed=lambda e: status(t("update_fail")))
+            if res != "updating":
+                return status(t(self.UPDATE_RESULTS.get(res, "upd_manual")))
+            leave = self.may_leave(known)
+            self.finish_update(leave)
+            self.destroy() if leave else status(t("cancelled"))
+        self.bg(lambda cancel: self.do_update_flow(progress, cancel), done, *other, busy=pressed, always=finished,
+                cancel=threading.Event(), cancelled=lambda: status(t("cancelled")), text=t("job_update"),
+                failed=lambda e: status(t("update_fail")))
 
     def _startup_update(self):
         def finish(info):
@@ -1118,7 +1187,7 @@ class BrandApp(UiJobs, ctk.CTk):
         def status(text):
             if self._alive("_banner_label"):
                 self._banner_label.configure(text="⬆  " + text)
-        self._run_update_async(status)
+        self._run_update_async(status, "_banner_btn")
 
     def _uninstall(self):
         if self.tool_settings.locked:
@@ -1140,11 +1209,17 @@ class BrandApp(UiJobs, ctk.CTk):
     def reset_settings(self):
         if ask(self, t("reset"), t("reset_q"), (("reset", "primary"), ("cancel", "ghost"))) != "reset":
             return
+        if not self.may_reload():
+            return
         if not brand.reset():   # resets the appearance only; the tool's own settings are kept
             self._after_reload = t("save_fail")
         self._reload()
 
     # ── apply settings: rebuild the whole UI behind a loading screen ──
+    def may_reload(self):
+        """The pages are built again, and their jobs end with them."""
+        return self.may_leave(known=[name for name in self.leaving_ends() if name != "jobs"])
+
     def _reload(self):
         self._show_overlay(self._do_reload)
 
@@ -1177,9 +1252,9 @@ class BrandApp(UiJobs, ctk.CTk):
     def _ui_ready(self):
         """True once the rebuilt sidebar and content are really drawn (not 1px stubs)."""
         try:
-            if getattr(self, "content", None) is None or self.content.winfo_width() <= 1:
+            if self.content.winfo_width() <= 1:
                 return False
-            visible = [b for b in getattr(self, "buttons", []) if b is not None and b.winfo_ismapped()]
+            visible = [b for b in self.buttons if b is not None and b.winfo_ismapped()]
             if visible and any(b.winfo_width() <= 1 for b in visible):
                 return False
             return True
@@ -1243,7 +1318,7 @@ class BrandApp(UiJobs, ctk.CTk):
             if ov is not None and ov.winfo_exists():
                 ov.destroy()
             self._overlay = None
-            message, self._after_reload = getattr(self, "_after_reload", None), None
+            message, self._after_reload = self._after_reload, None
             if message:
                 toast(self, message, "err", 6000)
             self._prebuild_soon(500)

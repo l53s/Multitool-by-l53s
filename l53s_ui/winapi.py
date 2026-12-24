@@ -2,15 +2,200 @@
 import ctypes
 import os
 import socket
+import subprocess
+import time
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0      # start console programs hidden
+
+
+# ── programs and libraries of Windows ──
+# Always with their full path: for a bare name Windows looks into the folder of our exe first,
+# and in Downloads anything can lie next to it.
+def windows_dir():
+    try:
+        buf = ctypes.create_unicode_buffer(300)
+        if ctypes.windll.kernel32.GetSystemWindowsDirectoryW(buf, 300):
+            return buf.value
+    except (AttributeError, OSError):
+        pass
+    return os.environ.get("SystemRoot") or r"C:\Windows"
+
+
+_PLACES = {"powershell.exe": r"System32\WindowsPowerShell\v1.0", "explorer.exe": ""}
+
+
+def system_path(name):
+    """Where a program that comes with Windows lies."""
+    return "\\".join(part for part in (windows_dir(), _PLACES.get(name, "System32"), name) if part)
+
+
+def system_exe(name):
+    """What to start for a program that comes with Windows."""
+    return system_path(name) if os.name == "nt" else name
+
+
+def dll(name):
+    """A library of Windows, taken from System32 only."""
+    return ctypes.WinDLL(name, use_last_error=True, winmode=0x800)
+
+
+def run_hidden(program, *args, timeout=20, encoding="oem"):
+    """Run a console program of Windows without a window. Returns (exit code, output, errors)."""
+    r = subprocess.run([system_exe(program), *args], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                       encoding=encoding if os.name == "nt" or encoding != "oem" else None, errors="replace",
+                       creationflags=CREATE_NO_WINDOW, timeout=timeout)
+    return r.returncode, r.stdout or "", r.stderr or ""
+
+
+def explore(target, select=False):
+    """Have Explorer open a folder or an address, or show a file in its folder."""
+    exe = system_exe("explorer.exe")
+    if os.name != "nt":
+        return subprocess.Popen([exe, str(target)])
+    # one string: Explorer reads its command line in its own way, and only the quotes keep a
+    # comma in the path from being taken for the next option
+    return subprocess.Popen(f'"{exe}" {"/select," if select else ""}"{target}"')
+
+
+# ── processes ──
+class _PROCESSENTRY(ctypes.Structure):
+    _fields_ = [("dwSize", ctypes.c_uint32), ("cntUsage", ctypes.c_uint32), ("pid", ctypes.c_uint32),
+                ("heap", ctypes.c_size_t), ("module", ctypes.c_uint32), ("threads", ctypes.c_uint32),
+                ("parent", ctypes.c_uint32), ("prio", ctypes.c_long), ("flags", ctypes.c_uint32), ("exe", ctypes.c_wchar * 260)]
+
+
+def processes():
+    """Everything that runs: [(pid, pid of the parent, program name)]; [] if unknown."""
+    try:
+        k32, ptr = dll("kernel32"), ctypes.c_void_p
+    except (AttributeError, OSError):
+        return []
+    k32.CreateToolhelp32Snapshot.restype = ptr
+    k32.Process32FirstW.argtypes = k32.Process32NextW.argtypes = (ptr, ptr)
+    k32.CloseHandle.argtypes = (ptr,)
+    snap = k32.CreateToolhelp32Snapshot(2, 0)
+    if snap in (None, ptr(-1).value):
+        return []
+    e, found = _PROCESSENTRY(), []
+    e.dwSize = ctypes.sizeof(e)
+    ok = k32.Process32FirstW(snap, ctypes.byref(e))
+    while ok:
+        found.append((e.pid, e.parent, e.exe))
+        ok = k32.Process32NextW(snap, ctypes.byref(e))
+    k32.CloseHandle(snap)
+    return found
+
+
+def _born(pid):
+    """When a process started, as a number that grows; None if Windows doesn't say."""
+    try:
+        k32, ptr = dll("kernel32"), ctypes.c_void_p
+        k32.OpenProcess.restype, k32.CloseHandle.argtypes = ptr, (ptr,)
+        k32.GetProcessTimes.argtypes = (ptr,) * 5
+        handle = k32.OpenProcess(0x1000, 0, pid)         # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return None
+        times = [ctypes.c_uint64() for _ in range(4)]
+        ok = k32.GetProcessTimes(handle, *map(ctypes.byref, times))
+        k32.CloseHandle(handle)
+        return times[0].value if ok else None
+    except (AttributeError, OSError):
+        return None
+
+
+def descendants(pid, running=None, born=_born):
+    """[(pid, name)] of everything the process has started, directly or not, the deepest first.
+    Windows gives numbers out again: what is older than its "parent" belongs to somebody else."""
+    children = {}
+    for child, parent, name in processes() if running is None else running:
+        if child != parent:
+            children.setdefault(parent, []).append((child, name))
+    found, todo, seen = [], [pid], {pid}
+    while todo:
+        parent = todo.pop()
+        for child, name in children.get(parent, ()):
+            if child not in seen and (born(child) or 0) >= (born(parent) or float("inf")):
+                seen.add(child)
+                found.append((child, name))
+                todo.append(child)
+    return found[::-1]
+
+
+def end_process(pid):
+    """End a process at once. False if that isn't possible."""
+    try:
+        k32, ptr = dll("kernel32"), ctypes.c_void_p
+        k32.OpenProcess.restype, k32.TerminateProcess.argtypes, k32.CloseHandle.argtypes = ptr, (ptr, ctypes.c_uint), (ptr,)
+        handle = k32.OpenProcess(1, 0, pid)              # PROCESS_TERMINATE
+        if not handle:
+            return False
+        done = bool(k32.TerminateProcess(handle, 1))
+        k32.CloseHandle(handle)
+        return done
+    except (AttributeError, OSError):
+        return False
+
+
+# ── only one window of a tool ──
+class OneInstance:
+    """A second window would load the same settings and notes, and whoever saves last would
+    undo the changes of the other one. first is False if another one is running."""
+    _EXISTS, _DENIED = 183, 5              # denied: the other one runs as administrator
+
+    def __init__(self, name, wait=0.0):
+        """wait: how many seconds an older one may still need to close (after a restart)."""
+        self._handle, self.first = None, True
+        end = time.monotonic() + wait
+        while not self._take(name):
+            if time.monotonic() >= end:
+                self.first = False
+                return
+            time.sleep(0.1)
+
+    def _take(self, name):
+        try:
+            k32 = dll("kernel32")
+            k32.CreateMutexW.restype, k32.CloseHandle.argtypes = ctypes.c_void_p, (ctypes.c_void_p,)
+        except (AttributeError, OSError):
+            return True                    # not on Windows
+        k32.CreateMutexW.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p)
+        ctypes.set_last_error(0)
+        handle, code = k32.CreateMutexW(None, 0, "Local\\" + name), ctypes.get_last_error()
+        if handle and code != self._EXISTS:
+            self._handle = handle          # kept until this process ends
+            return True
+        if handle:
+            k32.CloseHandle(handle)
+        return not handle and code != self._DENIED         # no mutex at all: rather start than not
+
+
+def show_window(title, seconds=5.0):
+    """Bring the window with this title to the front. It may just be opening, so wait for it."""
+    try:
+        u = dll("user32")
+        u.FindWindowW.restype, u.FindWindowW.argtypes = ctypes.c_void_p, (ctypes.c_wchar_p, ctypes.c_wchar_p)
+        for f in (u.IsIconic, u.SetForegroundWindow):
+            f.argtypes = (ctypes.c_void_p,)
+        u.ShowWindow.argtypes = (ctypes.c_void_p, ctypes.c_int)
+    except (AttributeError, OSError):
+        return False
+    end = time.monotonic() + seconds
+    while True:
+        hwnd = u.FindWindowW("TkTopLevel", title)
+        if hwnd:
+            if u.IsIconic(hwnd):
+                u.ShowWindow(hwnd, 9)      # SW_RESTORE
+            return bool(u.SetForegroundWindow(hwnd))
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.2)
 
 
 def is_online():
     """True if the PC has a network connection. Sends nothing."""
     try:
         flags = ctypes.c_ulong()
-        return bool(ctypes.windll.wininet.InternetGetConnectedState(ctypes.byref(flags), 0))
+        return bool(dll("wininet").InternetGetConnectedState(ctypes.byref(flags), 0))
     except Exception:
         pass
     try:                                    # connect() on UDP only looks up a route
@@ -65,7 +250,7 @@ class Notifier:
         self._path, self._icon, self._symbol = icon, None, None
 
     def _load(self):
-        load = ctypes.WinDLL("user32").LoadImageW
+        load = dll("user32").LoadImageW
         load.restype = ctypes.c_void_p
         load.argtypes = (ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_uint)
         return load(None, self._path, 1, 0, 0, 0x10 | 0x40) if self._path else None
@@ -115,7 +300,7 @@ def bgra_to_ppm(data, w, h):
 def _libs():
     """user32 and gdi32 of our own, so that these signatures don't affect anyone else's."""
     if not hasattr(_libs, "both"):
-        u, g, p, i = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32"), ctypes.c_void_p, ctypes.c_int
+        u, g, p, i = dll("user32"), dll("gdi32"), ctypes.c_void_p, ctypes.c_int
         for f, restype, argtypes in (
                 (u.GetDC, p, (p,)), (u.ReleaseDC, i, (p, p)), (g.CreateCompatibleDC, p, (p,)),
                 (g.CreateDIBSection, p, (p, p, ctypes.c_uint, p, p, ctypes.c_uint32)), (g.SelectObject, p, (p, p)),
@@ -208,7 +393,7 @@ def drawing(hwnd, on):
 def next_picture():
     """Wait until Windows has shown everything drawn so far (one screen refresh at most)."""
     try:
-        ctypes.windll.dwmapi.DwmFlush()
+        dll("dwmapi").DwmFlush()
     except Exception:
         pass
 

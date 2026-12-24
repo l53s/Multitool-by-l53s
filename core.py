@@ -18,7 +18,9 @@ import re
 import stat
 import errno
 import tempfile
+import unicodedata
 import uuid
+import zlib
 import ipaddress
 import urllib.request
 import urllib.parse
@@ -30,14 +32,33 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 # l53s_ui.storage / .i18n are GUI-free, so the logic here stays testable without tkinter
 from l53s_ui.jobs import Cancelled, check_cancel
-from l53s_ui.winapi import CREATE_NO_WINDOW
+from l53s_ui.winapi import (CREATE_NO_WINDOW, descendants, dll, end_process, explore, run_hidden, system_exe, system_path,
+                            windows_dir)
 from l53s_ui.storage import (DATA_DIR, LEGACY_KEYS, SHARED_SETTINGS, atomic_write, data_file,
-                             drop_legacy_keys, tool_settings_name, tool_slug)
+                             drop_legacy_keys, open_json, tool_settings_name, tool_slug)
 
 TOOL_NAME = "MULTITOOL"         # the only place: main.py and all file names use it
 
 HOME = Path.home()
 DOWNLOADS = HOME / "Downloads"
+USER_AGENT = "l53s-multitool"
+
+
+def fetch(url, timeout=10, limit=1 << 20, total=None, headers=(), opener=None, cancel=None):
+    """The answer to a GET request as bytes. Raises OSError if it is bigger than `limit` or takes
+    longer than `total` seconds (4 x timeout), whatever the other side does: `timeout` alone
+    only means a pause in between. opener: another urllib opener, e.g. for a proxy."""
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **dict(headers)})
+    end, data = time.monotonic() + (total or 4 * timeout), bytearray()
+    with (opener.open if opener else urllib.request.urlopen)(req, timeout=timeout) as r:
+        while chunk := r.read1(1 << 16):
+            check_cancel(cancel)
+            data += chunk
+            if len(data) > limit:
+                raise OSError(f"the answer is bigger than {human(limit)}")
+            if time.monotonic() > end:
+                raise TimeoutError("the answer takes too long")
+    return bytes(data)
 
 
 def human(n):
@@ -104,12 +125,10 @@ def cpu_load(who="page"):
 
 def _ps(script):
     """Run a PowerShell script hidden and return stdout, or '' on any failure."""
+    # it would answer in the old DOS character set, without the umlauts in names of devices
+    utf8 = "try{[Console]::OutputEncoding=[System.Text.Encoding]::UTF8}catch{}\n"
     try:
-        out = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            creationflags=CREATE_NO_WINDOW, timeout=20)
-        return (out.stdout or "").strip()
+        return run_hidden("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", utf8 + script, encoding="utf-8")[1].strip()
     except Exception:
         return ""
 
@@ -142,7 +161,7 @@ def _graphics_cards():
     """The graphics cards that are in the PC now, as [(name, registry key of the driver)]. From
     the device list, because the list of screens leaves out a second card without a screen of
     its own — the fast one in many laptops. Purely virtual adapters don't count."""
-    api = ctypes.WinDLL("setupapi")
+    api = dll("setupapi")
     ptr, u32 = ctypes.c_void_p, ctypes.c_uint32
     open_, step, read, close = (api.SetupDiGetClassDevsW, api.SetupDiEnumDeviceInfo,
                                 api.SetupDiGetDeviceRegistryPropertyW, api.SetupDiDestroyDeviceInfoList)
@@ -366,11 +385,30 @@ def _is_reparse_point(path):
         return False
 
 
-def _walk(folder):
-    """os.walk that never leaves `folder`: os.walk alone follows junctions on Python < 3.12."""
-    for root, dirs, files in os.walk(folder):
-        dirs[:] = [d for d in dirs if not _is_reparse_point(os.path.join(root, d))]
-        yield root, dirs, files
+def _walk(folder, unread=None, cancel=None):
+    """Every folder below `folder` with the names of its files: (folder, [names]). Never leaves
+    `folder` through a link, and also gets to paths of more than 260 characters. Folders that
+    can't be read are added to the list `unread`."""
+    todo = [str(folder)]
+    while todo:
+        root, files, subs = todo.pop(), [], []
+        check_cancel(cancel)
+        try:
+            with os.scandir(_long(root)) as entries:
+                for e in entries:
+                    try:
+                        is_folder = e.is_dir()
+                    except OSError:
+                        is_folder = False
+                    if not is_folder:
+                        files.append(e.name)
+                    elif not _is_reparse_point(_long(os.path.join(root, e.name))):
+                        subs.append(os.path.join(root, e.name))
+        except OSError:
+            if unread is not None:
+                unread.append(root)
+        todo += reversed(subs)
+        yield root, files
 
 
 def _self_path():
@@ -428,29 +466,68 @@ def apply_sort(plan):
 # ── files ──
 # Long jobs take an optional `cancel` (threading.Event) and raise jobs.Cancelled soon after
 # it is set.
-def file_hash(path, cancel=None):
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
+def hashes(path, cancel=None, names=("md5", "sha1", "sha256")):
+    """The hashes of a file: {name: hex text}."""
+    hs = {name: hashlib.new(name) for name in names}
+    with open(_long(path), "rb") as fh:
         while block := fh.read(1 << 20):
             check_cancel(cancel)
-            h.update(block)
-    return h.hexdigest()
+            for h in hs.values():
+                h.update(block)
+    return {name: h.hexdigest() for name, h in hs.items()}
 
 
-def find_duplicates(folder, progress, cancel=None):
+_HASH_LENGTHS = (32, 40, 64)           # MD5, SHA1, SHA256
+
+
+def find_hashes(text):
+    """The MD5, SHA1 and SHA256 values in a pasted text, in lower case: on their own, behind
+    "sha256:", in front of a file name, or in pairs with spaces between them."""
+    text = text.strip().lower()
+    found = [h for h in re.findall(r"(?<![0-9a-z])[0-9a-f]{32,64}(?![0-9a-z])", text) if len(h) in _HASH_LENGTHS]
+    if not found:
+        joined = re.sub(r"^\s*(md5|sha-?1|sha-?256)\s*[:=]?|[\s:.-]", "", text)
+        found = [joined] if len(joined) in _HASH_LENGTHS and re.fullmatch("[0-9a-f]+", joined) else []
+    return found
+
+
+def _changed(path, size, mtime):
+    """True if the file isn't there any more, or isn't the one that was looked at."""
+    try:
+        st = os.stat(_long(path))
+        return (st.st_size, st.st_mtime) != (size, mtime)
+    except OSError:
+        return True
+
+
+def safe_to_delete(groups):
+    """Look again right before duplicates are deleted. groups: [[(path, size, mtime, delete?)]],
+    each one with the files that are the same. Returns (paths to delete, paths that are left out
+    because they changed, or because no unchanged file of their group would stay)."""
+    ok, skipped = [], []
+    for group in groups:
+        chosen = [f for f in group if f[3]]
+        stays = any(not _changed(*f[:3]) for f in group if not f[3])
+        for path, size, mtime, _ in chosen:
+            (ok if stays and not _changed(path, size, mtime) else skipped).append(path)
+    return ok, skipped
+
+
+def find_duplicates(folder, progress, cancel=None, unread=None):
     """Group identical files by content. Each group is (size, [(path, mtime), ...])
     sorted oldest-first. Symlinks are skipped; hardlinks (same device+inode) are
-    counted once — deleting them frees no space."""
+    counted once — deleting them frees no space. What can't be read goes to the list `unread`."""
+    unread = [] if unread is None else unread
     by_size = defaultdict(list)
     seen_inodes = set()
-    for root, _, files in _walk(folder):
+    for root, files in _walk(folder, unread, cancel):
         for name in files:
             check_cancel(cancel)
             p = Path(root) / name
             try:
-                if p.is_symlink():
+                if os.path.islink(_long(p)):
                     continue
-                st = p.stat()
+                st = os.stat(_long(p))
                 if st.st_size <= 0:
                     continue
                 ident = (st.st_dev, st.st_ino)
@@ -460,7 +537,7 @@ def find_duplicates(folder, progress, cancel=None):
                     seen_inodes.add(ident)
                 by_size[st.st_size].append((p, st.st_mtime))
             except OSError:
-                pass
+                unread.append(p)
     candidates = [(p, m, s) for s, g in by_size.items() if len(g) > 1 for (p, m) in g]
     total = len(candidates) or 1
     by_hash = defaultdict(list)
@@ -468,9 +545,9 @@ def find_duplicates(folder, progress, cancel=None):
         check_cancel(cancel)
         progress(i / total)
         try:
-            by_hash[(size, file_hash(p, cancel))].append((p, mtime))
+            by_hash[(size, hashes(p, cancel, ("sha256",))["sha256"])].append((p, mtime))
         except OSError:
-            pass
+            unread.append(p)
     groups = []
     for (size, _), members in by_hash.items():
         if len(members) > 1:
@@ -501,15 +578,16 @@ class RecycleError(OSError):
         self.code = code
 
 
-def to_recycle_bin(paths):
+def to_recycle_bin(paths, hwnd=None):
     """Move paths to the Recycle Bin. Uses abspath (not resolve) so a symlink/junction
-    is removed instead of its target. Returns (how many are gone, cancelled) — answering
+    is removed instead of its target. hwnd: our window, so Windows' own questions come up in
+    front of it. Returns (how many are gone, cancelled) — answering
     "no" to Windows' own warning is not an error. Raises RecycleError otherwise."""
     paths = [os.path.abspath(str(p)) for p in paths if p]
     if not paths:
         return 0, False
     buf = ctypes.create_unicode_buffer("\0".join(paths) + "\0\0")
-    op = _SHFILEOP(wFunc=3, pFrom=ctypes.addressof(buf), fFlags=_FOF_FLAGS)
+    op = _SHFILEOP(hwnd=hwnd, wFunc=3, pFrom=ctypes.addressof(buf), fFlags=_FOF_FLAGS)
     code = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
     cancelled = code in _CANCELLED or bool(op.fAnyOperationsAborted)
     if code and not cancelled:
@@ -517,15 +595,18 @@ def to_recycle_bin(paths):
     return sum(not os.path.lexists(p) for p in paths), cancelled
 
 
-def biggest(folder, top, cancel=None):
+def biggest(folder, top, cancel=None, unread=None):
+    """The biggest files as [(size, path)]. What can't be read goes to the list `unread`."""
     heap = []
-    for root, _, files in _walk(folder):
+    unread = [] if unread is None else unread
+    for root, files in _walk(folder, unread, cancel):
         for name in files:
             check_cancel(cancel)
             p = os.path.join(root, name)
             try:
-                s = os.path.getsize(p)
+                s = os.path.getsize(_long(p))
             except OSError:
+                unread.append(p)
                 continue
             if len(heap) < top:
                 heapq.heappush(heap, (s, p))
@@ -543,34 +624,38 @@ class FolderSizes:
     def __init__(self, root):
         self.root = os.path.abspath(str(root))
         self.sizes, self.files, self.children, self.unread = {}, {}, {}, 0
+        self._seen = set()                 # (device, number) of files with more than one name
 
     def scan(self, progress=None, cancel=None):
         """Read the disk. progress(number of files, bytes so far)."""
         self.sizes[self.root] = self.files[self.root] = 0
         todo, count, total = [(self.root, [self.root])], 0, 0
+        # Windows only tells about hard links when asked for every single file. That takes too
+        # long for a whole disk, but its own folder is full of them (WinSxS).
+        windows = os.path.normcase(windows_dir()) if os.name == "nt" else None
         while todo:
             check_cancel(cancel)
             path, above = todo.pop()       # above: the folders on the list this one counts for
             try:
-                entries = os.scandir(path)
+                entries = os.scandir(_long(path))
             except OSError:
                 self.unread += 1
                 continue
-            size = 0
+            size, ask = 0, windows is not None and _within(os.path.normcase(path), windows)
             with entries:
                 for e in entries:
                     try:
                         if e.is_dir(follow_symlinks=False):
                             if _is_link_entry(e):
                                 continue
-                            listed = above
+                            listed, sub = above, os.path.join(path, e.name)
                             if len(above) <= self.DEPTH and path == above[-1]:
-                                self.sizes[e.path] = self.files[e.path] = 0
-                                self.children.setdefault(path, []).append(e.path)
-                                listed = [*above, e.path]
-                            todo.append((e.path, listed))
+                                self.sizes[sub] = self.files[sub] = 0
+                                self.children.setdefault(path, []).append(sub)
+                                listed = [*above, sub]
+                            todo.append((sub, listed))
                         elif not e.is_symlink():
-                            size += e.stat(follow_symlinks=False).st_size
+                            size += self._size(e, ask)
                             count += 1
                     except OSError:
                         self.unread += 1
@@ -582,6 +667,17 @@ class FolderSizes:
             if progress:
                 progress(count, total)
         return self
+
+    def _size(self, entry, ask):
+        """Its size, or 0 for a further name of a file that was already counted."""
+        st = entry.stat(follow_symlinks=False)
+        if ask:
+            st = os.stat(entry.path, follow_symlinks=False)
+        if st.st_nlink > 1:
+            if (st.st_dev, st.st_ino) in self._seen:
+                return 0
+            self._seen.add((st.st_dev, st.st_ino))
+        return st.st_size
 
     def level(self, folder):
         """What is in this folder: (total, [(path, size)] biggest first, size of the files
@@ -602,16 +698,6 @@ def _is_link_entry(entry):
         return entry.is_symlink()
 
 
-def hashes(path, cancel=None):
-    hs = {name: hashlib.new(name) for name in ("md5", "sha1", "sha256")}
-    with open(path, "rb") as fh:
-        while block := fh.read(1 << 20):
-            check_cancel(cancel)
-            for h in hs.values():
-                h.update(block)
-    return {name: h.hexdigest() for name, h in hs.items()}
-
-
 # ── network ──
 SPEED_URLS = ["https://speed.cloudflare.com/__down?bytes=25000000",
               "https://proof.ovh.net/files/10Mb.dat",
@@ -625,17 +711,15 @@ def local_ip():
 
 
 def public_ip():
-    req = urllib.request.Request("https://api.ipify.org", headers={"User-Agent": "Mozilla/5.0"})
-    return urllib.request.urlopen(req, timeout=5).read().decode()
+    return str(ipaddress.ip_address(fetch("https://api.ipify.org", timeout=5, limit=1000).decode().strip()))
 
 
 def ping(host):
     host = (host or "").strip()
     if not host or host.startswith("-"):     # no flags; "-t" would ping forever
         raise ValueError("invalid")
-    r = subprocess.run(["ping", "-n", "4", host], capture_output=True, text=True, encoding="oem",
-                       errors="replace", creationflags=CREATE_NO_WINDOW, timeout=30)
-    return (r.stdout or r.stderr).strip()
+    _, out, err = run_hidden("ping.exe", "-n", "4", host, timeout=30)
+    return (out or err).strip()
 
 
 def valid_host(host):
@@ -651,9 +735,14 @@ def parse_port(text):
 
 
 def port_open(host, port):
-    with socket.socket() as s:
-        s.settimeout(2)
-        return s.connect_ex((host, port)) == 0
+    """True if something answers there (IPv4 or IPv6). An unknown host raises."""
+    try:
+        with socket.create_connection((host.strip("[]"), port), timeout=2):
+            return True
+    except socket.gaierror:
+        raise
+    except OSError:
+        return False
 
 
 def speedtest(cancel=None):
@@ -690,7 +779,7 @@ def _is_protected_dir(path):
     return path.name.startswith(".") or _is_reparse_point(path) or _is_hidden_or_system(path)
 
 
-def empty_folders(folder):
+def empty_folders(folder, cancel=None):
     """All empty folders under `folder`: a folder counts as empty when it holds no files
     and every subfolder is itself empty (so a/b/c all-empty is reported whole). Protected
     and unreadable folders are never entered and count as content, so their parents are
@@ -700,6 +789,7 @@ def empty_folders(folder):
         return []                                  # someone picked the inside of a repository
     seen = []                                      # (path, subfolder names, has other content)
     for root, dirs, files in os.walk(folder):
+        check_cancel(cancel)
         r = Path(root)
         keep = [d for d in dirs if not _is_protected_dir(r / d)]
         seen.append((r, keep, bool(files) or len(keep) < len(dirs)))
@@ -806,7 +896,9 @@ TEMP_AGES = {"1h": 1, "24h": 24, "7d": 7 * 24, "30d": 30 * 24, "all": 0}
 _DAY = 86400
 # what this or another Multitool may still be using, and for how long that is assumed:
 # unpacked programs, the files of an open sandbox, the batch of a running update or uninstall
-_IN_USE_FOR = {"_MEI": _DAY, "l53s_sandbox_": _DAY, "l53s_update.bat": 3600, "l53s_uninstall.bat": 3600}
+_JOB_PREFIX = "l53s_job_"
+_IN_USE_FOR = {"_MEI": _DAY, "l53s_sandbox_": _DAY, _JOB_PREFIX: 3600,
+               "l53s_update.bat": 3600, "l53s_uninstall.bat": 3600}        # versions before 1.5
 
 
 def _cutoff(age):
@@ -1013,7 +1105,7 @@ def file_users(paths):
     if not paths:
         return []
     try:
-        rm = ctypes.WinDLL("rstrtmgr")
+        rm = dll("rstrtmgr")
         session, key = ctypes.c_uint32(), ctypes.create_unicode_buffer(33)
         if rm.RmStartSession(ctypes.byref(session), 0, key):
             return []
@@ -1042,7 +1134,7 @@ def delete_at_restart(files):
     files older than a day: a newer one may belong to an installation that goes on after the
     restart. Returns (marked, refused by Windows, too new)."""
     inside = _inside_check(_safe_temp())
-    move = ctypes.WinDLL("kernel32", use_last_error=True).MoveFileExW
+    move = dll("kernel32").MoveFileExW
     move.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32)
     done = failed = young = 0
     for path, _ in files:
@@ -1062,15 +1154,16 @@ def delete_at_restart(files):
 NOTES_FILE = data_file("multitool_notes.json")
 
 
+_notes_readable = True
+
+
 def load_notes():
-    try:
-        data = json.loads(NOTES_FILE.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    if not isinstance(data, list):
-        return []
+    """The stored notes. A damaged file is put aside; for one that can't be read right now, see
+    notes_readable()."""
+    global _notes_readable
+    data, _notes_readable = open_json(NOTES_FILE, list)
     notes = []
-    for n in data:
+    for n in data or ():
         if not isinstance(n, dict):
             continue
         name, path = n.get("name"), n.get("path")
@@ -1080,24 +1173,50 @@ def load_notes():
     return notes
 
 
+def notes_readable():
+    """False: there is a file with notes, but it couldn't be read. Then nothing may be saved,
+    or the new notes would replace all the old ones."""
+    return _notes_readable
+
+
 def save_notes(notes):
+    if not _notes_readable:
+        raise PermissionError(str(NOTES_FILE))
     atomic_write(NOTES_FILE, json.dumps(notes, ensure_ascii=False, indent=2))
 
 
 # ── backup / restore ──
-# Everything the tool stores lives flat in one folder (DATA_DIR = %APPDATA%\l53s):
-# notes, settings, language and anything added in future versions. A backup simply
-# zips that folder; a restore unzips it back — so new data is covered automatically.
+# Everything the tool stores lives flat in one folder (DATA_DIR = %APPDATA%\l53s). A backup is
+# a zip of the files listed here; a restore takes no other ones. New files have to be added.
 BACKUP_MARK = "l53s-multitool-backup"
 _MANIFEST = "l53s-backup.json"
 TOOL_SETTINGS_NAME = tool_settings_name(TOOL_NAME)
+BACKUP_FILES = {SHARED_SETTINGS: dict, "language.txt": str, TOOL_SETTINGS_NAME: dict, NOTES_FILE.name: list}
+_MAX_FILE, _MAX_BACKUP = 20 << 20, 50 << 20
+# what a restore has replaced; belongs to the Multitool, so uninstall takes it along
+BEFORE_RESTORE = tool_slug(TOOL_NAME) + "_before_restore.zip"
 
 
 def backup_targets():
-    """All files the tool currently stores (flat list under DATA_DIR)."""
-    if not DATA_DIR.exists():
-        return []
-    return [f for f in sorted(DATA_DIR.iterdir()) if f.is_file()]
+    """The files the tool currently stores."""
+    return [f for f in (DATA_DIR / name for name in sorted(BACKUP_FILES)) if f.is_file()]
+
+
+def _write_zip(out, files):
+    """Zip these files. If that fails, nothing is left of it."""
+    manifest = {"tool": "l53s-multitool",
+                "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "files": [f.name for f in files]}
+    part = out.with_name(out.name + ".tmp")
+    try:
+        with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr(_MANIFEST, json.dumps(manifest, ensure_ascii=False, indent=2))
+            for f in files:
+                z.write(f, f.name)          # stored by bare name → flat, portable
+        os.replace(part, out)
+    except BaseException:
+        silent_unlink(part)
+        raise
 
 
 def make_backup(dest_dir):
@@ -1113,60 +1232,82 @@ def make_backup(dest_dir):
     while out.exists():
         out = dest / f"{BACKUP_MARK}-{stamp}-{n}.zip"
         n += 1
-    manifest = {"tool": "l53s-multitool",
-                "created": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "files": [f.name for f in files]}
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr(_MANIFEST, json.dumps(manifest, ensure_ascii=False, indent=2))
-        for f in files:
-            z.write(f, f.name)          # stored by bare name → flat, portable
+    _write_zip(out, files)
     return out
 
 
-def _has_legacy_keys(zf):
+def _read_backup(zip_path):
+    """Everything usable in a backup as {name: bytes}, completely read and checked. Raises
+    RuntimeError("bad") for a damaged or foreign file, OSError if it can't be read at all."""
+    found, total = {}, 0
     try:
-        data = json.loads(zf.read(SHARED_SETTINGS))
-    except (KeyError, ValueError):
-        return False
-    return isinstance(data, dict) and any(key in data for key in LEGACY_KEYS)
+        with zipfile.ZipFile(Path(zip_path)) as z:
+            names = z.namelist()
+            if _MANIFEST not in names:
+                raise RuntimeError("bad")
+            for name in (n for n in BACKUP_FILES if n in names):
+                with z.open(name) as f:          # the size in the zip's own list may be a lie
+                    found[name] = f.read(_MAX_FILE + 1)      # reading to the end checks the CRC
+                total += len(found[name])
+                if len(found[name]) > _MAX_FILE or total > _MAX_BACKUP:
+                    raise RuntimeError("bad")
+    except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, ValueError, KeyError):
+        raise RuntimeError("bad") from None
+    except RuntimeError:                   # also: encrypted
+        raise RuntimeError("bad") from None
+    for name, raw in found.items():
+        try:
+            text = raw.decode("utf-8-sig")
+            if BACKUP_FILES[name] is not str and not isinstance(json.loads(text), BACKUP_FILES[name]):
+                raise RuntimeError("bad")
+        except (ValueError, RecursionError):
+            raise RuntimeError("bad") from None
+    if not found:
+        raise RuntimeError("bad")
+    return found
 
 
 def restore_backup(zip_path):
-    """Restore a backup zip into DATA_DIR. Returns how many files were restored.
-    Only flat, path-free entries are extracted (protects against zip traversal)."""
+    """Restore a backup zip into DATA_DIR, all of it or nothing. Returns how many files were
+    restored. What was there before is kept in BEFORE_RESTORE."""
+    new = _read_backup(zip_path)
+    count = len(new)
+    # a backup of an older version (favorites/shortcuts in the shared settings.json):
+    # drop the newer file, so loading takes them over instead of ignoring them
+    if TOOL_SETTINGS_NAME not in new and any(key in json.loads(new.get(SHARED_SETTINGS, b"{}").decode("utf-8-sig"))
+                                             for key in LEGACY_KEYS):
+        new[TOOL_SETTINGS_NAME] = None
+    before = {name: (DATA_DIR / name).read_bytes() if (DATA_DIR / name).exists() else None for name in new}
+    if there := backup_targets():
+        _write_zip(DATA_DIR / BEFORE_RESTORE, there)
+
+    def put(name, raw):
+        if raw is not None:
+            atomic_write(DATA_DIR / name, raw)
+        else:
+            (DATA_DIR / name).unlink(missing_ok=True)
+    done = []
     try:
-        zf = zipfile.ZipFile(Path(zip_path))
-    except Exception:
-        raise RuntimeError("bad")
-    with zf:
-        names = zf.namelist()
-        if _MANIFEST not in names:
-            raise RuntimeError("bad")
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        # a backup of an older version (favorites/shortcuts in the shared settings.json):
-        # drop the newer file, so loading takes them over instead of ignoring them
-        if TOOL_SETTINGS_NAME not in names and _has_legacy_keys(zf):
-            silent_unlink(DATA_DIR / TOOL_SETTINGS_NAME)
-        count = 0
-        for name in names:
-            if name == _MANIFEST:
-                continue
-            base = os.path.basename(name)
-            if not base or name != base:     # reject folders / any path or ".."
-                continue
-            (DATA_DIR / base).write_bytes(zf.read(name))
-            count += 1
-    if count == 0:
-        raise RuntimeError("bad")
+        for name, raw in new.items():
+            done.append(name)
+            put(name, raw)
+    except OSError:
+        for name in done:
+            try:
+                put(name, before[name])
+            except OSError:
+                pass                       # BEFORE_RESTORE still has it
+        raise
     return count
 
 
 def open_in_explorer(path):
+    """Open a folder, or show a file in its folder. Raises FileNotFoundError if it is gone:
+    Explorer would just open some other folder then."""
     p = Path(path)
-    if p.is_dir():
-        subprocess.Popen(["explorer", str(p)])
-    else:
-        subprocess.Popen(["explorer", "/select,", str(p)])
+    if not p.exists():
+        raise FileNotFoundError(str(p))
+    explore(p, select=not p.is_dir())
 
 
 # ── live sensors: temperatures (best-effort on Windows) ──
@@ -1188,11 +1329,10 @@ $disks = @(Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object {
 def _nvidia_temps():
     """GPU name + temperature via nvidia-smi (ships with the NVIDIA driver). [] if absent."""
     try:
-        out = subprocess.run(["nvidia-smi", "--query-gpu=name,temperature.gpu",
-                              "--format=csv,noheader,nounits"],
-                             capture_output=True, text=True, creationflags=CREATE_NO_WINDOW, timeout=8)
+        _, out, _ = run_hidden("nvidia-smi.exe", "--query-gpu=name,temperature.gpu", "--format=csv,noheader,nounits",
+                               timeout=8, encoding="utf-8")
         gpus = []
-        for line in (out.stdout or "").strip().splitlines():
+        for line in out.strip().splitlines():
             if "," in line:
                 name, temp = line.rsplit(",", 1)
                 try:
@@ -1252,14 +1392,37 @@ def launch_command():
     return f'"{_pythonw()}" "{script}"'
 
 
-def autostart_enabled():
+def _autostart_command():
+    """What Windows starts for us, None if there is no entry."""
     try:
         import winreg
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY) as k:
-            winreg.QueryValueEx(k, _RUN_NAME)
-        return True
-    except Exception:
+            return str(winreg.QueryValueEx(k, _RUN_NAME)[0])
+    except (ImportError, OSError):
+        return None
+
+
+def launch_target_exists(command):
+    """True if everything in quotes at the start of a stored command line is still there: the
+    program and, when running from source, the script."""
+    parts = re.match(r'(?:\s*"[^"%]*")*', command)[0]
+    names = re.findall(r'"([^"]*)"', parts)
+    return bool(names) and all(os.path.exists(n) for n in names)
+
+
+def autostart_enabled():
+    """True if Windows starts this program, and not one that lay somewhere else once."""
+    return _autostart_command() == launch_command()
+
+
+def repair_autostart():
+    """The program was moved: let the entry point to where it is now. Not if it belongs to
+    another copy that still exists. True if something was changed."""
+    command = _autostart_command()
+    if command is None or command == launch_command() or launch_target_exists(command):
         return False
+    set_autostart(True)
+    return True
 
 
 def set_autostart(on):
@@ -1272,6 +1435,33 @@ def set_autostart(on):
                 winreg.DeleteValue(k, _RUN_NAME)
             except FileNotFoundError:
                 pass
+
+
+# ── work for the time after this program has ended ──
+def _run_batch(lines, env=None):
+    """Run a batch file hidden and on its own. It lies in a new folder with a random name, so
+    nobody can put another one in its place, and removes that folder at the end."""
+    # as administrator not in the user's own temp folder: programs without rights can write there
+    parent = os.path.join(windows_dir(), "Temp") if is_admin() else None
+    folder = Path(tempfile.mkdtemp(prefix=_JOB_PREFIX, dir=parent))
+    bat = folder / "run.bat"
+    # the last line is read as a whole before the file is gone
+    end = [f'rd /s /q "{_bat_escape(str(folder))}" & exit']
+    bat.write_bytes(("\r\n".join(["@echo off", f'"{system_path("chcp.com")}" 65001 >nul', *lines, *end]) + "\r\n").encode("utf-8"))
+    # one string with quotes around the quotes: the only form that survives & and ( in the path
+    subprocess.Popen(_batch_command(bat), creationflags=CREATE_NO_WINDOW, cwd=windows_dir() if os.name == "nt" else None, env=env)
+
+
+def _batch_command(bat):
+    return f'"{system_path("cmd.exe")}" /d /s /c ""{bat}""'
+
+
+def _retry_lines(action, blocker, else_to):
+    """Batch lines: do `action` until the file `blocker` is gone, 20 times at most, then go to
+    `else_to`. Our own exe is only free once this process and its unpacker have ended."""
+    wait = f'"{system_path("ping.exe")}" 127.0.0.1 -n {{}} >nul'
+    return [wait.format(3), "set tries=0", ":retry", f"{action} >nul 2>&1", f'if not exist "{blocker}" goto done',
+            "set /a tries+=1", f"if %tries% geq 20 goto {else_to}", wait.format(2), "goto retry"]
 
 
 # ── uninstall ──
@@ -1315,21 +1505,11 @@ def _uninstall_batch(plan):
     exe's lock to go away, deletes the listed files one by one and then tries a plain
     rmdir, which Windows refuses for a folder that still contains anything."""
     exe = _bat_escape(str(plan["exe"]))
-    lines = ["@echo off", "chcp 65001 >nul", "ping 127.0.0.1 -n 3 >nul",
-             "set tries=0",
-             ":retry",
-             f'del /f /q "{exe}" >nul 2>&1',
-             f'if not exist "{exe}" goto gone',
-             "set /a tries+=1",
-             "if %tries% geq 20 goto gone",
-             "ping 127.0.0.1 -n 2 >nul",
-             "goto retry",
-             ":gone"]
+    lines = [*_retry_lines(f'del /f /q "{exe}"', exe, "done"), ":done"]
     lines += [f'del /f /q "{_bat_escape(str(f))}" >nul 2>&1' for f in plan["files"] if f != plan["exe"]]
     if plan["folder"]:
         lines.append(f'rmdir "{_bat_escape(str(plan["folder"]))}" >nul 2>&1')
-    lines.append('del /f /q "%~f0"')
-    return "\r\n".join(lines) + "\r\n"
+    return "\r\n".join(lines)
 
 
 def uninstall_info():
@@ -1368,10 +1548,7 @@ def uninstall():
     plan = _uninstall_plan()
     if plan is None:
         return
-    tmp = Path(os.environ.get("TEMP", os.environ.get("TMP", ".")))
-    bat = tmp / "l53s_uninstall.bat"
-    bat.write_bytes(_uninstall_batch(plan).encode("utf-8"))
-    subprocess.Popen(["cmd", "/c", str(bat)], creationflags=CREATE_NO_WINDOW, cwd=str(tmp))
+    _run_batch(_uninstall_batch(plan).split("\r\n"))
 
 
 def _bat_escape(path):
@@ -1395,18 +1572,20 @@ def _ver_tuple(s):
 
 
 def _sha256_for(text, exe_name):
-    """Pull a SHA256 (64 hex) for exe_name out of a checksums file or release body."""
-    if not text:
-        return None
-    exe_l = (exe_name or "").lower()
-    for line in text.lower().splitlines():
-        if exe_l and exe_l in line:
-            m = re.search(r"\b([a-f0-9]{64})\b", line)
-            if m:
-                return m.group(1)
+    """Pull a SHA256 (64 hex) for exe_name out of a checksums file or release body. A hash of
+    any other file is worse than none."""
+    text = (text or "").lower()
+    name = re.compile(r"(?<![\w.-])" + re.escape((exe_name or "").lower()) + r"(?![\w.-]*\w)")
+    for line in text.splitlines():
+        if exe_name and name.search(line) and (m := re.search(r"\b([a-f0-9]{64})\b", line)):
+            return m.group(1)
     # a bare .sha256 sidecar is often just the hash on its own
-    m = re.search(r"\b([a-f0-9]{64})\b", text.lower())
+    m = re.fullmatch(r"\s*([a-f0-9]{64})\s*", text)
     return m.group(1) if m else None
+
+
+_EXE_NAME = "Multitool.exe"
+_CHECKSUM_FILES = (_EXE_NAME.lower() + ".sha256", "sha256sums", "sha256sums.txt", "checksums.txt")
 
 
 def check_update(current):
@@ -1414,47 +1593,34 @@ def check_update(current):
     Returns {available, current, latest, url, exe_url, sha256} or {error:...}.
     sha256 is the published checksum for the .exe asset, if the release ships one."""
     try:
-        req = urllib.request.Request(
-            f"https://api.github.com/repos/{_REPO}/releases/latest",
-            headers={"User-Agent": "l53s-multitool", "Accept": "application/vnd.github+json"})
-        with urllib.request.urlopen(req, timeout=10) as r:
-            data = json.loads(r.read().decode("utf-8"))
+        data = json.loads(fetch(f"https://api.github.com/repos/{_REPO}/releases/latest", limit=4 << 20,
+                                headers={"Accept": "application/vnd.github+json"}))
     except Exception as e:
         return {"error": str(e)}
     latest = data.get("tag_name", "") or ""
-    assets = data.get("assets", []) or []
-    exe_url = exe_name = None
-    for a in assets:
-        if (a.get("name", "") or "").lower().endswith(".exe"):
-            exe_url, exe_name = a.get("browser_download_url"), a.get("name")
-            break
+    assets = {(a.get("name") or "").lower(): a.get("browser_download_url") for a in data.get("assets") or []}
+    exe_url = assets.get(_EXE_NAME.lower())
     # find a published SHA256: a checksums asset first, else the release notes
     sha = None
     if exe_url:
-        for a in assets:
-            n = (a.get("name", "") or "").lower()
-            if n.endswith(".sha256") or n in ("sha256sums", "sha256sums.txt", "checksums.txt"):
-                try:
-                    creq = urllib.request.Request(a.get("browser_download_url"),
-                                                  headers={"User-Agent": "l53s-multitool"})
-                    with urllib.request.urlopen(creq, timeout=10) as cr:
-                        sha = _sha256_for(cr.read().decode("utf-8", "replace"), exe_name)
-                except Exception:
-                    sha = None
-                if sha:
-                    break
-        if not sha:
-            sha = _sha256_for(data.get("body", "") or "", exe_name)
+        for url in filter(None, map(assets.get, _CHECKSUM_FILES)):
+            try:
+                sha = _sha256_for(fetch(url).decode("utf-8", "replace"), _EXE_NAME)
+            except Exception:
+                continue
+            if sha:
+                break
+        sha = sha or _sha256_for(data.get("body"), _EXE_NAME)
     return {"available": _ver_tuple(latest) > _ver_tuple(current),
             "current": current, "latest": latest,
             "url": data.get("html_url", f"https://github.com/{_REPO}/releases/latest"),
             "exe_url": exe_url, "sha256": sha}
 
 
-def do_update(exe_url, sha256=None):
-    """Download a new .exe release asset, VERIFY its SHA256, then self-replace.
-    Raises RuntimeError with a specific code on any problem, and never leaves a
-    half-written or unverified file behind:
+def do_update(exe_url, sha256=None, progress=None, cancel=None):
+    """Download a new .exe release asset and VERIFY its SHA256. Returns its path, for
+    install_update(). progress(0…1). Raises RuntimeError with a specific code on any problem,
+    and never leaves a half-written or unverified file behind:
       no-exe / no-checksum / checksum-mismatch / no-permission / download-failed."""
     if not (getattr(sys, "frozen", False) and exe_url):
         raise RuntimeError("no-exe")
@@ -1462,13 +1628,21 @@ def do_update(exe_url, sha256=None):
         raise RuntimeError("no-checksum")
     exe = Path(sys.executable)
     new = exe.with_name(exe.stem + "_new.exe")
-    h = hashlib.sha256()
+    h, done = hashlib.sha256(), 0
     try:
-        req = urllib.request.Request(exe_url, headers={"User-Agent": "l53s-multitool"})
-        with urllib.request.urlopen(req, timeout=180) as r, open(new, "wb") as f:
-            for chunk in iter(lambda: r.read(65536), b""):
+        req = urllib.request.Request(exe_url, headers={"User-Agent": USER_AGENT})
+        with open(new, "wb") as f, urllib.request.urlopen(req, timeout=60) as r:
+            size = int(r.headers.get("Content-Length") or 0)
+            while chunk := r.read(1 << 16):
+                check_cancel(cancel)
                 h.update(chunk)
                 f.write(chunk)
+                done += len(chunk)
+                if progress and size:
+                    progress(min(1, done / size))
+    except Cancelled:
+        silent_unlink(new)
+        raise
     except PermissionError:
         silent_unlink(new)
         raise RuntimeError("no-permission")
@@ -1478,29 +1652,20 @@ def do_update(exe_url, sha256=None):
     if h.hexdigest().lower() != sha256.strip().lower():
         silent_unlink(new)
         raise RuntimeError("checksum-mismatch")
-    # swap in a batch: retry the move until the old exe's lock is gone, then relaunch;
-    # if it never frees up, keep the old exe and clean the download away.
-    bat = Path(os.environ.get("TEMP", str(exe.parent))) / "l53s_update.bat"
-    old, nw = _bat_escape(str(exe)), _bat_escape(str(new))
-    bat.write_bytes((
-        "@echo off\r\n"
-        "chcp 65001 >nul\r\n"
-        "ping 127.0.0.1 -n 3 >nul\r\n"
-        "set tries=0\r\n"
-        ":retry\r\n"
-        f'move /y "{nw}" "{old}" >nul 2>&1\r\n'
-        f'if not exist "{nw}" goto done\r\n'
-        "set /a tries+=1\r\n"
-        "if %tries% geq 20 goto giveup\r\n"
-        "ping 127.0.0.1 -n 2 >nul\r\n"
-        "goto retry\r\n"
-        ":giveup\r\n"
-        f'del /f /q "{nw}" >nul 2>&1\r\n'
-        ":done\r\n"
-        f'start "" "{old}"\r\n'
-        'del /f /q "%~f0"\r\n').encode("utf-8"))
-    subprocess.Popen(["cmd", "/c", str(bat)], creationflags=CREATE_NO_WINDOW, env=fresh_env())
-    return True
+    return new
+
+
+def _update_batch(exe, new):
+    """Retry the move until the old exe's lock is gone, then start the program again. If it
+    never frees up, the old exe stays and the download goes."""
+    old, new = _bat_escape(str(exe)), _bat_escape(str(new))
+    return [*_retry_lines(f'move /y "{new}" "{old}"', new, "giveup"), ":giveup", f'del /f /q "{new}" >nul 2>&1',
+            ":done", f'start "" /d "{_bat_escape(str(exe.parent))}" "{old}" {RESTARTED}']
+
+
+def install_update(new):
+    """Put the downloaded exe in our place as soon as we have ended."""
+    _run_batch(_update_batch(Path(sys.executable), new), env=fresh_env())
 
 
 def fresh_env():
@@ -1530,8 +1695,7 @@ def ip_lookup(target):
     fields = ("status,message,query,country,regionName,city,zip,lat,lon,"
               "timezone,isp,org,as,reverse,mobile,proxy,hosting")
     url = "http://ip-api.com/json/" + urllib.parse.quote(target, safe="") + "?fields=" + fields
-    req = urllib.request.Request(url, headers={"User-Agent": "l53s-multitool"})
-    data = json.loads(urllib.request.urlopen(req, timeout=8).read().decode())
+    data = json.loads(fetch(url, timeout=8, limit=64 << 10))
     if data.get("status") != "success":
         raise ValueError(data.get("message") or "lookup failed")
     return data
@@ -1568,12 +1732,13 @@ def parse_proxies(text):
         if m:
             scheme, raw = m.group(1).lower(), m.group(2)
         user = pw = None
-        if "@" in raw:
+        if "@" in raw:                                  # as in a URL, so with %40 for an @
             creds, _, raw = raw.rpartition("@")
             if ":" in creds:
                 user, _, pw = creds.partition(":")
             elif creds:
                 user = creds
+            user, pw = (v and urllib.parse.unquote(v) for v in (user, pw))
         host, rest = _split_proxy(raw)
         if not host or not rest or not rest[0].isdigit():
             continue
@@ -1582,7 +1747,7 @@ def parse_proxies(text):
             continue
         if user is None and len(rest) >= 2 and rest[1]:
             user, pw = rest[1], ":".join(rest[2:])      # host:port:user[:pass]
-        key = (host.lower(), p, user)
+        key = (scheme, host.lower(), p, user, pw)
         if key in seen:
             continue
         seen.add(key)
@@ -1596,6 +1761,14 @@ def _proxy_addr(px):
     return f"{host}:{px['port']}"
 
 
+class _Always(urllib.request.ProxyHandler):
+    """Sends everything through the proxy. The one it is based on goes there directly if
+    NO_PROXY or Windows' list of exceptions says so — then a dead proxy would seem to work."""
+
+    def proxy_open(self, req, proxy, type):
+        req.set_proxy(urllib.parse.urlsplit(proxy).netloc, "http")
+
+
 def check_proxy(px, timeout=6):
     """Test one proxy by fetching our IP through it. Returns a result dict.
     The response must be a real IP address, so captive portals / HTML error pages
@@ -1605,14 +1778,13 @@ def check_proxy(px, timeout=6):
     if scheme.startswith("socks"):
         return {"proxy": label, "ok": False, "err": "socks_unsupported"}
     proxy_url = f"http://{label}"
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
-    opener.addheaders = [("User-Agent", "l53s-multitool")]
+    opener, headers = urllib.request.build_opener(_Always({"http": proxy_url, "https": proxy_url})), {}
     if px.get("user"):
         tok = base64.b64encode(f"{px['user']}:{px.get('pass') or ''}".encode()).decode()
-        opener.addheaders.append(("Proxy-Authorization", "Basic " + tok))
+        headers["Proxy-Authorization"] = "Basic " + tok
     t0 = time.time()
     try:
-        body = opener.open("http://api.ipify.org", timeout=timeout).read().decode().strip()
+        body = fetch("http://api.ipify.org", timeout, 64 << 10, total=2 * timeout, headers=headers, opener=opener).decode().strip()
     except Exception as e:
         return {"proxy": label, "ok": False, "err": type(e).__name__}
     try:
@@ -1696,7 +1868,20 @@ _BAD_TLDS = {"zip", "mov", "tk", "ml", "ga", "cf", "gq", "top", "xyz", "click", 
 _MULTI_TLDS = {"co.uk", "com.au", "co.jp", "com.br", "co.nz", "org.uk", "ac.uk", "gov.uk",
                "co.in", "com.mx", "com.tr", "co.za", "com.sg", "co.kr", "com.cn", "co.il",
                "com.hk", "net.au", "org.au", "co.id", "com.ar", "com.co", "co.th", "ne.jp",
-               "or.jp", "gov.au", "edu.au", "com.my", "com.ph", "com.vn", "com.ua"}
+               "or.jp", "gov.au", "edu.au", "com.my", "com.ph", "com.vn", "com.ua", "com.be",
+               "com.pl", "com.pt", "com.es", "com.gr", "com.cy", "com.mt", "com.ro", "com.tw", "com.sa",
+               "com.eg", "com.pk", "com.bd", "com.ng", "com.gh", "com.pe", "com.ec", "com.uy", "com.py",
+               "com.bo", "com.ve", "com.gt", "com.pa", "com.do", "com.kw", "com.qa", "com.lb", "co.ke",
+               "co.ve", "co.cr", "co.ma", "org.nz", "org.br"}
+# A brand's own name with one of these endings is its real page: .com, or the one of a country.
+# These two-letter endings are open to everybody or known for typing errors (paypal.co, .cm).
+_ODD_COUNTRIES = {"co", "cm", "om", "ne", "me", "io", "ai", "cc", "tv", "ws", "to", "pw", "su", "la", "gg", "sh", "vc", "ly"}
+_BRAND_OTHER_DOMAINS = {"discord.gg", "discord.new", "discord.media", "facebook.net", "whatsapp.net", "netflix.net",
+                        "google.dev", "google.org", "google.net", "microsoft.net", "amazon.dev", "amazon.jobs",
+                        "amazon.science", "apple.news", "ebay.org", "telekom.net", "paypal.me", "steam.tv"}
+# characters of other alphabets that look like Latin letters
+_LOOK_ALIKE = dict(zip("авсԁеһіјӏмнопрԛѕтухԝүѵεικνορτυχωαβɡɩ", "abcdehijlmhonpqstyxwyveikvoptuxwabgi"))
+_SAME_LOOK = set("асԁеһіјӏорԛѕухԝүѵινορυαɡɩ")             # those that can't be told apart at all
 
 
 class _RedirectRecorder(urllib.request.HTTPRedirectHandler):
@@ -1709,11 +1894,111 @@ class _RedirectRecorder(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+class LinkError(ValueError):
+    """This can't be checked as a web address; str(error): "empty", "invalid" or a scheme."""
+
+
+_SCHEME_RE = re.compile(r"([a-z][a-z0-9+.-]*):(.*)", re.I | re.S)
+# they run something or open a file instead of a web page
+_RISKY_SCHEMES = re.compile(r"javascript|vbscript|data|blob|file|filesystem|jar|res|mhtml|view-source|search-ms|search|ms-.*|shell", re.I)
+
+
+def _to_unicode(label):
+    if label.startswith("xn--"):
+        try:
+            return label[4:].encode("ascii").decode("punycode")
+        except (UnicodeError, ValueError):
+            pass
+    return label
+
+
+def _to_ascii(label):
+    if label.isascii():
+        return label
+    try:
+        return label.encode("idna").decode("ascii")
+    except UnicodeError:
+        return "xn--" + label.encode("punycode").decode("ascii")
+
+
+def _read_host(netloc):
+    """The host of an address the way browsers read it, in Latin letters (xn--…)."""
+    host = netloc.rpartition("@")[2]
+    if host.startswith("["):                            # IPv6
+        host, end, _ = host[1:].partition("]")
+        try:
+            return str(ipaddress.IPv6Address(host.partition("%")[0] if end else ""))
+        except ValueError:
+            raise LinkError("invalid") from None
+    host = unicodedata.normalize("NFKC", urllib.parse.unquote(host.partition(":")[0])).lower()
+    host = re.sub("[\u3002\uff0e\uff61]", ".", host).rstrip(".")
+    if not host or re.search(r"[\s/\\?#@:%<>\[\]^|\x00-\x1f]", host) or ".." in host or host.startswith("."):
+        raise LinkError("invalid")
+    return ".".join(map(_to_ascii, host.split(".")))
+
+
+def read_link(text):
+    """Read an address as a browser would: (scheme, host, cleaned address, scheme was typed)."""
+    text = re.sub(r"[\t\r\n]", "", (text or "").strip())
+    if not text:
+        raise LinkError("empty")
+    m, typed = _SCHEME_RE.fullmatch(text), True
+    # "example.com:8080/x" is a host with a port, no scheme
+    if not m or re.match(r"\d{1,5}([/?#]|$)", m[2]):
+        scheme, rest, typed = "https", text, False      # assume HTTPS, don't flag bare input
+    else:
+        scheme, rest = m[1].lower(), m[2]
+    if scheme not in ("http", "https"):
+        raise LinkError(scheme)
+    address, tail = re.fullmatch(r"([^?#]*)(.*)", rest, re.S).groups()
+    address = address.replace("\\", "/").lstrip("/")
+    netloc, slash, path = address.partition("/")
+    host = _read_host(netloc)
+    login = netloc.rpartition("@")[0]
+    port = re.search(r":(\d*)$", netloc.rpartition("@")[2].rpartition("]")[2])
+    shown = f"[{host}]" if ":" in host else host
+    url = f"{scheme}://{login + '@' if login else ''}{shown}{port[0] if port and port[1] else ''}{slash}{path}{tail}"
+    try:
+        urllib.parse.urlsplit(url).port
+    except ValueError:
+        raise LinkError("invalid") from None
+    return scheme, host, url, typed
+
+
 def _host_of(u):
     try:
-        return (urllib.parse.urlsplit(u).hostname or "").lower()
-    except ValueError:
+        return read_link(u)[1]
+    except LinkError:
         return ""
+
+
+def _foreign_letters(host):
+    """What is wrong with letters outside a-z: ("puny" | "idn", the readable host) or None.
+    "puny": letters of different alphabets in one word, or only ones that pass for Latin."""
+    labels = [_to_unicode(x) for x in host.split(".")]
+    if all(x.isascii() for x in labels):
+        return ("puny", host) if "xn--" in host else None
+    kind = "idn"
+    for x in labels:
+        scripts = {unicodedata.name(c, "?").split()[0] for c in x if c.isalpha()}
+        if scripts & {"HIRAGANA", "KATAKANA", "CJK", "HANGUL"}:
+            scripts -= {"HIRAGANA", "KATAKANA", "CJK", "HANGUL", "LATIN"}
+        letters = [c for c in x if c.isalpha()]
+        # a whole word in another alphabet is fine — unless it could be a Latin one in front of a
+        # Latin ending
+        passes = scripts and scripts != {"LATIN"} and labels[-1].isascii() and all(c in _SAME_LOOK for c in letters)
+        if len(scripts) > 1 or passes:
+            kind = "puny"
+    return kind, ".".join(labels)
+
+
+def _plain_letters(host):
+    """The host as it looks at first glance: pаypal (with a Cyrillic а) and pàypal → paypal."""
+    out = []
+    for c in ".".join(_to_unicode(x) for x in host.split(".")):
+        c = _LOOK_ALIKE.get(c, c)
+        out.append(unicodedata.normalize("NFD", c)[0])
+    return "".join(out)
 
 
 def _registrable(host):
@@ -1745,6 +2030,45 @@ def _is_ip_host(host, netloc):
         return False
 
 
+def _link_opener(recorder):
+    """Opens web pages and nothing else: a link may redirect to ftp:// or file://."""
+    opener = urllib.request.OpenerDirector()
+    for h in (urllib.request.ProxyHandler(), urllib.request.UnknownHandler(), urllib.request.HTTPHandler(),
+              urllib.request.HTTPSHandler(), urllib.request.HTTPDefaultErrorHandler(), recorder,
+              urllib.request.HTTPErrorProcessor()):
+        opener.add_handler(h)
+    opener.addheaders = [("User-Agent", "Mozilla/5.0 (l53s-multitool link scan)")]
+    return opener
+
+
+def _follow(url):
+    """Open the link and its redirects: (every address on the way, status, error)."""
+    recorder, status, error = _RedirectRecorder(), None, None
+    final = url
+    try:
+        with _link_opener(recorder).open(url, timeout=10) as r:
+            final, status = r.geturl(), r.getcode()
+    except urllib.error.HTTPError as e:
+        final, status = e.url or url, e.code
+        e.close()
+    except Exception as e:
+        final = recorder.hops[-1] if recorder.hops else url
+        reason = getattr(e, "reason", None)
+        error = type(reason if isinstance(reason, Exception) else e).__name__
+    return list(dict.fromkeys([url, *recorder.hops, final])), status, error
+
+
+_WEIGHT = {"high": 3, "med": 2, "low": 1}
+
+
+def _verdict(flags):
+    score = sum(_WEIGHT[f["sev"]] for f in flags)
+    if any(f["sev"] == "high" for f in flags):
+        return "high"
+    # a brand name (2) needs one more sign to get to "med"
+    return "med" if score >= 3 else "low" if score else "clean"
+
+
 def scan_link(url, fetch=False):
     """Analyse a link for common phishing/scam traits.
 
@@ -1752,48 +2076,36 @@ def scan_link(url, fetch=False):
     the site and the sender of a targeted phishing link cannot learn that you
     looked at it. Pass fetch=True to also follow the link's redirects — that
     DOES open the link from your own IP — for a deeper check of where it lands."""
-    url = (url or "").strip()
-    if not url:
-        raise ValueError("empty")
-    typed_scheme = "://" in url
-    if not typed_scheme:
-        url = "https://" + url                          # assume HTTPS, don't flag bare input
     try:
-        urllib.parse.urlsplit(url)
-    except ValueError:
-        return {"input": url, "final": url, "chain": [url], "fetched": False, "status": None,
-                "err": "invalid", "flags": [],
-                "verdict": "invalid"}
-    final, status, err, chain, fetched = url, None, None, [url], False
-    if fetch:
-        rec = _RedirectRecorder()
-        opener = urllib.request.build_opener(rec)
-        opener.addheaders = [("User-Agent", "Mozilla/5.0 (l53s-multitool link scan)")]
-        try:
-            resp = opener.open(url, timeout=10)
-            final, status = resp.geturl(), resp.getcode()
-            resp.close()
-        except urllib.error.HTTPError as e:
-            final, status = getattr(e, "url", url) or url, e.code
-        except Exception as e:
-            err = type(e).__name__
-        chain = [url] + list(rec.hops)
-        if final and final not in chain:
-            chain.append(final)
-        fetched = True
-    flags = _scan_flags(url, final or url, chain, typed_scheme, fetched)
-    weight = {"high": 3, "med": 2, "low": 1}
-    score = sum(weight.get(f["sev"], 0) for f in flags)
-    if any(f["sev"] == "high" for f in flags):
-        verdict = "high"
-    elif score >= 3:                    # a brand name (2) needs one more sign to get here
-        verdict = "med"
-    elif score >= 1:
+        _, _, address, typed = read_link(url)
+    except LinkError as e:
+        if str(e) == "empty":
+            raise ValueError("empty") from None
+        url, scheme = url.strip(), str(e)
+        flags = [] if scheme == "invalid" else [{"sev": "high" if _RISKY_SCHEMES.fullmatch(scheme) else "low",
+                                                 "code": "scheme", "info": scheme + ":"}]
+        return {"input": url, "final": url, "chain": [url], "fetched": False, "status": None, "err": "invalid",
+                "flags": flags, "verdict": "high" if _verdict(flags) == "high" else "invalid"}
+    chain, status, err = _follow(_ascii_url(address)) if fetch else ([address], None, None)
+    # every address on the way counts, not just the last one: a page in between can do harm too
+    flags, verdict = [], "clean"
+    for i, step in enumerate(chain):
+        found = _scan_flags(step, typed if i == 0 else i == len(chain) - 1)
+        verdict = max(verdict, _verdict(found), key=("clean", "low", "med", "high").index)
+        flags += [f for f in found if f not in flags]
+    if len(chain) >= 5:
+        flags.append({"sev": "low", "code": "redir", "info": str(len(chain) - 1)})
+    if err or (status or 0) >= 400:        # nobody has seen what is behind it
+        flags.append({"sev": "low", "code": "failed", "info": err or f"HTTP {status}"})
+    if verdict == "clean" and flags:
         verdict = "low"
-    else:
-        verdict = "clean"
-    return {"input": url, "final": final or url, "chain": chain, "fetched": fetched,
+    return {"input": address, "final": chain[-1], "chain": chain, "fetched": fetch,
             "status": status, "err": err, "flags": flags, "verdict": verdict}
+
+
+def _ascii_url(url):
+    """The address as it goes over the line."""
+    return urllib.parse.quote(url, safe="%/:=&?~#+!$,;'@()*[]")
 
 
 def _may_be_regional(brand, reg):
@@ -1818,26 +2130,50 @@ def _brand_lookalike(host, reg):
     return None
 
 
-def _scan_flags(url, final, chain, typed_scheme, fetched):
+def _brand_typo(host):
+    """The brand a host imitates with characters that look the same (paypa1.com, rnicrosoft.com,
+    pаypal.com with a foreign letter), or None."""
+    plain = _plain_letters(host)
+    variants = {plain, *(plain.replace("0", "o").replace("1", x) for x in "li")}
+    for brand in _BRANDS:
+        if brand not in host and any(brand in v for v in variants):
+            return brand
+        # only as a word of its own: "rn" is also in ordinary names (stearns.com)
+        if brand in re.split(r"[.-]", plain.replace("rn", "m").replace("vv", "w")) and brand not in plain:
+            return brand
+    return None
+
+
+def _brand_ending(reg):
+    """The brand whose real name stands in front of an ending it doesn't use (paypal.co)."""
+    name, _, ending = reg.partition(".")
+    if name not in _BRANDS or reg in _BRAND_OTHER_DOMAINS or ending == "com" or ending in _MULTI_TLDS:
+        return None
+    return None if len(ending) == 2 and ending not in _ODD_COUNTRIES and ending not in _BAD_TLDS else name
+
+
+def _scan_flags(url, mind_http):
+    """The warning signs of one address. mind_http: whether "no HTTPS" counts here — only if the
+    user has typed http://, or a redirect ended there."""
     flags = []
 
     def add(sev, code, info=""):
         flags.append({"sev": sev, "code": code, "info": info})
 
     try:
-        parts_u = urllib.parse.urlsplit(url)
-        netloc = parts_u.netloc
-    except ValueError:
-        netloc = ""
-    host = _host_of(final) or _host_of(url)
+        scheme, host, address, _ = read_link(url)
+    except LinkError as e:                 # a redirect to something that is no web page
+        add("high", "scheme", str(e) + ("" if str(e) == "invalid" else ":"))
+        return flags
+    netloc = urllib.parse.urlsplit(address).netloc
     if "@" in netloc:
         add("high", "at")
-    if _is_ip_host(host, netloc):
+    if _is_ip_host(host, netloc.rpartition("@")[2]):
         add("high", "ip", host)
-    if "xn--" in host:
-        add("high", "puny", host)
-    # "no HTTPS" only when the user actually typed http://, or a redirect LANDED on http://
-    if (typed_scheme and url.startswith("http://")) or (fetched and (final or "").startswith("http://")):
+    if foreign := _foreign_letters(host):
+        code, readable = foreign
+        add("high" if code == "puny" else "low", code, host if readable == host else f"{readable} = {host}")
+    if mind_http and scheme == "http":
         add("med", "http")
     labels = host.split(".") if host else []
     if len(labels) >= 5:
@@ -1855,14 +2191,13 @@ def _scan_flags(url, final, chain, typed_scheme, fetched):
         add("low", "brand_unverified", brand)
     elif brand:
         add("med", "brand", brand)
-    if len(chain) >= 5:
-        add("low", "redir", str(len(chain) - 1))
-    try:
-        port = urllib.parse.urlsplit(final).port
-        if port and port not in (80, 443):
-            add("low", "port", str(port))
-    except ValueError:
-        pass
+    elif typo := _brand_typo(host):
+        add("high", "typo", typo)
+    elif _brand_ending(reg):
+        add("med" if tld in _ODD_COUNTRIES else "low", "ending", reg)
+    port = urllib.parse.urlsplit(address).port
+    if port and port not in (80, 443):
+        add("low", "port", str(port))
     return flags
 
 
@@ -1970,6 +2305,16 @@ class _CmdEchoFilter:
         return self._line[self._shown:]
 
 
+def _line_ends(text, final=False):
+    """\\r\\n → \\n. A single \\r stays: it goes back to the start of the line, as progress displays
+    do. Returns (text, rest): a \\r at the very end waits for what follows."""
+    rest = ""
+    if not final and text.endswith("\r"):
+        text = text.rstrip("\r")
+        rest = "\r"
+    return re.sub(r"\r+\n", "\n", text), rest
+
+
 class ShellSession:
     """A persistent PowerShell/CMD process with piped I/O. Output streams back
     through on_output(text), and on_exit() follows once when the process is gone — both
@@ -1983,13 +2328,16 @@ class ShellSession:
         self.alive = True
         self._echo = _CmdEchoFilter() if shell == "cmd" else None
         if shell == "powershell":
-            args = ["powershell", "-NoLogo", "-NoProfile", "-NoExit", "-Command", "-"]
+            # PowerShell reads what we send in the character set its console has when it starts, so
+            # that is set first; otherwise "cd C:\\Users\\Müller" arrives garbled
+            args = [system_exe("cmd.exe"), "/d", "/c", f"{system_exe('chcp.com')} 65001>nul & {system_exe('powershell.exe')} "
+                    "-NoLogo -NoProfile -NoExit -Command -"]
             init = ("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
                     "try{$PSStyle.OutputRendering='PlainText'}catch{}\r\n")
         else:
             # echo stays on: only cmd itself knows when a program is done, so its own
             # prompt is the one that never ends up as input of `python -i` or `set /p`
-            args = ["cmd.exe", "/K", "chcp 65001>nul"]
+            args = [system_exe("cmd.exe"), "/K", f"{system_exe('chcp.com')} 65001>nul"]
             init = ""
         env = fresh_env()
         env["PYTHONUTF8"] = "1"            # Python children emit UTF-8 instead of cp1252
@@ -2006,11 +2354,11 @@ class ShellSession:
     def _read_loop(self):
         # Decode incrementally so a multi-byte character split across two 4 KB reads
         # is reassembled instead of turning into a replacement char.
-        dec = codecs.getincrementaldecoder("utf-8")("replace")
+        dec, held = codecs.getincrementaldecoder("utf-8")("replace"), ""
         try:
             while True:
                 data = self.proc.stdout.read(4096)
-                text = dec.decode(data, final=not data).replace("\r", "")
+                text, held = _line_ends(held + dec.decode(data, final=not data), final=not data)
                 if self._echo:
                     text = self._echo.feed(text)
                     if not data:
@@ -2047,6 +2395,14 @@ class ShellSession:
         except Exception:
             pass
 
+    def stop(self):
+        """End what runs in the shell, but not the shell itself. Returns how many programs."""
+        found = descendants(self.proc.pid)
+        own = {"conhost.exe"} | ({"powershell.exe"} if self.shell == "powershell" else set())
+        # the shell's own processes are the ones it started first, right below it: last in the list
+        kept = {name.lower(): pid for pid, name in found if name.lower() in own}
+        return sum(end_process(pid) for pid, name in found if pid != kept.get(name.lower()))
+
     def close(self):
         """End the shell AND its children without blocking the caller: taskkill is only
         started here (so it also does its work when the app exits right after), waiting
@@ -2055,7 +2411,7 @@ class ShellSession:
         killer = None
         if self.proc.poll() is None:
             try:
-                killer = subprocess.Popen(["taskkill", "/T", "/F", "/PID", str(self.proc.pid)],
+                killer = subprocess.Popen([system_exe("taskkill.exe"), "/T", "/F", "/PID", str(self.proc.pid)],
                                           creationflags=CREATE_NO_WINDOW, stdin=subprocess.DEVNULL,
                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except OSError:
@@ -2076,6 +2432,9 @@ class ShellSession:
 
 
 # ── admin / elevation ──
+RESTARTED = "--restarted"       # the older window is just closing, so wait for it
+
+
 def is_admin():
     """True if this process is running with Administrator rights."""
     try:
@@ -2088,12 +2447,12 @@ def relaunch_as_admin():
     """Relaunch the whole app elevated (UAC). Raises if the user cancels.
     The caller should close the current instance afterwards."""
     if getattr(sys, "frozen", False):
-        exe, params = sys.executable, ""
+        exe, params = sys.executable, RESTARTED
     else:
         exe = _pythonw()
-        params = '"' + os.path.abspath(sys.argv[0]) + '"'
+        params = f'"{os.path.abspath(sys.argv[0])}" {RESTARTED}'
     workdir = os.path.dirname(os.path.abspath(sys.argv[0])) or None
     os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"      # see fresh_env()
-    rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params or None, workdir, 1)
+    rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, workdir, 1)
     if int(rc) <= 32:
         raise OSError("elevation was cancelled or failed")

@@ -6,7 +6,7 @@ import customtkinter as ctk
 
 from . import tokens
 from .brand import C
-from .widgets import copy_text, no_flush, raw_font
+from .widgets import copy_text, no_flush, raw_font, show_bar
 
 
 class TextView(ctk.CTkFrame):
@@ -32,13 +32,7 @@ class TextView(ctk.CTkFrame):
     def _moved(self, first, last):
         """The scrollbar only shows up while there is something to scroll."""
         self.scrollbar.set(first, last)
-        need = (float(first), float(last)) != (0.0, 1.0)
-        if need != self._bar:
-            self._bar = need
-            if need:
-                self.scrollbar.grid(row=0, column=1, sticky="ns", pady=2, padx=(0, 2))
-            else:
-                self.scrollbar.grid_remove()
+        show_bar(self, (float(first), float(last)) != (0.0, 1.0))
 
     def tag(self, name, color=None, size=tokens.FONT_BODY, bold=False, above=0, below=0, indent=0, hanging=0, background=None,
             command=None):

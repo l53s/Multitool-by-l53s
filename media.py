@@ -1,13 +1,15 @@
 """Media download (yt-dlp) and conversion (ffmpeg) for the l53s Multitool.
 
 Downloads need the Python package `yt-dlp`; audio extraction and merged MP4 need the
-external `ffmpeg` program. Both are detected at runtime so the rest of the tool keeps
-working even when they are missing — the Media pages then explain what to install.
+external `ffmpeg` program, YouTube a JavaScript runtime such as Deno. All are detected at
+runtime so the rest of the tool keeps working even when they are missing — the Media pages
+then explain what to install.
 """
 import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -24,26 +26,31 @@ def _base_dir():
     return Path(__file__).parent
 
 
-def find_ffmpeg():
-    """Return the path to ffmpeg, or None.
-    Order: bundled inside the exe, then PATH, then next to the program."""
-    exe = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
-    # 1. bundled into the PyInstaller exe (build_exe.bat adds it)
-    meipass = getattr(sys, "_MEIPASS", None)
-    if meipass:
-        cand = Path(meipass) / exe
-        if cand.is_file():
+def _find_program(name, *folders):
+    """The path of a program, or None. Order: bundled inside the exe, then PATH, then next to
+    the program or in one of `folders` there."""
+    exe = name + ".exe" if os.name == "nt" else name
+    if meipass := getattr(sys, "_MEIPASS", None):       # build_exe.bat adds it to the exe
+        if (cand := Path(meipass) / exe).is_file():
             return str(cand)
-    # 2. anywhere on PATH
-    found = shutil.which("ffmpeg")
-    if found:
+    if found := shutil.which(name):
         return found
-    # 3. next to the program or in an ffmpeg/ folder beside it
-    for cand in (_base_dir() / exe, _base_dir() / "ffmpeg" / exe,
-                 _base_dir() / "ffmpeg" / "bin" / exe):
+    for cand in (_base_dir() / folder / exe for folder in ("", *folders)):
         if cand.is_file():
             return str(cand)
     return None
+
+
+def find_ffmpeg():
+    """The path to ffmpeg, or None."""
+    return _find_program("ffmpeg", "ffmpeg", "ffmpeg/bin")
+
+
+def find_js_runtimes():
+    """The JavaScript runtimes on this PC as {name for yt-dlp: path}. YouTube only gives out all
+    formats to somebody who can run its scripts. yt-dlp checks the versions itself."""
+    found = {name: _find_program(exe, name) for name, exe in (("deno", "deno"), ("node", "node"), ("bun", "bun"), ("quickjs", "qjs"))}
+    return {name: path for name, path in found.items() if path}
 
 
 def ytdlp_version():
@@ -77,64 +84,104 @@ class NeedFfmpeg(Exception):
     """Raised when the download can't be assembled without ffmpeg."""
 
 
-def download(url, fmt, quality, out_dir, on_line, cookies_browser=None, audio_bitrate="192", cancel=None):
+class CookiesLocked(Exception):
+    """Raised when the browser doesn't let anybody else read its cookies."""
+
+
+class IsPlaylist(Exception):
+    """Raised for a link to a whole playlist, before anything is loaded."""
+
+    def __init__(self, title, count):
+        super().__init__(title)
+        self.title, self.count = title, count
+
+
+def _format_options(fmt, quality, ffmpeg, audio_bitrate):
+    """What yt-dlp should pick and make of it."""
+    if fmt == "mp3":
+        if not ffmpeg:
+            raise NeedFfmpeg()
+        # bestaudio, fall back to best; ffmpeg then extracts the audio to mp3
+        return {"format": "ba/b",
+                "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
+                                    "preferredquality": str(audio_bitrate)}]}
+    limit = f"[height<={int(quality)}]" if quality else ""
+    if not ffmpeg:
+        # only a single already-combined file is possible; prefer a real .mp4 so the result
+        # actually plays as one, and warn if none exists
+        return {"format": f"b[ext=mp4]{limit}/b[ext=mp4]/b{limit}/b" if quality else "b[ext=mp4]/b"}
+    # bv*+ba = best video + best audio, merged by ffmpeg; /b = any single-file
+    # fallback. Never relies on a muxed 'best' alone (YouTube often has none).
+    return {"merge_output_format": "mp4",
+            # resolution first, or "4K" would never be more than 1080p: YouTube has H.264
+            # only up to there. At the same resolution prefer H.264 + AAC, which plays
+            # everywhere (1440p/4K come as VP9/AV1, which some older players can't show)
+            "format_sort": ["res", "vcodec:h264", "acodec:m4a"],
+            "format": f"bv*{limit}+ba/b{limit}/bv*+ba/b" if quality else "bv*+ba/b"}
+
+
+def _explain(error, ffmpeg):
+    """The exception to raise instead of yt-dlp's own, or "retry" if a less demanding choice of
+    the format may help."""
+    m = str(error).lower()
+    if "dpapi" in m or ("could not copy" in m and "cookie database" in m):
+        return CookiesLocked()
+    if "sign in to confirm" in m or "not a bot" in m or ("confirm you" in m and "bot" in m) or "use --cookies" in m:
+        return BotCheck()
+    if "requested format is not available" in m:
+        return "retry" if ffmpeg else NeedFfmpeg()
+    if any(k in m for k in ("unable to extract", "nsig", "player response", "precondition check", "failed to extract")):
+        return RuntimeError(_extract_hint(error))
+    return error
+
+
+class _Quiet:
+    """yt-dlp's messages while a playlist is loaded: only what went wrong with a video."""
+
+    def __init__(self, on_line):
+        self.debug = self.info = self.warning = lambda *_: None
+        self.error = lambda text, *_: on_line("warn", str(text).strip()[:300])
+
+
+def download(url, fmt, quality, out_dir, on_line, cookies_browser=None, audio_bitrate="192", cancel=None, playlist=False):
     """fmt: 'mp3' or 'mp4'. quality: max height for mp4 (int) or None. on_line(tag, text).
     cookies_browser: a browser name (e.g. 'chrome') to borrow cookies from, or None.
     audio_bitrate: kbps for mp3 (e.g. '320', '192'). cancel: threading.Event; raises
-    Cancelled soon after it is set (the .part file stays, so a new try continues it)."""
+    Cancelled soon after it is set (the .part file stays, so a new try continues it).
+    playlist: load all of a playlist; without it, a link to one raises IsPlaylist."""
     import yt_dlp
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     ffmpeg = find_ffmpeg()
     opts = {
-        "outtmpl": str(out_dir / "%(title).200B [%(id)s].%(ext)s"),
+        # not in one piece: a $ or %( in the folder's name would be taken for a placeholder
+        "paths": {"home": str(out_dir)},
+        "outtmpl": "%(title).200B [%(id)s].%(ext)s",
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
         "progress_hooks": [_hook_factory(on_line, cancel)],
         "postprocessor_hooks": [lambda d: check_cancel(cancel)],
         "restrictfilenames": False,
+        "js_runtimes": {name: {"path": path} for name, path in find_js_runtimes().items()},
+        **_format_options(fmt, quality, ffmpeg, audio_bitrate),
     }
+    found = []
+
+    def look(info, *, incomplete=False):
+        """yt-dlp asks this about every video, and about a playlist before it opens it."""
+        if info.get("_type") in ("playlist", "multi_video") and info.get("playlist_count") != 1:
+            found.append(IsPlaylist(info.get("title") or url, info.get("playlist_count")))
+            raise yt_dlp.utils.DownloadCancelled("playlist")
+    if playlist:
+        opts.update(noplaylist=False, ignoreerrors="only_download", logger=_Quiet(on_line))
+    else:
+        opts["match_filter"] = look
     if ffmpeg:
         opts["ffmpeg_location"] = ffmpeg
     if cookies_browser:
         opts["cookiesfrombrowser"] = (cookies_browser,)
-
-    if fmt == "mp3":
-        if not ffmpeg:
-            raise NeedFfmpeg()
-        # bestaudio, fall back to best; ffmpeg then extracts the audio to mp3
-        opts["format"] = "ba/b"
-        opts["postprocessors"] = [{"key": "FFmpegExtractAudio",
-                                   "preferredcodec": "mp3",
-                                   "preferredquality": str(audio_bitrate)}]
-    else:
-        if ffmpeg:
-            # bv*+ba = best video + best audio, merged by ffmpeg; /b = any single-file
-            # fallback. Never relies on a muxed 'best' alone (YouTube often has none).
-            opts["merge_output_format"] = "mp4"
-            # resolution first, or "4K" would never be more than 1080p: YouTube has H.264
-            # only up to there. At the same resolution prefer H.264 + AAC, which plays
-            # everywhere (1440p/4K come as VP9/AV1, which some older players can't show)
-            opts["format_sort"] = ["res", "vcodec:h264", "acodec:m4a"]
-            if quality:
-                q = int(quality)
-                opts["format"] = f"bv*[height<={q}]+ba/b[height<={q}]/bv*+ba/b"
-            else:
-                opts["format"] = "bv*+ba/b"
-        else:
-            # no ffmpeg → only a single already-combined file is possible; prefer a
-            # real .mp4 so the result actually plays as one, and warn if none exists
-            if quality:
-                q = int(quality)
-                opts["format"] = f"b[ext=mp4][height<={q}]/b[ext=mp4]/b[height<={q}]/b"
-            else:
-                opts["format"] = "b[ext=mp4]/b"
-
-    def _is_botcheck(m):
-        return ("sign in to confirm" in m or "not a bot" in m
-                or "confirm you" in m and "bot" in m or "use --cookies" in m)
 
     def _run(o):
         check_cancel(cancel)
@@ -143,39 +190,31 @@ def download(url, fmt, quality, out_dir, on_line, cookies_browser=None, audio_bi
                 return ydl.extract_info(url, download=True)
         except Exception:
             check_cancel(cancel)            # yt-dlp may wrap our exception in one of its own
+            if found:
+                raise found[0] from None
             raise
 
     on_line("info", t("m_fetching", url))
     try:
         info = _run(opts)
-    except Cancelled:
+    except (Cancelled, IsPlaylist):
         raise
     except Exception as e:
-        msg = str(e).lower()
-        if _is_botcheck(msg):
-            raise BotCheck()
-        if "requested format is not available" in msg:
-            if not ffmpeg:
-                raise NeedFfmpeg()
-            # ffmpeg is here but the chosen quality had no match — retry with the
-            # most permissive selector before giving up.
-            on_line("warn", t("m_retry"))
-            opts2 = dict(opts)
-            opts2["format"] = "bv*+ba/b/bv+ba"
-            try:
-                info = _run(opts2)
-            except Cancelled:
-                raise
-            except Exception as e2:
-                m2 = str(e2).lower()
-                if _is_botcheck(m2):
-                    raise BotCheck()
-                raise RuntimeError(_extract_hint(e2))
-        elif any(k in msg for k in ("unable to extract", "nsig", "player response",
-                                    "precondition check", "failed to extract")):
-            raise RuntimeError(_extract_hint(e))
-        else:
+        reason = _explain(e, ffmpeg)
+        if reason is e:
             raise
+        if reason != "retry":
+            raise reason from e
+        # ffmpeg is here but the chosen quality had no match — retry with the
+        # most permissive selector before giving up.
+        on_line("warn", t("m_retry"))
+        try:
+            info = _run({**opts, "format": "bv*+ba/b/bv+ba"})
+        except (Cancelled, IsPlaylist):
+            raise
+        except Exception as e2:
+            reason = _explain(e2, ffmpeg)
+            raise reason if isinstance(reason, (BotCheck, CookiesLocked)) else RuntimeError(_extract_hint(e2)) from e2
     title = info.get("title", "?") if isinstance(info, dict) else "?"
     # without ffmpeg a true .mp4 may not exist — tell the user the result may be WebM
     if fmt == "mp4" and not ffmpeg and isinstance(info, dict) and (info.get("ext") or "").lower() != "mp4":
@@ -193,8 +232,40 @@ def _extract_hint(err):
     return base + detail
 
 
-def to_mp3(input_path, out_dir, bitrate, on_line, cancel=None, limit=1800):
-    """Convert a local audio/video file to MP3 with ffmpeg. bitrate like '192k'."""
+def _duration(ffmpeg, src):
+    """Length of a media file in seconds, None if unknown."""
+    probe = Path(ffmpeg).with_name(Path(ffmpeg).name.replace("ffmpeg", "ffprobe"))
+    if not probe.is_file():
+        return None
+    try:
+        r = subprocess.run([str(probe), "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(src)],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, creationflags=CREATE_NO_WINDOW, timeout=30)
+        return float(r.stdout.strip()) or None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+class _FfmpegOutput(threading.Thread):
+    """Reads what ffmpeg says: its position (from -progress) and, in between, error messages."""
+
+    def __init__(self, stream):
+        super().__init__(daemon=True)
+        self.stream, self.seconds, self.changed, self.errors = stream, 0.0, time.monotonic(), []
+
+    def run(self):
+        for line in self.stream:
+            key, equals, value = line.strip().partition("=")
+            if key in ("out_time_us", "total_size") and value.strip().isdigit():
+                now = int(value)
+                if key == "out_time_us" and now / 1e6 > self.seconds:
+                    self.seconds, self.changed = now / 1e6, time.monotonic()
+            elif line.strip() and not (equals and key.replace("_", "").isalnum() and key.islower()):
+                self.errors = [*self.errors, line.strip()][-20:]
+
+
+def to_mp3(input_path, out_dir, bitrate, on_line, cancel=None, progress=None, limit=120):
+    """Convert a local audio/video file to MP3 with ffmpeg. bitrate like '192k'. progress(0…1).
+    limit: how many seconds ffmpeg may go on without getting any further."""
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
         raise RuntimeError(t("no_ffmpeg"))
@@ -209,25 +280,32 @@ def to_mp3(input_path, out_dir, bitrate, on_line, cancel=None, limit=1800):
         dest = out_dir / f"{src.stem} ({i}).mp3"
         i += 1
     on_line("info", t("m_converting", src.name))
-    cmd = [ffmpeg, "-y", "-i", str(src), "-vn", "-b:a", bitrate, "-ar", "44100", str(dest)]
-    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    length = _duration(ffmpeg, src) if progress else None
+    cmd = [ffmpeg, "-y", "-nostats", "-loglevel", "error", "-progress", "pipe:1", "-i", str(src),
+           "-vn", "-b:a", bitrate, "-ar", "44100", str(dest)]
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, encoding="utf-8", errors="replace", creationflags=CREATE_NO_WINDOW)
-    deadline = time.monotonic() + limit
+    said = _FfmpegOutput(proc.stdout)
+    said.start()
     while True:
         try:
-            _, stderr = proc.communicate(timeout=0.2)
+            proc.wait(timeout=0.2)
             break
         except subprocess.TimeoutExpired:
             stopped = cancel is not None and cancel.is_set()
-            if stopped or time.monotonic() > deadline:
+            if stopped or time.monotonic() - said.changed > limit:
                 proc.kill()
-                proc.communicate()
+                proc.wait()
+                proc.stdout.close()
                 silent_unlink(dest)
                 raise Cancelled if stopped else RuntimeError(t("ff_timeout"))
+            if progress and length:
+                progress(min(1.0, said.seconds / length))
+    said.join(5)
+    proc.stdout.close()
     if proc.returncode != 0:
         silent_unlink(dest)
         # ffmpeg's last line is usually just "Conversion failed!"; show the last few
         # meaningful lines so the real reason is visible
-        lines = [ln.strip() for ln in (stderr or "").strip().splitlines() if ln.strip()]
-        raise RuntimeError(" | ".join(lines[-3:]) or t("ff_failed"))
+        raise RuntimeError(" | ".join(said.errors[-3:]) or t("ff_failed"))
     return dest
