@@ -46,7 +46,7 @@
 l53s@multitool:~$ ./multitool --help
 [*] one window for the small things you do on your PC every day
 [*] find duplicates, sort downloads, check hashes, test your network
-[*] a real terminal, an IP lookup, a proxy checker and a phishing-link scanner
+[*] a task manager, a real terminal, an IP lookup, a proxy checker and a phishing-link scanner
 [*] check drivers, Wi-Fi and open ports, start suspicious files in a sandbox
 [*] download music & video, convert files, save folders you use often
 [*] back up your notes and settings and carry them to the next version
@@ -63,48 +63,49 @@ The sidebar groups the 24 modules into **System · Files · Media · Network · 
 | | Module | What it does |
 |:---:|---|---|
 | `01` | **System info** | Live **CPU + RAM usage**, **GPU + driver status**, **temperatures**, drives and uptime, with bars that turn yellow and red when it gets full |
-| `02` | **Cleanup** | Removes empty folders and temp files — you choose how old they must be (1 hour to 30 days, or all) — and names the programs that still use the rest |
-| `03` | **Backup** | Saves your notes and settings to a `.zip` and restores them later — so everything carries over to the next version |
-| `04` | **Terminal** | A **real terminal inside the app** — pick **PowerShell** or **CMD**, open several **tabs** like in a browser, and everything runs as in their own windows: it is a real Windows console (ConPTY, as in Windows Terminal), so live displays, colors, questions, `Tab` and the arrow keys work. Type **directly** in it, right-click to paste, save multi-command **shortcuts** you can edit, and optionally run **as Administrator** |
-| `05` | **RAM cleaner** | Shows how much memory is used and how much is standby, and empties the standby list when a game stutters (needs administrator rights) |
+| `02` | **Task manager** | Every running program in one line with its CPU, memory and graphics card, marked when it uses the **camera**, the **microphone** or the **internet**. Open a line for details, close a program or end it at once; parts of Windows can't be ended |
+| `03` | **Cleanup** | Removes empty folders and temp files — you choose how old they must be (1 hour to 30 days, or all) — and names the programs that still use the rest |
+| `04` | **Backup** | Saves your notes and settings to a `.zip` and restores them later — so everything carries over to the next version |
+| `05` | **Terminal** | A **real terminal inside the app** — pick **PowerShell** or **CMD**, open several **tabs** like in a browser, and everything runs as in their own windows: it is a real Windows console (ConPTY, as in Windows Terminal), so live displays, colors, questions, `Tab` and the arrow keys work. Type **directly** in it, right-click to paste, save multi-command **shortcuts** you can edit, and optionally run **as Administrator** |
+| `06` | **RAM cleaner** | Shows how much memory is used and how much is standby, and empties the standby list when a game stutters (needs administrator rights) |
 
 **Files**
 
 | | Module | What it does |
 |:---:|---|---|
-| `06` | **Notes** | Save folders and files with a name and a note, open them in Explorer with one click |
-| `07` | **Sort folder** | Sorts your messy Downloads into Images, Videos, Documents … with a preview first |
-| `08` | **Duplicates** | Finds identical files by content and moves the copies you pick to the Recycle Bin |
-| `09` | **Largest files** | Shows what eats your disk space, top 10 to 100 |
-| `10` | **Folder sizes** | The same for folders: see what takes the space and click your way down, level by level |
-| `11` | **Checksum** | MD5 / SHA1 / SHA256, paste an expected hash and see instantly if it matches |
+| `07` | **Notes** | Save folders and files with a name and a note, open them in Explorer with one click |
+| `08` | **Sort folder** | Sorts your messy Downloads into Images, Videos, Documents … with a preview first |
+| `09` | **Duplicates** | Finds identical files by content and moves the copies you pick to the Recycle Bin |
+| `10` | **Largest files** | Shows what eats your disk space, top 10 to 100 |
+| `11` | **Folder sizes** | The same for folders: see what takes the space and click your way down, level by level |
+| `12` | **Checksum** | MD5 / SHA1 / SHA256, paste an expected hash and see instantly if it matches |
 
 **Media**
 
 | | Module | What it does |
 |:---:|---|---|
-| `12` | **Download** | Paste a YouTube (and more) link → **MP3** (128–320 kbps) or **MP4** (up to **4K**), with optional browser login for age-restricted videos |
-| `13` | **Convert** | Turns local video/audio files into MP3 at the bitrate you choose |
+| `13` | **Download** | Paste a YouTube (and more) link → **MP3** (128–320 kbps) or **MP4** (up to **4K**), with optional browser login for age-restricted videos |
+| `14` | **Convert** | Turns local video/audio files into MP3 at the bitrate you choose |
 
 **Network**
 
 | | Module | What it does |
 |:---:|---|---|
-| `14` | **Network** | Local and public IP, ping, port check and a download speed test |
-| `15` | **Connections** | Which programs talk to other devices right now, and which ports on your PC are open — for this PC only or for the whole network |
-| `16` | **IP lookup** | Enter an IP or host and pull everything public about it — location, ISP, ASN, timezone, reverse DNS and proxy/hosting flags |
-| `17` | **Proxy checker** | Paste a list or load a file and test every proxy at once — handles `host:port`, `host:port:user:pass` and `user:pass@host:port`, and shows which ones are **alive** (with latency) and which are **dead** (a captive-portal "200" is reported dead, not alive). **HTTP/HTTPS only** — SOCKS proxies are read but not tested |
-| `18` | **Link scanner** | Check a suspicious link for phishing/scam traits **before you open it**. **URL-only by default** — the link is never opened, so a targeted phishing sender can't tell you looked. Flags look-alike brand names, raw IPs, punycode, missing HTTPS, odd TLDs, shorteners and more, then gives a clear verdict: a borrowed brand name alone is "low risk", together with any other sign it becomes "be careful". Following the redirect chain is **opt-in** (it does open the link, with a clear warning) |
+| `15` | **Network** | Local and public IP, ping, port check and a download speed test |
+| `16` | **Connections** | Which programs talk to other devices right now, and which ports on your PC are open — for this PC only or for the whole network |
+| `17` | **IP lookup** | Enter an IP or host and pull everything public about it — location, ISP, ASN, timezone, reverse DNS and proxy/hosting flags |
+| `18` | **Proxy checker** | Paste a list or load a file and test every proxy at once — handles `host:port`, `host:port:user:pass` and `user:pass@host:port`, and shows which ones are **alive** (with latency) and which are **dead** (a captive-portal "200" is reported dead, not alive). **HTTP/HTTPS only** — SOCKS proxies are read but not tested |
+| `19` | **Link scanner** | Check a suspicious link for phishing/scam traits **before you open it**. **URL-only by default** — the link is never opened, so a targeted phishing sender can't tell you looked. Flags look-alike brand names, raw IPs, punycode, missing HTTPS, odd TLDs, shorteners and more, then gives a clear verdict: a borrowed brand name alone is "low risk", together with any other sign it becomes "be careful". Following the redirect chain is **opt-in** (it does open the link, with a clear warning) |
 
 **Security**
 
 | | Module | What it does |
 |:---:|---|---|
-| `19` | **Driver check** | Compares your drivers with [Microsoft's list of vulnerable drivers](https://learn.microsoft.com/windows/security/application-security/application-control/app-control-for-business/design/microsoft-recommended-driver-block-rules). The list is downloaded, the comparison happens on your PC |
-| `20` | **Wi-Fi guard** | Warns when the same Wi-Fi name appears with different protection (an "evil twin"), once or every minute, and turns random hardware addresses (MAC) on or off |
-| `21` | **Sandbox** | Opens a suspicious `.exe`, `.msi` or script in **Windows Sandbox** instead of on your real system, also from the right-click menu. Only a copy of that one file goes in, without internet unless you allow it. Needs Windows Pro, Enterprise or Education |
-| `22` | **Cam/mic alert** | Shows which apps used the camera or microphone and tells you as soon as one turns them on |
-| `23` | **VPN kill switch** | Blocks the internet through the Windows firewall the moment your VPN drops, until you allow it again (needs administrator rights) |
+| `20` | **Driver check** | Compares your drivers with [Microsoft's list of vulnerable drivers](https://learn.microsoft.com/windows/security/application-security/application-control/app-control-for-business/design/microsoft-recommended-driver-block-rules). The list is downloaded, the comparison happens on your PC |
+| `21` | **Wi-Fi guard** | Warns when the same Wi-Fi name appears with different protection (an "evil twin"), once or every minute, and turns random hardware addresses (MAC) on or off |
+| `22` | **Sandbox** | Opens a suspicious `.exe`, `.msi` or script in **Windows Sandbox** instead of on your real system, also from the right-click menu. Only a copy of that one file goes in, without internet unless you allow it. Needs Windows Pro, Enterprise or Education |
+| `23` | **Cam/mic alert** | Shows which apps used the camera or microphone and tells you as soon as one turns them on |
+| `24` | **VPN kill switch** | Blocks the internet through the Windows firewall the moment your VPN drops, until you allow it again (needs administrator rights) |
 
 **Stay up to date:** the **Update** button checks GitHub for the newest release and, when one is ready, updates the app with **one click** — plus a small banner on start when an update is waiting.
 
@@ -189,13 +190,13 @@ python -m pip install --user -r requirements.txt
 pythonw main.py
 ```
 
-For the Media module you also need `ffmpeg` on your PATH (or next to the script). The built `.exe` bundles it for you.
+For the Media module you also need `ffmpeg` on your PATH (or next to the script, with its DLLs). The built `.exe` bundles it for you.
 YouTube also needs a JavaScript runtime, see below.
 </details>
 
 ### 🎬 YouTube and JavaScript
 
-YouTube only gives out all formats to somebody who can run its scripts. yt-dlp needs a JavaScript runtime for that, best [Deno](https://deno.com) (`winget install DenoLand.Deno`); Node.js 22+, Bun and QuickJS work too. The **Download** page tells you if none is found. For the login use **Firefox**: Chrome, Edge, Brave and Opera don't let other programs read their cookies on Windows.
+YouTube only gives out all formats to somebody who can run its scripts. yt-dlp needs a JavaScript runtime for that, best [Deno](https://deno.com) ; Node.js 22+, Bun and QuickJS work too. The **Download** page tells you if none is found and gets Deno with one click, only for the Multitool: one fixed version from GitHub (42 MB), checked against the SHA256 in the source code. If you prefer to install it yourself: `winget install DenoLand.Deno`. For the login use **Firefox**: Chrome, Edge, Brave and Opera don't let other programs read their cookies on Windows.
 
 ---
 
@@ -236,20 +237,20 @@ Behaviour is saved the moment you change it; only look and language need **Apply
 | | |
 |---|---|
 | 🔒 **Local only** | No account, no telemetry, no ads, no background services. The only automatic network call is a quick **update check** a moment after start — turn it off with "Check for updates on start" in Settings. Actually **installing** an update only ever happens when you press the button |
-| 🌐 **When it goes online** | The app goes online for: the startup **update check** (on by default, switchable in Settings), and when you press a button — **Network** (`api.ipify.org`, `speed.cloudflare.com`, fallbacks `proof.ovh.net` / `speedtest.tele2.net`), **IP lookup** (`ip-api.com`, over plain HTTP: its free service has no HTTPS, so your network can see which address you look up), **Proxy checker** (tests the proxies you paste), **Media download** (yt-dlp fetches the link you paste), **Driver check** (downloads Microsoft's block list from `aka.ms`) and **Update** (downloads the verified new version after you confirm) |
+| 🌐 **When it goes online** | The app goes online for: the startup **update check** (on by default, switchable in Settings), and when you press a button — **Network** (`api.ipify.org`, `speed.cloudflare.com`, fallbacks `proof.ovh.net` / `speedtest.tele2.net`), **IP lookup** (`ip-api.com`, over plain HTTP: its free service has no HTTPS, so your network can see which address you look up), **Proxy checker** (tests the proxies you paste), **Media download** (yt-dlp fetches the link you paste), **Driver check** (downloads Microsoft's block list from `aka.ms`) **Get Deno** (`github.com`, after you confirm) and **Update** (downloads the verified new version after you confirm) |
 | 🛡️ **Link scanner stays quiet** | By default it only analyses the URL and **never opens the link**, so a targeted phishing link can't confirm you looked. Following redirects (which does open the link) is opt-in and clearly warned |
 | 🏦 **No false "all clear"** | Hundreds of regional Sparkasse banks have names like `sparkasse-<town>.de`, and anyone can register one. Only a short list of verified addresses counts as clean; every other one is marked "can't be verified", and names with words like *online*, *tan* or *service* are flagged as a possible imitation |
 | ✅ **Verified updates** | The one-click update downloads the new `.exe` and checks its **SHA256** against the checksum published with the release. No match, no checksum → it won't install and sends you to the release page instead |
 | 🖥️ **Terminal is yours** | The in-app terminal runs only the commands **you** type; Administrator mode is off until you turn it on and confirm the Windows prompt |
 | 🔌 **Kill switch, honestly** | It reacts within about a second, not before the first packet, and only works while the Multitool is open. If Windows doesn't say for five seconds whether the VPN is up, it blocks too. The block is one outbound firewall rule named `l53s Multitool Kill Switch`; it stays until you press **Allow internet**, also after a restart. Uninstalling removes it |
 | 👀 **Watchers are opt-in** | The camera/microphone alert, the Wi-Fi watch and the right-click entry are off until you turn them on. They only run while the Multitool is open |
-| ✋ **Asks first** | `build_exe.bat` shows exactly what it installs and downloads and waits for **Y**. Files are only moved or deleted after a confirmation |
+| ✋ **Asks first** | `build_exe.bat` shows exactly what it installs and downloads and waits for **Y**. Files are only moved or deleted after a confirmation, and the task manager never ends a program at once without asking |
 | ♻️ **Recycle Bin** | Duplicates go to the Recycle Bin, and you can't select every copy of a file. USB sticks and network drives often have no Recycle Bin — there Windows warns you before anything is deleted for good, and saying no simply cancels |
 | 🧹 **Careful cleanup** | "Empty folders" never looks into Git repositories, dot-folders, hidden/system folders or folders that are links to another place, so it can't break a project |
 | 💾 **Backup** | Export your notes and settings to a `.zip` and restore them in a new version. The backup is checked completely before anything is replaced, only the tool's own files are read, and what was there before is kept in `multitool_before_restore.zip` |
 | ⚙️ **Optional autostart** | Off by default. Turn it on in Settings to launch with Windows; turn it back off any time |
 | 📁 **Your data** | Everything lives in `%APPDATA%\l53s\`. Look and language (`settings.json`, `language.txt`) are shared by all l53s tools; what belongs to the Multitool has its own files: `multitool_notes.json` and `multitool_settings.json` (favorites, terminal shortcuts and history, recent folders, window position and all behaviour settings). Settings from older versions are moved over automatically. A backup zips these four files and an update keeps them untouched, so everything carries over. **Reset** in Settings restores only the appearance |
-| 🗑️ **Uninstall** | Removes the autostart entry, the Multitool's own data files and the program files it put there itself (`Multitool.exe`, its checksum, the help text). It lists exactly those files first. The folder is only removed if it is **empty** afterwards, so other files next to the exe are safe. Your source code, backups and the look shared with other l53s tools are never touched |
+| 🗑️ **Uninstall** | Removes the autostart entry, the Multitool's own data files and the program files it put there itself (`Multitool.exe`, its checksum, the help text). It lists exactly those files first, and Deno if the Multitool has downloaded it (`%APPDATA%\l53s\deno`). The folder is only removed if it is **empty** afterwards, so other files next to the exe are safe. Your source code, backups and the look shared with other l53s tools are never touched |
 
 ---
 

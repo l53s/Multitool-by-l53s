@@ -11,8 +11,11 @@ import subprocess
 import sys
 import threading
 import time
+import types
+import zipfile
 from pathlib import Path
 
+import core
 from core import silent_unlink
 from l53s_ui.winapi import CREATE_NO_WINDOW
 from l53s_ui.i18n import t
@@ -50,7 +53,41 @@ def find_js_runtimes():
     """The JavaScript runtimes on this PC as {name for yt-dlp: path}. YouTube only gives out all
     formats to somebody who can run its scripts. yt-dlp checks the versions itself."""
     found = {name: _find_program(exe, name) for name, exe in (("deno", "deno"), ("node", "node"), ("bun", "bun"), ("quickjs", "qjs"))}
+    own = core.deno_folder() / "deno.exe"  # from get_deno(); an installed one goes first
+    if not found["deno"] and own.is_file():
+        found["deno"] = str(own)
     return {name: path for name, path in found.items() if path}
+
+
+# One fixed version, so its checksum can be written down here and not fetched from where the file comes from.
+DENO = types.SimpleNamespace(
+    version="2.9.10", size=44231544, unpacked=101156128,
+    sha256="a450f28de01bcad49005eb4a1963883e871c19a0a1f642292882e5d079f3482d",
+    url="https://github.com/denoland/deno/releases/download/v2.9.10/deno-x86_64-pc-windows-msvc.zip")
+
+
+def get_deno(progress=None, cancel=None):
+    """Download Deno into our own data folder and return its path. progress(0…1). Without the
+    right checksum nothing is unpacked, and whatever goes wrong, nothing half is left."""
+    folder = core.deno_folder()
+    folder.mkdir(parents=True, exist_ok=True)
+    exe, new, packed = (folder / name for name in core.DENO_FILES)
+    try:
+        core.fetch_verified(DENO.url, packed, DENO.sha256, progress, cancel, limit=DENO.size)
+        with zipfile.ZipFile(packed) as z, z.open("deno.exe") as source, open(new, "wb") as target:
+            while chunk := source.read(1 << 20):
+                check_cancel(cancel)
+                target.write(chunk)
+        os.replace(new, exe)
+    finally:
+        silent_unlink(packed)
+        silent_unlink(new)
+        if not exe.is_file():
+            try:
+                folder.rmdir()
+            except OSError:
+                pass
+    return str(exe)
 
 
 def ytdlp_version():

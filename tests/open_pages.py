@@ -184,6 +184,96 @@ def flows():
     expect(installed == [Path("new.exe")] and cancel.is_set(), f"not installed: {installed}")
 
 
+def background():
+    """What goes on in the background: looking for connections, the driver check, memory, getting Deno."""
+    import core
+    import gc
+    import guard
+    import media
+    from l53s_ui import t
+    core.check_update = lambda current: {"available": False, "current": current}
+    core.repair_autostart = lambda: False
+    import main
+    if os.name != "nt":
+        main.Multitool.ICON = None
+    app = main.Multitool()
+    watch(app)
+    app.tool_settings["prebuild_pages"] = False
+
+    def open_page(key):
+        app.show(next(i for i, p in enumerate(app.PAGES) if p.key == key))
+        until(app, lambda: app._live is app.pages.get(app.current))
+        return app.pages[app.current]
+
+    # connections: switched while it is still looking, the new view comes
+    conn = {"proto": "tcp", "state": "ESTABLISHED", "local": "0.0.0.0", "lport": 1, "remote": "8.8.8.8", "rport": 443, "pid": 1, "program": "talks.exe"}
+    listen = {**conn, "state": "LISTEN", "remote": "", "rport": 0, "lport": 4711, "program": "listens.exe"}
+    go, looks = threading.Event(), []
+
+    def connections():
+        looks.append(1)
+        go.wait(10)
+        return [conn, listen]
+    guard.connections = connections
+    page = open_page("connections")
+    page.btn.invoke()
+    pump(app, 0.2)
+    page.mode.set(t("cn_ports"))
+    page.load()
+    go.set()
+    expect(until(app, lambda: "4711" in page.term.get("1.0", "end")), "the view that was chosen last doesn't come")
+    pump(app, 0.3)
+    text = page.term.get("1.0", "end")
+    expect("4711" in text and "8.8.8.8" not in text and len(looks) >= 2, f"after switching: {text}")
+
+    # the driver check has a name in the status bar
+    release = threading.Event()
+    guard.download_driver_list = lambda cancel: release.wait(10) and cancel.is_set() and core.check_cancel(cancel)
+    page = open_page("drivers")
+    page.btn.invoke()
+    expect(until(app, lambda: t("job_drivers") in app.status_job.cget("text"), 4), f"status bar: {app.status_job.cget('text')!r}")
+    page.btn.invoke()                      # CANCEL
+    release.set()
+    expect(until(app, lambda: not app.jobs_running), "the driver check goes on")
+
+    # memory is tidied up in a minimized window too
+    collected, real = [], gc.collect
+    gc.collect = lambda *a: collected.append(a) or real(*a)
+    app.state = lambda *a: "iconic"
+    until(app, lambda: not app.anim.busy())
+    app.after_cancel(app._tick_job)
+    app._ticks = 59
+    app._tick()
+    expect(collected == [()], f"minimized: {collected}")
+    del app.state
+    gc.collect = real
+
+    # Deno: only offered if nothing is there, never without a question, and CANCEL works
+    runtimes, asked, answers, calls = {}, [], [False, True, True], []
+    media.find_js_runtimes, media.ytdlp_version, media.find_ffmpeg = lambda: runtimes, lambda: "1", lambda: "ffmpeg"
+
+    def get_deno(progress, cancel):
+        calls.append(1)
+        progress(0.5)
+        if len(calls) == 1:
+            cancel.wait(10)
+            raise core.Cancelled
+        runtimes["deno"] = "x"
+    media.get_deno = get_deno
+    page = open_page("download")
+    page.confirm = lambda text, **k: (asked.append(text), answers.pop(0))[1]
+    expect(until(app, lambda: page.deno_btn.winfo_ismapped()), "no button for Deno")
+    page.deno_btn.invoke()
+    expect(not calls and media.DENO.url in asked[0] and "42.2 MB" in asked[0], f"asked: {asked}")
+    page.deno_btn.invoke()
+    expect(until(app, lambda: calls == [1] and t("job_deno") in app.status_job.cget("text"), 4), "the download isn't shown")
+    page.deno_btn.invoke()
+    expect(until(app, lambda: not app.jobs_running) and page.deno_btn.winfo_ismapped(), "not cancelled")
+    page.deno_btn.invoke()
+    expect(until(app, lambda: not page.deno_btn.winfo_ismapped()) and "deno" in page.note.cget("text"), "Deno is there, but the page doesn't know")
+    app.destroy()
+
+
 def tasks():
     """The task manager with programs that are made up."""
     import core
@@ -251,6 +341,15 @@ def tasks():
             expect(not any(a[0] < b[2] - 1 and b[0] < a[2] - 1 and a[1] < b[3] - 1 and b[1] < a[3] - 1
                            for i, a in enumerate(texts) for b in texts[i + 1:]), f"{name}: texts overlap")
             page._toggle(row)
+
+    # opened at the lower edge, its buttons come into view
+    page._keep("tasks_view", "all")
+    pump(app, 0.3)
+    last = max(i for i in view._drawn if view.map.span(i)[1] <= view.position() + view.view_height())
+    page._toggle(view.items[last])
+    pump(app, 0.6)
+    expect(view.map.span(last)[1] <= view.position() + view.view_height() + 1, "the buttons of an open row are out of sight")
+    page._toggle(view.items[last])
 
     # ending: never without a question, never what is locked, and closing never becomes ending
     page._keep("tasks_view", "all")
@@ -598,7 +697,8 @@ def terminal():
 
 if __name__ == "__main__":
     try:
-        {"multitool": multitool, "example": example, "terminal": terminal, "flows": flows, "tabs": tabs, "tasks": tasks}[sys.argv[1]]()
+        {"multitool": multitool, "example": example, "terminal": terminal, "flows": flows, "tabs": tabs, "tasks": tasks,
+         "background": background}[sys.argv[1]]()
     except Exception:
         problems.append(traceback.format_exc())
     print("\n".join(problems) or "ALL FINE")

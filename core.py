@@ -1484,6 +1484,7 @@ _HELP_TXT = "Pin to Start for quick access.txt"
 # Data files that belong only to the Multitool (notes, favorites, shortcuts, …). The shared
 # files settings.json / language.txt may be used by other l53s tools, so they are kept.
 _OWN_DATA_PREFIX = tool_slug(TOOL_NAME) + "_"
+DENO_FILES = ("deno.exe", "deno.exe.new", "deno.zip")      # the last two only while it is downloaded
 
 
 def _program_target():
@@ -1527,17 +1528,27 @@ def _uninstall_batch(plan):
 def uninstall_info():
     """Describe what uninstall will remove, so the UI can show it first."""
     plan = _uninstall_plan()
+    more = {"also": [str(f) for f in _deno_files()]} if _deno_files() else {}
     if plan is None:
-        return {"kind": "none", "files": [], "folder": None}
+        return {"kind": "none", "files": [], "folder": None, **more}
     return {"kind": "folder" if plan["folder"] else "exe",
             "files": [str(f) for f in plan["files"]],
-            "folder": str(plan["folder"]) if plan["folder"] else None}
+            "folder": str(plan["folder"]) if plan["folder"] else None, **more}
 
 
 def _own_data_files():
     if not DATA_DIR.exists():
         return []
     return [f for f in DATA_DIR.iterdir() if f.is_file() and f.name.lower().startswith(_OWN_DATA_PREFIX)]
+
+
+def deno_folder():
+    """Where media.get_deno() puts what the user has let it download."""
+    return DATA_DIR / "deno"
+
+
+def _deno_files():
+    return [f for name in DENO_FILES if (f := deno_folder() / name).is_file()]
 
 
 def uninstall():
@@ -1550,6 +1561,12 @@ def uninstall():
         pass
     for f in _own_data_files():
         silent_unlink(f)
+    for f in _deno_files():
+        silent_unlink(f)
+    try:
+        deno_folder().rmdir()              # stays if something else is in there
+    except OSError:
+        pass
     drop_legacy_keys(data_file(SHARED_SETTINGS))      # older versions: favorites/shortcuts in the shared settings.json
     try:
         if DATA_DIR.exists() and not any(DATA_DIR.iterdir()):
@@ -1639,10 +1656,16 @@ def do_update(exe_url, sha256=None, progress=None, cancel=None):
     if not sha256:
         raise RuntimeError("no-checksum")
     exe = Path(sys.executable)
-    new = exe.with_name(exe.stem + "_new.exe")
+    return fetch_verified(exe_url, exe.with_name(exe.stem + "_new.exe"), sha256, progress, cancel)
+
+
+def fetch_verified(url, new, sha256, progress=None, cancel=None, limit=None):
+    """Download a big file to the path `new` and return it, but only if its SHA256 is right.
+    Otherwise nothing is left of it, and a RuntimeError with one of the codes above follows.
+    limit: more bytes than that are not even fetched."""
     h, done = hashlib.sha256(), 0
     try:
-        req = urllib.request.Request(exe_url, headers={"User-Agent": USER_AGENT})
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         with open(new, "wb") as f, urllib.request.urlopen(req, timeout=60) as r:
             size = int(r.headers.get("Content-Length") or 0)
             while chunk := r.read(1 << 16):
@@ -1650,6 +1673,8 @@ def do_update(exe_url, sha256=None, progress=None, cancel=None):
                 h.update(chunk)
                 f.write(chunk)
                 done += len(chunk)
+                if limit and done > limit:
+                    break                  # that can't be the right one
                 if progress and size:
                     progress(min(1, done / size))
     except Cancelled:

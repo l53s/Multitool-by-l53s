@@ -196,11 +196,15 @@ def _close(handle):
     _call("kernel32", "CloseHandle", ctypes.c_int, _PTR)(handle)
 
 
+_frames = {}                               # window of a store app → its pid
+
+
 def windows_of_programs():
     """{pid: [window]} of all windows somebody can see. Store apps live inside a window of
-    ApplicationFrameHost.exe: it counts for the app itself. The desktop is none of them: asked to
+    ApplicationFrameHost.exe: it counts for the app itself, also while it is minimized and has
+    left its window (so remember it). The desktop is none of them: asked to
     close, it would offer to shut the PC down."""
-    user, found = "user32", {}
+    user, found, seen = "user32", {}, {}
     kind = ctypes.WINFUNCTYPE(ctypes.c_int, _PTR, ctypes.c_ssize_t)
     owner = _call(user, "GetWindowThreadProcessId", _U32, _PTR, ctypes.POINTER(_U32))
     name = _call(user, "GetClassNameW", ctypes.c_int, _PTR, ctypes.c_wchar_p, ctypes.c_int)
@@ -228,11 +232,18 @@ def windows_of_programs():
                 inside = []
                 child = kind(lambda w, _: (inside.append(pid_of(w)) if class_of(w) == "Windows.UI.Core.CoreWindow" else None, 1)[1])
                 _call(user, "EnumChildWindows", ctypes.c_int, _PTR, kind, ctypes.c_ssize_t)(window, child, 0)
-                pid = next((p for p in inside if p != pid), pid)
+                pid = next((p for p in inside if p != pid), None) or _frames.get(window, pid)
+                seen[window] = pid
             found.setdefault(pid, []).append(window)
         return 1
     _call(user, "EnumWindows", ctypes.c_int, kind, ctypes.c_ssize_t)(kind(look), 0)
+    _frames.clear()
+    _frames.update(seen)
     return found
+
+
+def has_taskbar():
+    return bool(_call("user32", "FindWindowW", _PTR, ctypes.c_wchar_p, ctypes.c_wchar_p)("Shell_TrayWnd", None))
 
 
 def close_windows(windows):
@@ -259,24 +270,34 @@ def is_critical(pid):
     if not handle:
         return None
     answer = ctypes.c_int()
-    ok = _call("kernel32", "IsProcessCritical", ctypes.c_int, _PTR, ctypes.POINTER(ctypes.c_int))(handle, ctypes.byref(answer))
-    _close(handle)
+    try:
+        ok = _call("kernel32", "IsProcessCritical", ctypes.c_int, _PTR, ctypes.POINTER(ctypes.c_int))(handle, ctypes.byref(answer))
+    except AttributeError:                 # before Windows 8.1
+        ok = False
+    finally:
+        _close(handle)
     return bool(answer.value) if ok else None
 
 
-def end_exactly(pid, born):
+def end_exactly(pid, born, code=1):
     """End the process that has this number and this start time: "ended", "gone" (it is over, or
     the number belongs to another program now) or "denied"."""
     handle = _open(pid, 0x1001)            # also PROCESS_TERMINATE
     if not handle:
         return "gone" if ctypes.get_last_error() == 87 else "denied"                       # ERROR_INVALID_PARAMETER
     try:
-        times = [ctypes.c_uint64() for _ in range(4)]
-        if not _call("kernel32", "GetProcessTimes", ctypes.c_int, *[_PTR] * 5)(handle, *map(ctypes.byref, times)):
+        times = [ctypes.c_uint64() for _ in range(4)]          # started, ended, …
+
+        def look():
+            return _call("kernel32", "GetProcessTimes", ctypes.c_int, *[_PTR] * 5)(handle, *map(ctypes.byref, times))
+        if not look():
             return "denied"
-        if times[0].value != born:
+        if times[0].value != born or times[1].value:
             return "gone"
-        return "ended" if _call("kernel32", "TerminateProcess", ctypes.c_int, _PTR, _U32)(handle, 1) else "denied"
+        if _call("kernel32", "TerminateProcess", ctypes.c_int, _PTR, _U32)(handle, code):
+            return "ended"
+        # the children of a browser end by themselves when it is gone, maybe just now
+        return "gone" if look() and times[1].value else "denied"
     finally:
         _close(handle)
 

@@ -52,6 +52,9 @@ jobs:
         shell: bash
         run: |
           test -f ffmpeg.exe && test -f ffprobe.exe
+          for dll in avcodec avdevice avfilter avformat avutil swresample swscale; do ls $dll-*.dll; done
+          ./ffmpeg.exe -hide_banner -version
+          ./ffprobe.exe -hide_banner -version
           test ! -f "$(cygpath "$LOCALAPPDATA")/l53s/ffmpeg/UNVERIFIED.txt"
 
       - name: The exe starts and keeps running

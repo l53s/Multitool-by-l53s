@@ -1,10 +1,12 @@
 """One test for every defect that the review of 1.5 has found (no internet, no window; what
 needs a window is in open_pages.py)."""
+import hashlib
 import http.server
 import importlib.util
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -23,6 +25,7 @@ import guard  # noqa: E402
 import media  # noqa: E402
 import strings  # noqa: E402,F401  (registers the texts)
 from l53s_ui import colors, i18n, storage, winapi  # noqa: E402
+from l53s_ui.errors import error_key  # noqa: E402
 
 LOCKED = PermissionError(13, "in use")
 
@@ -886,6 +889,92 @@ class TerminalPrograms(DataCase):
     def test_paste_takes_no_control_characters(self):
         self.shell.paste("a\x03b\tc\x1b[201~\nd")
         self.assertEqual(self.sent, ["ab\tc[201~\rd"])
+
+
+class Deno(DataCase):
+    def setUp(self):
+        super().setUp()
+        self.zip = self.tmp / "deno.zip"
+        with zipfile.ZipFile(self.zip, "w") as z:
+            z.writestr("deno.exe", b"MZ" + bytes(5000))
+        self.sha = hashlib.sha256(self.zip.read_bytes()).hexdigest()
+        self.deno(self.sha)
+        self.folder = self.data / "deno"
+
+    def deno(self, sha, size=None):
+        self.patch(media, "DENO", types.SimpleNamespace(url=self.zip.as_uri(), sha256=sha, size=size or self.zip.stat().st_size))
+
+    def test_get_find_remove(self):
+        seen = []
+        path = media.get_deno(seen.append)
+        self.assertEqual([f.name for f in self.folder.iterdir()], ["deno.exe"])
+        self.patch(media, "_find_program", lambda exe, *a: None)
+        self.assertEqual(media.find_js_runtimes(), {"deno": path})
+        self.patch(media, "_find_program", lambda exe, *a: "/installed" if exe == "deno" else None)
+        self.assertEqual(media.find_js_runtimes(), {"deno": "/installed"})
+        self.assertNotIn("deno.exe", [f.name for f in core.backup_targets()])
+        self.patch(core, "set_autostart", lambda on: None)
+        self.assertEqual(core.uninstall_info()["also"], [path])
+        core.uninstall()
+        self.assertFalse(self.folder.exists())
+        self.assertNotIn("also", core.uninstall_info())
+
+    def test_the_wrong_file(self):
+        big = self.tmp / "big.zip"         # goes on and on: stop
+        big.write_bytes(bytes(1 << 20))
+        for sha, size in (("0" * 64, None), (hashlib.sha256(big.read_bytes()).hexdigest(), 10)):
+            self.deno(sha, size)
+            self.zip = big
+            with self.assertRaises(RuntimeError) as e:
+                media.get_deno()
+            self.assertEqual((str(e.exception), error_key(e.exception)), ("checksum-mismatch", "err_checksum"))
+            self.assertFalse(self.folder.exists())
+
+    def test_cancelled(self):
+        cancel = threading.Event()
+        cancel.set()
+        with self.assertRaises(core.Cancelled):
+            media.get_deno(cancel=cancel)
+        self.assertFalse(self.folder.exists())
+
+    def test_what_is_there_stays_if_it_fails(self):
+        self.folder.mkdir()
+        (self.folder / "deno.exe").write_text("old")
+        self.deno("0" * 64)
+        with self.assertRaises(RuntimeError):
+            media.get_deno()
+        self.assertEqual({f.name: f.read_text() for f in self.folder.iterdir()}, {"deno.exe": "old"})
+
+    def test_foreign_files_stay(self):
+        media.get_deno()
+        (self.folder / "mine.txt").write_text("x")
+        self.patch(core, "set_autostart", lambda on: None)
+        core.uninstall()
+        self.assertEqual([f.name for f in self.folder.iterdir()], ["mine.txt"])
+
+
+@unittest.skipUnless(os.name == "nt", "needs Windows")
+class RealPrograms(unittest.TestCase):
+    """The task manager with a program that really runs."""
+
+    def test_find_and_end(self):
+        import guard
+        program = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(program.kill)
+        found = {p.pid: p for p in guard.process_list()}
+        mine, me = found[program.pid], found[os.getpid()]
+        self.assertEqual((mine.parent, mine.name.lower()), (os.getpid(), Path(sys.executable).name.lower()))
+        self.assertLess(abs(guard.filetime(mine.born) - time.time()), 30)
+        self.assertGreater(me.cpu, 0)
+        self.assertEqual(Path(winapi.program_path(program.pid)).name.lower(), mine.name.lower())
+        self.assertFalse(winapi.is_critical(program.pid))
+        self.assertIsNone(winapi.is_critical(0xFFFFFFF0))
+        self.assertEqual(winapi.end_exactly(program.pid, mine.born + 1), "gone")          # another one had this number
+        self.assertIsNone(program.poll())
+        self.assertEqual(winapi.end_exactly(program.pid, mine.born, 5), "ended")
+        self.assertEqual(program.wait(10), 5)
+        self.assertEqual(winapi.end_exactly(program.pid, mine.born), "gone")
+        winapi.windows_of_programs()
 
 
 class OnlineOnly(DataCase):

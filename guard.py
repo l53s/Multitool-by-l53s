@@ -24,7 +24,7 @@ import zipfile
 from pathlib import Path
 from xml.sax.saxutils import escape
 
-from core import fetch, launch_target_exists
+from core import fetch, fresh_env, launch_target_exists
 from l53s_ui.jobs import check_cancel
 from l53s_ui import winapi
 from l53s_ui.winapi import dll, processes, run_hidden, system_path, windows_dir
@@ -37,6 +37,7 @@ class GuardError(RuntimeError):
 
 
 @functools.lru_cache(maxsize=None)
+@functools.lru_cache(maxsize=None)         # _func() keeps what it makes for each of them
 def _dll(name):
     return dll(name)
 
@@ -872,11 +873,23 @@ def newly_active(before, uses):
 
 # ── task manager ──
 Process = collections.namedtuple("Process", "pid parent name born cpu ram")    # born, cpu: in 100 ns
+# gpu: {pid: [(engine, percent)]}, None: can't be measured here, SOON: not yet
 Sample = collections.namedtuple("Sample", "at processes gpu windows connections uses")
+SOON = "soon"
 # never offered for ending, besides what Windows itself calls critical
-PROTECTED = {"system", "system idle", "registry", "memory compression", "secure system", "smss.exe", "csrss.exe", "wininit.exe",
+PROTECTED = {"system", "system idle", "registry", "memory compression", "memcompression", "secure system", "smss.exe", "csrss.exe", "wininit.exe",
              "winlogon.exe", "services.exe", "lsass.exe", "lsaiso.exe", "svchost.exe", "dwm.exe", "fontdrvhost.exe", "msmpeng.exe"}
 HISTORY = 30                               # values of the little curve: one minute
+
+
+def protected(file, path):
+    """Whether this is a part of Windows by its name. Not if it is known to lie elsewhere: malware
+    likes to be called svchost.exe."""
+    if file.lower() not in PROTECTED:
+        return False
+    folders = (windows_dir(), os.path.expandvars(r"%ProgramFiles%\Windows Defender"),
+               os.path.expandvars(r"%ProgramData%\Microsoft\Windows Defender"))
+    return not path or path.lower().startswith(tuple(f.lower() + "\\" for f in folders))
 
 
 def parse_process_list(raw, base):
@@ -946,9 +959,13 @@ class GpuCounter:
             self.close()
             raise GuardError("tasks_no_gpu")
         self._collect(self.query)          # the first of the two readings a percentage needs
+        self._since = time.monotonic()
 
     def read(self):
-        """{pid: [(engine, percent)]}"""
+        """{pid: [(engine, percent)]}, or SOON while the first two readings are too close together."""
+        if self._since and time.monotonic() - self._since < 1:
+            return SOON
+        self._since = None
         self._collect(self.query)
         size, count, found = u32(), u32(), {}
         self._array(self.counter, 0x200, ctypes.byref(size), ctypes.byref(count), None)     # PDH_FMT_DOUBLE
@@ -978,7 +995,6 @@ class TaskReader:
             return self._gpu.read() if self._gpu else None
 
     def read(self):
-
         def attempt(work, otherwise):
             try:
                 return work()
@@ -986,11 +1002,6 @@ class TaskReader:
                 return otherwise           # one source less is no reason to show nothing
         return Sample(time.monotonic(), process_list(), attempt(self._read_gpu, None),
                       attempt(winapi.windows_of_programs, {}), attempt(connections, []), attempt(device_use, []))
-
-
-def use_path(key):
-    """The program an entry of device_use() belongs to, as a path in small letters; "" for a store app."""
-    return key.replace("#", "\\").lower() if "#" in key else ""
 
 
 class Program:
@@ -1002,7 +1013,7 @@ class Program:
         self.cpu = self.gpu = self.since = None                # None: not known (yet)
         self.ram, self.processes, self.windows = 0, [], []
         self.camera = self.microphone = False
-        self.remote, self.history = [], collections.deque(maxlen=HISTORY)
+        self.remote, self.history = [], ()                     # never changed, only replaced: a thread fills them
         self.locked = None                 # why it can't be ended: a text key
         self.note = None                   # what became of ending it: a text key
 
@@ -1054,19 +1065,21 @@ class Programs:
                 name, row.company = info_of(row.path)
                 row.name = name or members[0].name
             row.processes = sorted(members, key=lambda p: -p.ram)
-            row.ram, row.since = sum(p.ram for p in members), filetime(min(p.born for p in members))
+            row.ram, since = sum(p.ram for p in members), filetime(min(p.born for p in members)) or 0
+            row.since = since if since > 0 else None           # a few parts of Windows have no real one
             spent = [p.cpu - self._before[p.pid, p.born] for p in members if (p.pid, p.born) in self._before]
             row.cpu = min(100.0, max(0, sum(spent)) / 1e5 / seconds / self.cores) if fresh and spent else None
             if row.cpu is not None:
-                row.history.append(row.cpu)
-            row.gpu = None if sample.gpu is None else busiest(x for p in members for x in sample.gpu.get(p.pid, ())) or 0.0
+                row.history = (*row.history, row.cpu)[-HISTORY:]
+            row.gpu = None if sample.gpu in (None, SOON) else busiest(x for p in members for x in sample.gpu.get(p.pid, ())) or 0.0
             row.windows = [w for p in members for w in sample.windows.get(p.pid, ())]
             row.remote = sorted(set().union(*(talks.get(p.pid, ()) for p in members)), key=lambda x: (x[2], x[0], x[1]))
             stores = {store for _, store, _ in facts if store}
-            used = {u["device"] for u in active if u["key"] in stores or use_path(u["key"]) and use_path(u["key"]) == row.path.lower()}
+            as_key = row.path.replace("\\", "#").lower()          # Windows notes programs that way, store apps by their name
+            used = {u["device"] for u in active if u["key"] in stores or as_key and u["key"].lower() == as_key}
             row.camera, row.microphone = "webcam" in used, "microphone" in used
             row.locked = ("tasks_own" if any(p.pid in self.own for p in members)
-                          else "tasks_protected" if row.file.lower() in PROTECTED or any(c for _, _, c in facts)
+                          else "tasks_protected" if protected(row.file, row.path) or any(c for _, _, c in facts)
                           else "tasks_unknown" if any(c is None for _, _, c in facts) else None)
             rows[key] = row
         self._known, self._before, self._at, self.rows = known, before, sample.at, rows
@@ -1094,11 +1107,27 @@ def arrange(rows, which, sort, search="", shown=None):
 def end_program(row, end=winapi.end_exactly):
     """End all processes of a row: (how many are over, how many Windows didn't allow). The
     children go last, or a program would start them again."""
+    processes = row.processes              # another thread may put a new list there meanwhile
     if row.locked:
-        return 0, len(row.processes)
-    own = {p.pid for p in row.processes}
-    results = [end(p.pid, p.born) for p in sorted(row.processes, key=lambda p: p.parent in own)]
+        return 0, len(processes)
+    own, desktop = {p.pid for p in processes}, row.file.lower() == "explorer.exe"
+    # after an exit code of 1 Windows takes it that the desktop was meant to end, and doesn't start it again
+    results = [end(p.pid, p.born, 0xFFFFFFFF if desktop else 1) for p in sorted(processes, key=lambda p: p.parent in own)]
+    if desktop and "ended" in results:
+        desktop_back()
     return len(results) - results.count("denied"), results.count("denied")
+
+
+def desktop_back(patience=6):
+    """Windows brings the desktop back itself, normally. Blocks; helps if that doesn't happen."""
+    time.sleep(min(1, patience))           # the old taskbar may still be there for a moment
+    end = time.monotonic() + patience
+    while not winapi.has_taskbar():
+        if time.monotonic() > end:
+            subprocess.Popen([winapi.system_exe("explorer.exe")], env=fresh_env())
+            return
+        time.sleep(0.3)
+
 
 # ── VPN kill switch ──
 RULE = "l53s Multitool Kill Switch"

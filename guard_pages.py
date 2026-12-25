@@ -1,6 +1,7 @@
 """The modules around security and monitoring, and the watchers behind them that go on
 working while another page is shown."""
 import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -292,32 +293,51 @@ class TaskManagerPage(GuardPage):
         self.initial_focus = self.list.canvas
         self.list.canvas.bind("<Delete>", lambda e: self._end_selected())
         self.reader = guard.TaskReader()
-        self.programs = guard.Programs(os.cpu_count() or 1, (os.getpid(), os.getppid()))
-        self.rows, self.open, self._busy, self._look = [], None, False, {}
+        # the exe runs twice: its first process unpacks the second one. From source the parent is the shell or Explorer
+        own = (os.getpid(), os.getppid()) if getattr(sys, "frozen", False) else (os.getpid(),)
+        self.programs = guard.Programs(os.cpu_count() or 1, own)
+        self.rows, self.open, self._busy, self._look, self._told = [], None, False, {}, False
+        self._gpu_soon = True
+        for meter in self.meters.values():
+            meter.unknown("…")
         self.empty = self.empty_state(self.list.canvas, "e_tasks")
 
     # ── measuring ──
+    def on_shown(self):
+        if self._look_job is None:
+            core.cpu_load("tasks")         # from now on, not since the page was open the last time
+        super().on_shown()
+
     def look(self):
         if not self._busy and not self.pause.get() and self._root().state() != "iconic":
             self._busy = True
             self.bg(lambda: self._measure(self.reader.read()), self._measured, failed=self._failed, always=self._free)
 
     def _measure(self, sample):            # in the background: it may read files
-        return self.programs.update(sample), guard.busiest(x for found in (sample.gpu or {}).values() for x in found), sample.gpu is not None
+        gpu = sample.gpu
+        if isinstance(gpu, dict):
+            gpu = guard.busiest(x for found in gpu.values() for x in found) or 0
+        return self.programs.update(sample), gpu
 
     def _free(self):
         self._busy = False
 
     def _failed(self, error):
-        if not self.rows:                  # otherwise what is there stays, and the next try comes soon
+        if not self.rows and not self._told:                   # what is there stays, and the next try comes soon
+            self._told = True
             self._job_failed(error)
 
     def _measured(self, result):
-        self.rows, gpu, has_gpu = result
+        self.rows, gpu = result
         cpu, (used, total) = core.cpu_load("tasks"), core.ram()
-        self.meters["cpu"].set(cpu or 0, 100, "")
+        if cpu is not None:
+            self.meters["cpu"].set(cpu, 100, "")
         self.meters["ram"].set(used, total, human(used))
-        self.meters["gpu"].set(gpu or 0, 100, "" if has_gpu else t("tasks_no_gpu"))
+        self._gpu_soon = gpu == guard.SOON
+        if gpu is None or self._gpu_soon:
+            self.meters["gpu"].unknown("…" if self._gpu_soon else t("tasks_no_gpu"))
+        else:
+            self.meters["gpu"].set(gpu, 100, "")
         self._show(True)
 
     # ── the list ──
@@ -366,7 +386,7 @@ class TaskManagerPage(GuardPage):
 
     def _numbers(self, row):
         return ("…" if row.cpu is None else f"{row.cpu:.1f} %", human(row.ram),
-                "–" if row.gpu is None else f"{row.gpu:.0f} %")
+                ("…" if self._gpu_soon else "–") if row.gpu is None else f"{row.gpu:.0f} %")
 
     def _details(self, row):
         """[(name, text)] below an open row."""
@@ -477,7 +497,7 @@ class TaskManagerPage(GuardPage):
         found = []
         if item.path:
             found += [(t("tasks_copy"), lambda: copy_text(self, item.path), "ghost"),
-                      (t("tasks_folder"), lambda: core.open_in_explorer(item.path), "ghost")]
+                      (t("tasks_folder"), lambda: self._open_folder(item), "ghost")]
         if not item.locked:
             found.append((t("tasks_kill"), lambda: self.kill(item), "danger"))
             if item.windows:
@@ -486,9 +506,18 @@ class TaskManagerPage(GuardPage):
             found.append((t("as_admin"), lambda: restart_as_admin(self), "ghost"))
         return found
 
+    def _open_folder(self, item):
+        try:
+            core.open_in_explorer(item.path)
+        except OSError as e:               # e.g. an update has replaced it meanwhile
+            self._job_failed(e)
+
     def _toggle(self, item):
         self.open = None if item is self.open else item
-        self.list.relayout()
+        view = self.list
+        view.relayout()
+        if self.open is item and item in view.items:           # its buttons may be below the edge
+            view.glide(view.map.reveal(view.items.index(item), view.position(), view.view_height()))
         self._look.pop(id(item), None)
 
     def row_selectable(self, item):

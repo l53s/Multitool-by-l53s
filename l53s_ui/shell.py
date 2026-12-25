@@ -1204,6 +1204,8 @@ class BrandApp(UiJobs, ctk.CTk):
                 if info.get("folder"):
                     what += "\n\n" + t("uninstall_folder", info["folder"])
                 msg = t("uninstall_path_q", what)
+            if info.get("also"):                         # what the tool has downloaded for itself
+                msg += "\n\n" + t("uninstall_also", "\n".join(info["also"]))
         if ask(self, t("uninstall"), msg, (("uninstall", "primary"), ("cancel", "ghost")), danger=True) == "uninstall":
             self.tool_settings.locked = True       # nothing may bring the deleted file back
             self.uninstall_app()                   # unlocks them if it can't go through with it

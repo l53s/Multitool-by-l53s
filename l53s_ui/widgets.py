@@ -1843,3 +1843,8 @@ class Meter(ctk.CTkFrame):
         smooth_set(self.bar, frac, animate)
         self.bar.configure(progress_color=self.color or brand.level_color(frac))
         self.value.configure(text=f"{text}   {frac * 100:5.1f}%")
+
+    def unknown(self, text):
+        """Nothing is measured: say so instead of showing 0 %."""
+        smooth_set(self.bar, 0, animate=False)
+        self.value.configure(text=text)

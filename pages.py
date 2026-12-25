@@ -1034,7 +1034,11 @@ class DownloadPage(Page):
         _, (self.btn,) = self.action_row((t("download_now"), self.start), parent=p)
         self.on_enter(self.btn, self.url, self.folder.entry)
         self.note_line(p, "// " + t("dl_retry"), (0, tokens.SPACE_XS))
-        self.note = self.note_line(p, "", (0, 10))
+        r = self.row(p, (0, 10))
+        self.deno_btn = button(r, t("deno_get"), self.get_deno, kind="ghost", height=tokens.H_SMALL)      # shown if it helps
+        self.note = widgets.auto_wrap(label(r, "", muted=True, size=tokens.FONT_SMALL, anchor="w"),
+                                      self.deno_btn.cget("width") + tokens.SPACE_XL)
+        self.note.pack(side="left")
         self.term = self.terminal()
         self.empty_state(self.term, "e_download")
         self.switch_fmt("MP3")
@@ -1057,6 +1061,10 @@ class DownloadPage(Page):
 
         def done(found):
             version, ffmpeg, js = found
+            if version and not js:
+                self.deno_btn.pack(side="right")
+            else:
+                self.deno_btn.pack_forget()
             if not version:
                 self.note.configure(text="[!] " + t("no_ytdlp"), text_color=C.danger)
             elif not ffmpeg:
@@ -1066,6 +1074,19 @@ class DownloadPage(Page):
             else:
                 self.note.configure(text=f"// yt-dlp {version}  ·  {t('ff_ok')}  ·  {', '.join(js)}", text_color=C.muted)
         self.bg(lambda: (media.ytdlp_version(), media.find_ffmpeg(), media.find_js_runtimes()), done, failed=lambda e: None)
+
+    def get_deno(self):
+        deno = media.DENO
+        if not self.confirm(t("deno_q", deno.version, deno.url, core.human(deno.size), core.human(deno.unpacked), core.deno_folder())):
+            return
+        progress = self.throttled(lambda f: self.job_progress(self.deno_btn, f))
+
+        def done(_):
+            self.term.ok(t("deno_ok"))
+            self._checked = False
+            self.check_env()
+        self.bg(lambda cancel: media.get_deno(progress, cancel), done, busy=self.deno_btn, cancel=threading.Event(),
+                cancelled=self.cancelled, text=t("job_deno"))
 
     def start(self):
         url = self.url.get().strip()

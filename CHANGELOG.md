@@ -17,6 +17,7 @@ The same texts as in the app (🔔 next to the title).
 - Connections: which programs talk to the outside, which ports are open
 - Folder sizes, level by level
 - RAM cleaner for the standby memory
+- Task manager: what is running, its CPU, RAM and GPU, who uses camera, microphone and internet, and a way to end it
 
 ### Better
 
@@ -28,9 +29,11 @@ The same texts as in the app (🔔 next to the title).
 - Terminal with several tabs: + opens one, × closes it
 - Terminal is a real console now: programs with a live display, questions, Tab and the arrow keys work as in CMD and PowerShell
 - Terminal: STOP button and Ctrl+C, right-click pastes
+- Terminal: several pasted lines are shown before they run, and STOP and CLEAR leave open windows such as Notepad alone
 - Updates show their progress, can be cancelled and say why they failed
-- Asks before closing while something is still running
+- Asks before closing while something is still running, in the terminal too
 - Download: asks before loading a whole playlist and says if YouTube needs a JavaScript runtime
+- Download: gets Deno, which YouTube needs, with one click
 - Convert shows its progress and keeps failed files in the list
 - Texts are easier to read, above all in light mode
 
@@ -47,6 +50,8 @@ The same texts as in the app (🔔 next to the title).
 - Proxy checker no longer reports dead proxies as alive
 - Checksum accepts pasted lines such as "hash  file.exe"
 - Duplicates looks again before deleting and leaves changed files alone
+- Duplicates skips files that are only in the cloud instead of downloading them
+- Download: a single video is no longer taken for a playlist
 
 ## [1.4](https://github.com/l53s/windows-multitool/releases/tag/v1.4) — 2026-12-23
 

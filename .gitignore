@@ -5,9 +5,9 @@ dist/
 *.spec
 ffmpeg.exe
 ffprobe.exe
+*.dll
 *.new
 *.old
-migration/assets/
 tools/ui_check_report.txt
 tools/ui_check_images/
 tools/ui_check_part.json

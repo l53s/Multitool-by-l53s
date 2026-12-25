@@ -7,7 +7,8 @@ _TYPES = ((socket.gaierror, "err_host"), (TimeoutError, "err_timeout"), (Permiss
           (FileNotFoundError, "nofile"), (ConnectionRefusedError, "err_refused"),
           (ConnectionError, "err_connection"))
 # codes that core raises itself
-_CODES = {"no-data": "bk_none", "bad": "bk_bad", "empty": "invalid", "invalid": "invalid"}
+_CODES = {"no-data": "bk_none", "bad": "bk_bad", "empty": "invalid", "invalid": "invalid",
+          "checksum-mismatch": "err_checksum", "download-failed": "err_download", "no-permission": "err_access"}
 
 
 def error_key(error):

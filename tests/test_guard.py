@@ -541,13 +541,47 @@ class TaskManager(unittest.TestCase):
         rows = self.programs(critical={10: False, 12: True, 13: False}.get, own=(10,)).update(self.sample(1, *one))
         self.assertEqual([r.locked for r in rows], ["tasks_own", "tasks_protected", "tasks_protected", "tasks_unknown"])
         for row in rows:
-            self.assertEqual(guard.end_program(row, end=lambda pid, born: self.fail("ended")), (0, 1))
+            self.assertEqual(guard.end_program(row, end=lambda pid, born, code: self.fail("ended")), (0, 1))
 
     def test_ending(self):
         row = self.programs().update(self.sample(1, (11, 10, "chrome.exe", 6, 0, 9), (10, 1, "chrome.exe", 5, 0, 1)))[0]
         asked = []
-        self.assertEqual(guard.end_program(row, end=lambda pid, born: asked.append((pid, born)) or {10: "denied", 11: "gone"}[pid]), (1, 1))
+        self.assertEqual(guard.end_program(row, end=lambda pid, born, code: asked.append((pid, born)) or {10: "denied", 11: "gone"}[pid]), (1, 1))
         self.assertEqual(asked, [(10, 5), (11, 6)])            # the one that started the other goes first
+
+    def test_the_desktop_comes_back(self):
+        """Windows starts Explorer again only if it hasn't ended with 1."""
+        self.paths = {}
+        rows = {r.file: r for r in self.programs().update(self.sample(1, (10, 1, "chrome.exe", 5, 0, 1), (20, 1, "explorer.exe", 5, 0, 1)))}
+        codes = []
+        with mock.patch.object(guard, "desktop_back", lambda: codes.append("back")):
+            for row in (rows["chrome.exe"], rows["explorer.exe"]):
+                guard.end_program(row, end=lambda pid, born, code: codes.append(code) or "ended")
+        self.assertEqual(codes, [1, 0xFFFFFFFF, "back"])
+        for there, started in ((True, 0), (False, 1)):
+            with mock.patch.object(guard.winapi, "has_taskbar", lambda: there), mock.patch.object(guard.subprocess, "Popen") as start:
+                guard.desktop_back(patience=0)
+                self.assertEqual(start.call_count, started)
+
+    def test_a_false_svchost_can_be_ended(self):
+        with mock.patch.object(guard, "windows_dir", lambda: r"C:\Windows"):
+            for path, wanted in ((r"C:\Windows\System32\svchost.exe", True), ("", True), (r"C:\Users\x\svchost.exe", False), (r"C:\WindowsX\svchost.exe", False)):
+                self.assertEqual(guard.protected("svchost.exe", path), wanted, path)
+            self.assertFalse(guard.protected("notepad.exe", r"C:\Windows\notepad.exe"))
+
+    def test_start_time(self):
+        """Some parts of Windows have none, and Windows can't show a time before 1970."""
+        now = 134000000000000000
+        rows = self.programs().update(self.sample(1, (10, 1, "a.exe", now, 0, 1), (12, 1, "b.exe", 5, 0, 1), (13, 1, "c.exe", 0, 0, 1)))
+        self.assertEqual([r.since for r in rows], [guard.filetime(now), None, None])
+
+    def test_nothing_is_made_up(self):
+        """GPU: the first look has nothing to compare with yet."""
+        one = (10, 1, "chrome.exe", 5, 0, 1)
+        self.assertIsNone(self.programs().update(self.sample(1, one, gpu=guard.SOON))[0].gpu)
+        counter = guard.GpuCounter.__new__(guard.GpuCounter)
+        counter._since = guard.time.monotonic()
+        self.assertEqual(counter.read(), guard.SOON)
 
     def test_rows_stay_and_keep_their_place(self):
         p, a, b = self.programs(), (10, 1, "chrome.exe", 5, 0, 1), (12, 1, "zoom.exe", 5, 0, 2)

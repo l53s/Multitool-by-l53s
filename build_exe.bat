@@ -54,8 +54,12 @@ set "FFCACHE=%LOCALAPPDATA%\l53s\ffmpeg"
 rem  written next to the cached ffmpeg when no checksum was available to verify it
 set "FFMARK=%FFCACHE%\UNVERIFIED.txt"
 set "S_FFM=will be downloaded once, then cached - later builds skip it"
-if exist "%FFCACHE%\ffmpeg.exe" if exist "%FFCACHE%\ffprobe.exe" set "S_FFM=cached - no download needed"
-if exist "ffmpeg.exe" if exist "ffprobe.exe" set "S_FFM=already in this folder"
+rem  ffmpeg.exe and ffprobe.exe need the DLLs they came with: always handle them together.
+set "FFDLLS=avcodec avdevice avfilter avformat avutil swresample swscale"
+call :ffcheck "%FFCACHE%"
+if defined FFOK set "S_FFM=cached - no download needed"
+call :ffcheck "."
+if defined FFOK set "S_FFM=already in this folder"
 if exist "%FFMARK%" set "S_FFM=%S_FFM% - UNVERIFIED (no checksum was available)"
 if defined DOUPD set "S_FFM=will be re-downloaded (falls back to cache if offline)"
 
@@ -116,15 +120,17 @@ rem  FFSTATE is repeated in the final text, so an unverified or missing ffmpeg i
 :ffmpeg
 set "FFSTATE=NOT included - MP3 and high-quality MP4 need it"
 if defined DOUPD goto ffdownload
-if exist "ffmpeg.exe" if exist "ffprobe.exe" goto fflocal
-if exist "%FFCACHE%\ffmpeg.exe" if exist "%FFCACHE%\ffprobe.exe" goto ffcached
+call :ffcheck "."
+if defined FFOK goto fflocal
+call :ffcheck "%FFCACHE%"
+if defined FFOK goto ffcached
 goto ffdownload
 
 :ffcached
 echo.
 echo  [*] Using ffmpeg from the cache.
-copy /y "%FFCACHE%\ffmpeg.exe"  "ffmpeg.exe"  >nul
-copy /y "%FFCACHE%\ffprobe.exe" "ffprobe.exe" >nul
+call :ffcopy "%FFCACHE%" "."
+if not defined FFOK goto ffnone
 :fflocal
 set "FFSTATE=included (existing copy)"
 if exist "%FFMARK%" set "FFSTATE=included (existing copy) - UNVERIFIED, no checksum was available"
@@ -135,7 +141,7 @@ rem  is only replaced once the new one is downloaded, checked and unpacked.
 :ffdownload
 echo.
 echo  [*] Downloading ffmpeg - it is cached for later builds ...
-set "FFNAME=ffmpeg-master-latest-win64-gpl.zip"
+set "FFNAME=ffmpeg-master-latest-win64-gpl-shared.zip"
 set "FFZIP=%TEMP%\l53s_ffmpeg.zip"
 set "FFDIR=%TEMP%\l53s_ffmpeg"
 set "FFSUMS=%TEMP%\l53s_ffmpeg.sha256"
@@ -171,26 +177,25 @@ rmdir /s /q "%FFDIR%" 2>nul
 mkdir "%FFDIR%"
 tar -xf "%FFZIP%" -C "%FFDIR%"
 set "FFNEW="
-set "FPNEW="
-for /r "%FFDIR%" %%F in (ffmpeg.exe)  do if exist "%%F" set "FFNEW=%%F"
-for /r "%FFDIR%" %%F in (ffprobe.exe) do if exist "%%F" set "FPNEW=%%F"
+for /r "%FFDIR%" %%F in (ffmpeg.exe) do if exist "%%F" set "FFNEW=%%~dpF."
 if not defined FFNEW goto ffnoextract
-if not defined FPNEW goto ffnoextract
-rem  The two belong together: put both next to the old ones first and swap them only when
-rem  both copies worked. If the second swap fails, the old ffmpeg.exe is put back.
-copy /y "%FFNEW%" "ffmpeg.exe.new"  >nul
-if errorlevel 1 goto ffnoextract
-copy /y "%FPNEW%" "ffprobe.exe.new" >nul
-if errorlevel 1 goto ffnoextract
-if exist "ffmpeg.exe" move /y "ffmpeg.exe" "ffmpeg.exe.old" >nul
-if exist "ffmpeg.exe" goto ffnoextract
-move /y "ffmpeg.exe.new" "ffmpeg.exe" >nul
-if not exist "ffmpeg.exe" goto ffswapback
-move /y "ffprobe.exe.new" "ffprobe.exe" >nul
-if exist "ffprobe.exe.new" goto ffswapback
+rem  All files belong together: put the new ones aside first and swap them only when every
+rem  copy worked. If the swap fails, the old ones are put back.
+rmdir /s /q "ffmpeg.new" 2>nul
+rmdir /s /q "ffmpeg.old" 2>nul
+mkdir "ffmpeg.new"
+mkdir "ffmpeg.old"
+call :ffcopy "%FFNEW%" "ffmpeg.new"
+if not defined FFOK goto ffnoextract
+call :ffmove "." "ffmpeg.old"
+if exist "ffmpeg.exe" goto ffswapback
+if exist "ffprobe.exe" goto ffswapback
+call :ffmove "ffmpeg.new" "."
+call :ffcheck "."
+if not defined FFOK goto ffswapback
+if exist "ffmpeg.new\*.dll" goto ffswapback
 if not exist "%FFCACHE%" mkdir "%FFCACHE%" >nul 2>nul
-copy /y "ffmpeg.exe"  "%FFCACHE%\ffmpeg.exe"  >nul 2>nul
-copy /y "ffprobe.exe" "%FFCACHE%\ffprobe.exe" >nul 2>nul
+call :ffcopy "." "%FFCACHE%"
 set "FFSTATE=included, checksum verified"
 if defined FFVERIFIED del "%FFMARK%" 2>nul
 if not defined FFVERIFIED set "FFSTATE=included - UNVERIFIED, no checksum was available"
@@ -212,31 +217,78 @@ echo  [!] Could not unpack ffmpeg or put it in place.
 goto fffallback
 :ffswapback
 echo  [!] Could not replace the old ffmpeg - is it in use?
-del "ffmpeg.exe" 2>nul
-if exist "ffmpeg.exe.old" move /y "ffmpeg.exe.old" "ffmpeg.exe" >nul
+if exist "ffmpeg.old\ffmpeg.exe" call :ffclear "."
+call :ffmove "ffmpeg.old" "."
 
 :fffallback
 call :ffcleanup
-if exist "ffmpeg.exe" if exist "ffprobe.exe" goto ffkeep
-if exist "%FFCACHE%\ffmpeg.exe" if exist "%FFCACHE%\ffprobe.exe" goto ffkeep
+set "FFFROM="
+call :ffcheck "%FFCACHE%"
+if defined FFOK set "FFFROM=ffcached"
+call :ffcheck "."
+if defined FFOK set "FFFROM=fflocal"
+if not defined FFFROM goto ffnone
+echo  [!] ffmpeg update failed - the existing version is used.
+goto %FFFROM%
+:ffnone
+set "FFSTATE=NOT included - MP3 and high-quality MP4 need it"
 echo      Building WITHOUT ffmpeg. The Media module will then explain how to add it
 echo      later; the rest works.
 goto build
-:ffkeep
-echo  [!] ffmpeg update failed - the existing version is used.
-if exist "ffmpeg.exe" if exist "ffprobe.exe" goto fflocal
-goto ffcached
 
 :ffcleanup
 del "%FFZIP%" 2>nul
 del "%FFSUMS%" 2>nul
-del "ffmpeg.exe.new" "ffprobe.exe.new" "ffmpeg.exe.old" 2>nul
+rmdir /s /q "ffmpeg.new" 2>nul
+rmdir /s /q "ffmpeg.old" 2>nul
 rmdir /s /q "%FFDIR%" 2>nul
+exit /b 0
+
+rem  Sets FFOK if the ffmpeg in a folder is complete. An older one is a single big file (more
+rem  than 20 MB) and works without DLLs, the present one is small and needs all of them.
+:ffcheck
+set "FFOK="
+if not exist "%~1\ffmpeg.exe" exit /b 0
+if not exist "%~1\ffprobe.exe" exit /b 0
+set "FFOK=1"
+set "FFSIZE=0"
+for %%F in ("%~1\ffmpeg.exe") do set "FFSIZE=%%~zF"
+if %FFSIZE% GTR 20000000 exit /b 0
+for %%P in (%FFDLLS%) do if not exist "%~1\%%P-*.dll" set "FFOK="
+exit /b 0
+
+rem  Removes ffmpeg from a folder, with the DLLs of any version.
+:ffclear
+del "%~1\ffmpeg.exe" "%~1\ffprobe.exe" 2>nul
+for %%P in (%FFDLLS%) do del "%~1\%%P-*.dll" 2>nul
+exit /b 0
+
+rem  Copies ffmpeg from one folder to another instead of what is there. FFOK: it is complete.
+:ffcopy
+call :ffclear "%~2"
+set "FFBAD="
+call :ffone "%~1\ffmpeg.exe" "%~2"
+call :ffone "%~1\ffprobe.exe" "%~2"
+for %%P in (%FFDLLS%) do if exist "%~1\%%P-*.dll" call :ffone "%~1\%%P-*.dll" "%~2"
+call :ffcheck "%~2"
+if defined FFBAD set "FFOK="
+exit /b 0
+:ffone
+copy /y "%~1" "%~2\" >nul 2>nul
+if errorlevel 1 set "FFBAD=1"
+exit /b 0
+
+:ffmove
+if exist "%~1\ffmpeg.exe"  move /y "%~1\ffmpeg.exe"  "%~2\" >nul 2>nul
+if exist "%~1\ffprobe.exe" move /y "%~1\ffprobe.exe" "%~2\" >nul 2>nul
+for %%P in (%FFDLLS%) do if exist "%~1\%%P-*.dll" move /y "%~1\%%P-*.dll" "%~2\" >nul 2>nul
 exit /b 0
 
 :build
 set "FFARG="
-if exist "ffmpeg.exe" if exist "ffprobe.exe" set "FFARG=--add-binary ffmpeg.exe;. --add-binary ffprobe.exe;."
+call :ffcheck "."
+if defined FFOK set "FFARG=--add-binary ffmpeg.exe;. --add-binary ffprobe.exe;."
+if defined FFOK if exist "avcodec-*.dll" set "FFARG=%FFARG% --add-binary av*-*.dll;. --add-binary sw*-*.dll;."
 echo.
 echo  [*] Building ... (PyInstaller reuses its cache, so this is faster than before)
 echo.
