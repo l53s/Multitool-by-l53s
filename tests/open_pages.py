@@ -466,6 +466,18 @@ def tabs():
         expect(page.tab is wanted, f"{key} went to the wrong tab")
     expect(page.shell_sel.get() == t("trm_cmd"), "the switch shows the other tab's shell")
 
+    # the chosen shell stands out like the current page in the sidebar
+    from l53s_ui.brand import C
+    for value, b in page.shell_sel._buttons_dict.items():
+        on = value == page.shell_sel.get()
+        ground = b.cget("fg_color")        # a pair (light, dark) if it comes from the theme
+        expect((b.cget("text_color"), ground if isinstance(ground, str) else ground[0]) == ((C.accent, C.tint) if on else (C.muted, C.panel2)), f"{value}: the colors")
+        expect(b.winfo_width() >= b.winfo_reqwidth() - 1, f"{value} is cut off")
+        if on:
+            expect(page.shell_sel._line.winfo_rootx() == b.winfo_rootx(), "the line stands at the wrong one")
+    row = page.shell_sel.master
+    expect(all(w.winfo_width() >= w.winfo_reqwidth() - 1 for w in row.winfo_children() if w.winfo_manager()), "something is cut off beside it: " + str([(w.winfo_width(), w.winfo_reqwidth()) for w in row.winfo_children()]))
+
     # nothing that runs ends without a question, and several lines are not run by accident
     first.session.proc.busy = [(9, "robocopy.exe")]
     expect("robocopy.exe" in app.leaving_ends().get("terminal", ""), f"closing the app: {app.leaving_ends()}")

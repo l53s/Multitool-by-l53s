@@ -397,7 +397,7 @@ class BiggestPage(Page):
         self.folder = self.folder_row(p, core.HOME)
         r, (self.btn,) = self.action_row((t("scan"), self.scan), parent=p)
         label(r, f"--{t('howmany').lower()}", muted=True).pack(side="left", padx=(tokens.SPACE_XL, tokens.SPACE_S))
-        self.count = ctk.CTkSegmentedButton(r, values=["10", "20", "50", "100"], height=tokens.H_CONTROL, font=font())
+        self.count = widgets.Choice(r, values=["10", "20", "50", "100"], height=tokens.H_CONTROL, font=font())
         self.count.set("20")
         self.count.pack(side="left")
         self.term = self.terminal()
@@ -618,8 +618,8 @@ class CleanupPage(Page):
         r = self.row(p, (tokens.SPACE_S, tokens.SPACE_S))
         label(r, t("age_label"), muted=True).pack(side="left", padx=(0, tokens.SPACE_M))
         self.ages = {t("age_" + a): a for a in core.TEMP_AGES}
-        self.age = ctk.CTkSegmentedButton(r, values=list(self.ages), height=tokens.H_CONTROL, font=font(),
-                                          command=self._age_changed)
+        self.age = widgets.Choice(r, values=list(self.ages), height=tokens.H_CONTROL, font=font(),
+                                  command=self._age_changed)
         self.age.set(t("age_" + self.settings["temp_age"]))
         self.age.pack(side="left")
         _, (self.tscan_btn, self.clean_btn) = self.action_row(
@@ -1016,7 +1016,7 @@ class DownloadPage(Page):
 
         r = self.row(p, (6, 6))
         self.field(r, "FMT", 50)
-        self.fmt = ctk.CTkSegmentedButton(r, values=["MP3", "MP4"], height=tokens.H_CONTROL, command=self.switch_fmt)
+        self.fmt = widgets.Choice(r, values=["MP3", "MP4"], height=tokens.H_CONTROL, command=self.switch_fmt)
         self.fmt.set("MP3")
         self.fmt.pack(side="left")
         self.quality = ctk.CTkOptionMenu(r, values=self.VIDEO_Q, height=tokens.H_CONTROL, width=120)
@@ -1483,20 +1483,20 @@ class TerminalPage(Page):
         self._hix = len(self._hist)
         top = self.panel()
         r = self.row(top, (tokens.SPACE_M, 10))
-        self.shell_sel = ctk.CTkSegmentedButton(r, values=[t("trm_ps"), t("trm_cmd")],
-                                                command=lambda *_: self._ask_restart())
+        self.shell_sel = widgets.Choice(r, values=[t("trm_ps"), t("trm_cmd")],
+                                        command=lambda *_: self._ask_restart())
         self.shell_sel.set(t("trm_ps" if self.settings["term_default_shell"] == "powershell" else "trm_cmd"))
         self.shell_sel.pack(side="left")
-        self.admin_sw = ctk.CTkSwitch(r, text=t("trm_admin"), command=self._toggle_admin,
+        button(r, t("trm_restart"), self._ask_restart, kind="ghost").pack(side="right")
+        stop = button(r, t("trm_stop"), self._stop, kind="danger")
+        stop.pack(side="right", padx=(0, tokens.SPACE_S))
+        tooltip(stop, "tip_stop")
+        self.admin_sw = ctk.CTkSwitch(r, text=t("trm_admin"), command=self._toggle_admin, width=0,
                                       font=font(), progress_color=C.accent)
-        self.admin_sw.pack(side="left", padx=tokens.SPACE_L)
+        self.admin_sw.pack(side="left", padx=(tokens.SPACE_M, 0))
         if core.is_admin():
             self.admin_sw.select()
             self.admin_sw.configure(state="disabled")
-        button(r, t("trm_restart"), self._ask_restart, kind="ghost").pack(side="right")
-        stop = button(r, t("trm_stop"), self._stop, kind="danger")
-        stop.pack(side="right", padx=tokens.SPACE_S)
-        tooltip(stop, "tip_stop")
         # shortcuts bar: saved multi-command macros, one click runs them all in order
         self._shortcuts = [dict(name=sc["name"], commands=list(sc["commands"]))
                            for sc in self.settings["shortcuts"]]

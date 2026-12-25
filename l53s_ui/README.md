@@ -59,6 +59,7 @@ MyTool().mainloop()
 | `ScrollFrame` | scroll area for a few widgets; the scrollbar only appears when needed. One jump per step, then everything is painted |
 | `CanvasList` | long lists on one surface: `row_height()`, `draw_row()`, `row_selectable()`, `row_key()`; only the visible rows exist |
 | `Console(parent, on_input, on_resize)` | window of a console: passes on every key and draws what `core.Screen.take()` returns |
+| `Choice(parent, values)` | one of a few options, the chosen one looks like the current page in the sidebar |
 | `TabBar(parent, select, close, add)` | tabs like in a browser; the owner keeps the list and calls `show(items, current)` |
 | `CardCanvas`, `TextView` | cards with facts and bars, and long texts with headings to open and close |
 | `paint_now(widget)` | paints everything in the widget before it returns |

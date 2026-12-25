@@ -246,7 +246,7 @@ register({
                    "un terminal complet dans l'app — exécute des commandes PowerShell ou CMD et vois la sortie en direct"),
     "trm_cmd_ph": ("type a command and press Enter …", "Befehl eingeben und Enter drücken …",
                    "escribe un comando y pulsa Enter …", "tape une commande et appuie sur Entrée …"),
-    "trm_admin":  ("Administrator", "Administrator", "Administrador", "Administrateur"),
+    "trm_admin":  ("Admin", "Admin", "Admin", "Admin"),
     "trm_admin_q": ("For an admin terminal the Multitool restarts with administrator rights (UAC prompt). Restart now?",
                     "Für ein Admin-Terminal startet das Multitool mit Administratorrechten neu (UAC-Abfrage). Jetzt neu starten?",
                     "Para una terminal de administrador, Multitool se reinicia con permisos de administrador (aviso UAC). ¿Reiniciar ahora?",

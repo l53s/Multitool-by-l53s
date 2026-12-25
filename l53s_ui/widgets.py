@@ -213,6 +213,33 @@ def icon_button(parent, symbol, command, tip, **kw):
     return b
 
 
+class Choice(ctk.CTkSegmentedButton):
+    """One of a few options. The chosen one looks like the current page in the sidebar: accent
+    text on a tinted ground, with a line at its left."""
+
+    def __init__(self, parent, values, **kw):
+        kw.setdefault("font", font())
+        super().__init__(parent, values=values, text_color=C.muted, **kw)
+        self._line = tk.Frame(self, bg=C.accent, width=3)
+
+    def _create_button(self, index, value):
+        b = super()._create_button(index, value)
+        b.configure(width=self._font.measure(value) + 18)      # room for the line
+        return b
+
+    def _unselect_button_by_value(self, value):
+        super()._unselect_button_by_value(value)
+        if value in self._buttons_dict:
+            self._buttons_dict[value].configure(text_color=C.muted)
+
+    def _select_button_by_value(self, value):
+        super()._select_button_by_value(value)
+        b = self._buttons_dict[value]
+        b.configure(text_color=C.accent)
+        self._line.place(in_=b, x=0, y=0, relheight=1)
+        self._line.lift()
+
+
 class TabBar(ctk.CTkFrame):
     """Tabs like in a browser: a click selects one, × or the middle button closes it, + opens
     another one. They go on in a second line if there is no room. The owner keeps the list:

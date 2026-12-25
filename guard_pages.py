@@ -16,7 +16,7 @@ from l53s_ui.brand import C, level_color
 from l53s_ui.canvaslist import CanvasList
 from l53s_ui.errors import error_detail
 from l53s_ui.jobs import Repeat
-from l53s_ui.widgets import ask, auto_wrap, copy_text, popup, show_menu, toast
+from l53s_ui.widgets import Choice, ask, auto_wrap, copy_text, popup, show_menu, toast
 from l53s_ui.winapi import close_windows, explore, system_path
 
 
@@ -278,8 +278,8 @@ class TaskManagerPage(GuardPage):
             self.meters[key].grid(row=0, column=i, sticky="ew", padx=(tokens.SPACE_L if i else 0, 0))
         r = self.row(p, (tokens.SPACE_XS, tokens.SPACE_M))
         self.views = {t("tasks_v_" + name): name for name in guard.TASK_FILTERS}
-        self.view_sel = ctk.CTkSegmentedButton(r, values=list(self.views), height=tokens.H_CONTROL, font=font(),
-                                               command=lambda name: self._keep("tasks_view", self.views[name]))
+        self.view_sel = Choice(r, values=list(self.views), height=tokens.H_CONTROL, font=font(),
+                               command=lambda name: self._keep("tasks_view", self.views[name]))
         self.view_sel.set(t("tasks_v_" + self.settings["tasks_view"]))
         self.view_sel.pack(side="left")
         self.pause = ctk.CTkSwitch(r, text=t("tasks_pause"), font=font(), progress_color=C.accent)
@@ -652,8 +652,8 @@ class ConnectionsPage(GuardPage):
     def build(self):
         p = self.panel()
         r = self.row(p, (tokens.SPACE_L, tokens.SPACE_S))
-        self.mode = ctk.CTkSegmentedButton(r, values=[t("cn_out"), t("cn_ports")], height=tokens.H_CONTROL,
-                                           font=font(), command=lambda _: self.load())
+        self.mode = Choice(r, values=[t("cn_out"), t("cn_ports")], height=tokens.H_CONTROL,
+                           font=font(), command=lambda _: self.load())
         self.mode.set(t("cn_out"))
         self.mode.pack(side="left")
         self.auto = ctk.CTkSwitch(r, text=t("cn_auto"), font=font(), progress_color=C.accent)
