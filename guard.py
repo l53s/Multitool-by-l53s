@@ -4,6 +4,7 @@ driver check, Wi-Fi, sandbox, camera/microphone and the VPN kill switch.
 Windows is asked through its own functions, never by reading translated program output.
 Every decision (what is suspicious, what is outdated, …) is a plain function on plain
 data, so it can be tested anywhere."""
+import collections
 import ctypes
 import functools
 import hashlib
@@ -25,6 +26,7 @@ from xml.sax.saxutils import escape
 
 from core import fetch, launch_target_exists
 from l53s_ui.jobs import check_cancel
+from l53s_ui import winapi
 from l53s_ui.winapi import dll, processes, run_hidden, system_path, windows_dir
 
 u32, u16, u64, ptr = ctypes.c_uint32, ctypes.c_uint16, ctypes.c_uint64, ctypes.c_void_p
@@ -332,6 +334,32 @@ def file_version(path):
         if at:
             return ctypes.wstring_at(at, length).split("\0")[0].strip(), number
     return "", number
+
+
+@functools.lru_cache(maxsize=1024)
+def program_info(path):
+    """(description, company) from the version resource, "" for what is missing."""
+    ver = _dll("version")
+    size = _func(ver, "GetFileVersionInfoSizeW", u32, ctypes.c_wchar_p, ptr)(str(path), None) if path else 0
+    if not size:
+        return "", ""
+    buf = ctypes.create_string_buffer(size)
+    _func(ver, "GetFileVersionInfoW", ctypes.c_int, ctypes.c_wchar_p, u32, u32, ptr)(str(path), 0, size, buf)
+    query = _func(ver, "VerQueryValueW", ctypes.c_int, ptr, ctypes.c_wchar_p, ptr, ptr)
+    p, n = ptr(), ctypes.c_uint()
+
+    def value(sub):
+        return (p.value, n.value) if query(buf, sub, ctypes.byref(p), ctypes.byref(n)) and p.value and n.value else (None, 0)
+    at, length = value(r"\VarFileInfo\Translation")
+    codes = [struct.unpack_from("<HH", ctypes.string_at(at, length), i) for i in range(0, length - 3, 4)] if at else []
+
+    def text(name):
+        for lang, page in [*codes, (0x409, 1200), (0x409, 1252)]:
+            at, length = value(rf"\StringFileInfo\{lang:04x}{page:04x}\{name}")
+            if at and (found := ctypes.wstring_at(at, length).split("\0")[0].strip()):
+                return found
+        return ""
+    return text("FileDescription"), text("CompanyName")
 
 
 def driver_path(image, name, windir=None):
@@ -841,6 +869,236 @@ def newly_active(before, uses):
     now = {(u["device"], u["key"], u["app"]) for u in uses if u["until"] is None}
     return now, now - before
 
+
+# ── task manager ──
+Process = collections.namedtuple("Process", "pid parent name born cpu ram")    # born, cpu: in 100 ns
+Sample = collections.namedtuple("Sample", "at processes gpu windows connections uses")
+# never offered for ending, besides what Windows itself calls critical
+PROTECTED = {"system", "system idle", "registry", "memory compression", "secure system", "smss.exe", "csrss.exe", "wininit.exe",
+             "winlogon.exe", "services.exe", "lsass.exe", "lsaiso.exe", "svchost.exe", "dwm.exe", "fontdrvhost.exe", "msmpeng.exe"}
+HISTORY = 30                               # values of the little curve: one minute
+
+
+def parse_process_list(raw, base):
+    """The answer of NtQuerySystemInformation(5) of a 64-bit Windows as [Process]. base: the
+    address where raw was; the names are given as addresses."""
+    found, at = [], 0
+    while at + 0x60 <= len(raw):
+        step, _, ram = struct.unpack_from("<IIq", raw, at)
+        born, user, kernel, length, _, name = struct.unpack_from("<qqqHH4xQ", raw, at + 0x20)
+        pid, parent = struct.unpack_from("<QQ", raw, at + 0x50)
+        name = raw[name - base:name - base + length].decode("utf-16-le", "replace") if name else ""
+        found.append(Process(pid, parent, name or {0: "System Idle", 4: "System"}.get(pid, "?"), born, user + kernel, ram))
+        if not step:
+            break
+        at += step
+    return found
+
+
+def process_list():
+    """Everything that runs, with CPU time and memory, in one call; also without administrator rights."""
+    ask, size = _func(_dll("ntdll"), "NtQuerySystemInformation", u32, u32, ptr, u32, ptr), 1 << 19
+    for _ in range(8):
+        buf, need = ctypes.create_string_buffer(size), u32()
+        code = ask(5, buf, size, ctypes.byref(need))
+        if code == 0:
+            return parse_process_list(buf.raw[:need.value or size], ctypes.addressof(buf))
+        if code != 0xC0000004:             # STATUS_INFO_LENGTH_MISMATCH
+            raise OSError(code, "NtQuerySystemInformation")
+        size = max(need.value, size) + (1 << 16)
+    return []
+
+
+_ENGINE = re.compile(r"pid_(\d+)_(luid_\w+?_phys_\d+_eng_\d+)")
+
+
+def gpu_engine(instance):
+    """(pid, engine) of a counter such as pid_4711_luid_0x0_0xC1E5_phys_0_eng_0_engtype_3D, or None."""
+    m = _ENGINE.match(instance)
+    return (int(m[1]), m[2]) if m else None
+
+
+def busiest(shares):
+    """What the Task Manager of Windows shows as well: [(engine, percent)] → the sum of the engine
+    that has most to do. None without any."""
+    engines = collections.Counter()
+    for engine, percent in shares:
+        engines[engine] += percent
+    return min(100.0, max(engines.values())) if engines else None
+
+
+class GpuCounter:
+    """Reads how busy the graphics card is, for each process. One thread at a time."""
+    PATH = r"\GPU Engine(*)\Utilization Percentage"
+
+    class _ITEM(ctypes.Structure):
+        _fields_ = [("name", ctypes.c_wchar_p), ("status", ctypes.c_uint32), ("value", ctypes.c_double)]
+
+    def __init__(self):
+        pdh, self.query, self.counter = _dll("pdh"), ptr(), ptr()
+        self._collect = _func(pdh, "PdhCollectQueryData", u32, ptr)
+        self._array = _func(pdh, "PdhGetFormattedCounterArrayW", u32, ptr, u32, ptr, ptr, ptr)
+        if _func(pdh, "PdhOpenQueryW", u32, ptr, ctypes.c_size_t, ptr)(None, 0, ctypes.byref(self.query)):
+            raise GuardError("tasks_no_gpu")
+        # the English name works on every Windows, the plain one only in its language
+        if _func(pdh, "PdhAddEnglishCounterW", u32, ptr, ctypes.c_wchar_p, ctypes.c_size_t, ptr)(
+                self.query, self.PATH, 0, ctypes.byref(self.counter)):
+            self.close()
+            raise GuardError("tasks_no_gpu")
+        self._collect(self.query)          # the first of the two readings a percentage needs
+
+    def read(self):
+        """{pid: [(engine, percent)]}"""
+        self._collect(self.query)
+        size, count, found = u32(), u32(), {}
+        self._array(self.counter, 0x200, ctypes.byref(size), ctypes.byref(count), None)     # PDH_FMT_DOUBLE
+        if size.value:
+            buf = ctypes.create_string_buffer(size.value)
+            if self._array(self.counter, 0x200, ctypes.byref(size), ctypes.byref(count), buf) == 0:
+                for item in ctypes.cast(buf, ctypes.POINTER(self._ITEM))[:count.value]:
+                    if item.status in (0, 1) and (which := gpu_engine(item.name)):
+                        found.setdefault(which[0], []).append((which[1], item.value))
+        return found
+
+    def close(self):
+        _func(_dll("pdh"), "PdhCloseQuery", u32, ptr)(self.query)
+
+
+class TaskReader:
+    """Takes a Sample. read() belongs in the background."""
+    _lock, _gpu = threading.Lock(), None   # one counter, however often the page is built
+
+    def _read_gpu(self):
+        with self._lock:
+            if self._gpu is None:
+                try:
+                    TaskReader._gpu = GpuCounter()
+                except (GuardError, OSError, AttributeError):
+                    TaskReader._gpu = False                    # no such counters on this PC
+            return self._gpu.read() if self._gpu else None
+
+    def read(self):
+
+        def attempt(work, otherwise):
+            try:
+                return work()
+            except (OSError, AttributeError):
+                return otherwise           # one source less is no reason to show nothing
+        return Sample(time.monotonic(), process_list(), attempt(self._read_gpu, None),
+                      attempt(winapi.windows_of_programs, {}), attempt(connections, []), attempt(device_use, []))
+
+
+def use_path(key):
+    """The program an entry of device_use() belongs to, as a path in small letters; "" for a store app."""
+    return key.replace("#", "\\").lower() if "#" in key else ""
+
+
+class Program:
+    """One row of the task manager: everything with the same path. The object stays the same as
+    long as the program runs, so the list can keep its selection."""
+
+    def __init__(self, key, path, file):
+        self.key, self.path, self.file, self.name, self.company = key, path, file, file, ""
+        self.cpu = self.gpu = self.since = None                # None: not known (yet)
+        self.ram, self.processes, self.windows = 0, [], []
+        self.camera = self.microphone = False
+        self.remote, self.history = [], collections.deque(maxlen=HISTORY)
+        self.locked = None                 # why it can't be ended: a text key
+        self.note = None                   # what became of ending it: a text key
+
+    @property
+    def net(self):
+        """"net", "lan" (only devices in the own network) or None"""
+        return None if not self.remote else "lan" if all(private for _, _, private in self.remote) else "net"
+
+
+class Programs:
+    """Turns samples into rows. path_of, info_of, store_of, critical ask Windows, each only once
+    for a process."""
+
+    def __init__(self, cores, own=(), path_of=winapi.program_path, info_of=program_info, store_of=winapi.store_name,
+                 critical=winapi.is_critical):
+        self.cores, self.own = max(1, cores), set(own)
+        self._ask = path_of, info_of, store_of, critical
+        self._known, self._before, self._at, self.rows = {}, {}, None, {}
+
+    def update(self, sample):
+        """The rows of now, as a list without an order."""
+        path_of, info_of, store_of, critical = self._ask
+        seconds = sample.at - self._at if self._at is not None else 0
+        # after standby or a pause the average of that time would be shown as if it were now
+        fresh = 0 < seconds < 10
+        groups, known, before = {}, {}, {}
+        for p in sample.processes:
+            if p.pid == 0:
+                continue                   # what is left over, not a program
+            ident = p.pid, p.born          # Windows gives numbers out again
+            if ident not in self._known:
+                self._known[ident] = path_of(p.pid), store_of(p.pid), critical(p.pid)
+            known[ident], before[ident] = self._known[ident], p.cpu
+            path = known[ident][0]
+            groups.setdefault(path.lower() or p.name.lower(), []).append(p)
+        talks = {}
+        for c in sample.connections:
+            if c["proto"] == "tcp" and c["state"] not in ("LISTEN", "CLOSED", "TIME_WAIT") and c["remote"]:
+                a = _ip(c["remote"])
+                if not (a.is_loopback or a.is_unspecified):
+                    talks.setdefault(c["pid"], set()).add((str(a), c["rport"], a.is_private))
+        active = [u for u in sample.uses if u["until"] is None]
+        rows = {}
+        for key, members in groups.items():
+            facts = [known[p.pid, p.born] for p in members]
+            row = self.rows.get(key)
+            if row is None:
+                row = Program(key, facts[0][0], members[0].name)
+                name, row.company = info_of(row.path)
+                row.name = name or members[0].name
+            row.processes = sorted(members, key=lambda p: -p.ram)
+            row.ram, row.since = sum(p.ram for p in members), filetime(min(p.born for p in members))
+            spent = [p.cpu - self._before[p.pid, p.born] for p in members if (p.pid, p.born) in self._before]
+            row.cpu = min(100.0, max(0, sum(spent)) / 1e5 / seconds / self.cores) if fresh and spent else None
+            if row.cpu is not None:
+                row.history.append(row.cpu)
+            row.gpu = None if sample.gpu is None else busiest(x for p in members for x in sample.gpu.get(p.pid, ())) or 0.0
+            row.windows = [w for p in members for w in sample.windows.get(p.pid, ())]
+            row.remote = sorted(set().union(*(talks.get(p.pid, ()) for p in members)), key=lambda x: (x[2], x[0], x[1]))
+            stores = {store for _, store, _ in facts if store}
+            used = {u["device"] for u in active if u["key"] in stores or use_path(u["key"]) and use_path(u["key"]) == row.path.lower()}
+            row.camera, row.microphone = "webcam" in used, "microphone" in used
+            row.locked = ("tasks_own" if any(p.pid in self.own for p in members)
+                          else "tasks_protected" if row.file.lower() in PROTECTED or any(c for _, _, c in facts)
+                          else "tasks_unknown" if any(c is None for _, _, c in facts) else None)
+            rows[key] = row
+        self._known, self._before, self._at, self.rows = known, before, sample.at, rows
+        return list(rows.values())
+
+
+TASK_FILTERS = {"apps": lambda r: bool(r.windows), "all": lambda r: True, "devices": lambda r: r.camera or r.microphone,
+                "net": lambda r: bool(r.remote)}
+TASK_SORTS = {"cpu": lambda r: (-(r.cpu or 0), -r.ram), "ram": lambda r: -r.ram, "gpu": lambda r: (-(r.gpu or 0), -r.ram),
+              "name": lambda r: r.name.lower()}
+
+
+def arrange(rows, which, sort, search="", shown=None):
+    """The rows to show, in their order. shown: what is on the screen, if its order has to stay;
+    what is new comes last then."""
+    words = search.lower().split()
+    rows = [r for r in rows if TASK_FILTERS[which](r) and all(w in f"{r.name} {r.file} {r.company}".lower() for w in words)]
+    rows.sort(key=TASK_SORTS[sort])
+    if shown is not None:
+        place = {id(r): i for i, r in enumerate(shown)}
+        rows.sort(key=lambda r: place.get(id(r), len(place)))
+    return rows
+
+
+def end_program(row, end=winapi.end_exactly):
+    """End all processes of a row: (how many are over, how many Windows didn't allow). The
+    children go last, or a program would start them again."""
+    if row.locked:
+        return 0, len(row.processes)
+    own = {p.pid for p in row.processes}
+    results = [end(p.pid, p.born) for p in sorted(row.processes, key=lambda p: p.parent in own)]
+    return len(results) - results.count("denied"), results.count("denied")
 
 # ── VPN kill switch ──
 RULE = "l53s Multitool Kill Switch"

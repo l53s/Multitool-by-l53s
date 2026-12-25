@@ -48,6 +48,10 @@ class OpenEverything(unittest.TestCase):
         self.run_it("tabs")
         self.run_it("tabs", mode="light", scale=120)
 
+    def test_task_manager(self):
+        self.run_it("tasks")
+        self.run_it("tasks", mode="light", scale=120)
+
     def test_readme_example_without_the_multitool(self):
         self.run_it("example")
 

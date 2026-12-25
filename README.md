@@ -15,7 +15,7 @@
 ╚═╝     ╚═╝ ╚═════╝ ╚══════╝   ╚═╝   ╚═╝   ╚═╝    ╚═════╝  ╚═════╝ ╚══════╝
 ```
 
-**23 tools. 1 window. Zero bloat.** — *An easy-to-use toolbox for Windows.*
+**24 tools. 1 window. Zero bloat.** — *An easy-to-use toolbox for Windows.*
 
 ## [⬇ Download for Windows](https://github.com/l53s/windows-multitool/releases/latest)
 
@@ -56,7 +56,7 @@ l53s@multitool:~$ ./multitool --help
 
 ## ▌ Features
 
-The sidebar groups the 23 modules into **System · Files · Media · Network · Security** — each group collapses with a click. **Pin any module to a Favorites bar** at the top, and **search modules** by name to jump straight to one.
+The sidebar groups the 24 modules into **System · Files · Media · Network · Security** — each group collapses with a click. **Pin any module to a Favorites bar** at the top, and **search modules** by name to jump straight to one.
 
 **System**
 

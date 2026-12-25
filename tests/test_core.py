@@ -1149,7 +1149,7 @@ class StringsIntegrity(unittest.TestCase):
     SOURCES = ["main.py", "media.py", "pages.py", "guard.py", "guard_pages.py", "l53s_ui/shell.py", "l53s_ui/widgets.py",
                "l53s_ui/settings_view.py", "l53s_ui/textview.py", "l53s_ui/canvaslist.py", "l53s_ui/errors.py", "l53s_ui/keys.py"]
     # these are put together from a prefix and a value
-    DYNAMIC = re.compile(r"(cat|d|sc|v|c|cl|density|motion|notify|clock|age|cam|tw|tc_r)_")
+    DYNAMIC = re.compile(r"(cat|d|sc|v|c|cl|density|motion|notify|clock|age|cam|tw|tc_r|tasks_[vm])_")
 
     def test_no_text_is_left_over(self):
         source = ""

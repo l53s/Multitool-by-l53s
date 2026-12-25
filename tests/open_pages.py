@@ -184,6 +184,99 @@ def flows():
     expect(installed == [Path("new.exe")] and cancel.is_set(), f"not installed: {installed}")
 
 
+def tasks():
+    """The task manager with programs that are made up."""
+    import core
+    import guard
+    import guard_pages
+    from l53s_ui import t
+    core.check_update = lambda current: {"available": False, "current": current}
+    core.repair_autostart = lambda: False
+    core.ram, core.cpu_load, core.is_admin = lambda: (6 << 30, 16 << 30), lambda who="": 20.0, lambda: False
+    import main
+    if os.name != "nt":
+        main.Multitool.ICON = None
+    paths = {n: rf"C:\Programs\a rather long folder\{n}\program{n:03}.exe" for n in range(1, 401)}
+    ram = {n: n << 20 for n in paths}
+
+    class Reader:
+        def read(self):
+            now = time.monotonic()
+            talks = [{"proto": "tcp", "state": "ESTABLISHED", "remote": f"8.8.{n % 200}.8", "rport": 443, "pid": 400} for n in range(20)]
+            uses = [{"device": d, "key": paths[400].replace("\\", "#"), "until": None} for d in guard.DEVICES]
+            return guard.Sample(now, [guard.Process(n, 0, f"program{n:03}.exe", 5, int(now * 1e6), ram[n]) for n in paths], {400: [("3d", 80.0)]},
+                                {n: [n] for n in paths if n % 2 == 0}, talks, uses)
+    made, ended = guard.Programs, []
+    guard.TaskReader = Reader
+    guard.Programs = lambda cores, own: made(cores, (398,), path_of=paths.get, store_of=lambda pid: "", critical=lambda pid: pid == 396,
+                                             info_of=lambda path: (f"A program with a really long name {Path(path).stem[-13:]}", "Somebody"))
+    guard.end_program = lambda row: (ended.append(row.file), (1, 0))[1]
+    guard_pages.close_windows = lambda windows: ended.append(windows) or 1
+    app = main.Multitool()
+    watch(app)
+    app.tool_settings["prebuild_pages"] = False
+    app.geometry("980x640")
+    app.show(next(i for i, p in enumerate(app.PAGES) if p.key == "tasks"))
+    page = lambda: app.pages[app.current]                       # noqa: E731
+    expect(until(app, lambda: len(page().list.items) > 1), "no programs")
+    page, view = page(), page().list
+    page._settled = lambda: page.open is not None               # wherever the pointer is
+    expect(len(view.items) == 201 and view.items[1].file == "program400.exe", f"{len(view.items)} rows")
+
+    # an open row keeps its place, its size and the selection while the numbers change
+    top = view.items[1]
+    view.move(1)
+    page._toggle(top)
+    ram[2] = 9 << 30
+    page.look()
+    pump(app, 0.5)
+    expect(view.items[1] is top and view.cursor == 1 and page.open is top, "the list moved below an open row")
+    page._toggle(top)
+    page.look()
+    expect(until(app, lambda: view.items[1].file == "program002.exe", 3), "not sorted again")
+    expect(view.items[view.cursor] is top, "the selection went to another program")
+
+    # nothing overlaps or sticks out, in any view and also in a narrow list
+    for name in guard.TASK_FILTERS:
+        page._keep("tasks_view", name)
+        for sort in guard.TASK_SORTS:
+            page._keep("tasks_sort", sort)
+        for row in view.items[1:3]:
+            page._toggle(row)
+            pump(app, 0.1)
+            low, high = view.map.span(view.items.index(row))
+            texts = [view.canvas.bbox(i) for i in view.canvas.find_all() if view.canvas.type(i) == "text"]
+            texts = [b for b in texts if low <= b[1] < high]
+            expect(all(b[3] <= high and b[0] >= 0 and b[2] <= view.width for b in texts), f"{name}: a text sticks out")
+            expect(not any(a[0] < b[2] - 1 and b[0] < a[2] - 1 and a[1] < b[3] - 1 and b[1] < a[3] - 1
+                           for i, a in enumerate(texts) for b in texts[i + 1:]), f"{name}: texts overlap")
+            page._toggle(row)
+
+    # ending: never without a question, never what is locked, and closing never becomes ending
+    page._keep("tasks_view", "all")
+    by, answers, asked = {r.file: r for r in view.items[1:]}, [False, True], []
+    page.confirm = lambda text, **k: (asked.append(text), answers.pop(0))[1]
+    page.PATIENCE = 300
+    for file, count in (("program398.exe", 0), ("program396.exe", 0), ("program394.exe", 2), ("program393.exe", 1)):
+        kinds = [func for text, func, kind in page._actions(by[file]) if kind in ("danger", "primary")]
+        expect(len(kinds) == count, f"{file}: {len(kinds)} ways to end it")
+    page.kill(by["program394.exe"])
+    pump(app, 0.2)
+    expect(asked and not ended, f"without an answer: {ended}")
+    page.kill(by["program394.exe"])
+    pump(app, 0.3)
+    expect(ended == ["program394.exe"], f"ended {ended}")
+    page.end(by["program392.exe"])
+    pump(app, 0.7)
+    expect(ended[1:] == [[392]] and by["program392.exe"].note == "tasks_still", f"closing: {ended}")
+    expect(t("tasks_still") in " ".join(view.canvas.itemcget(i, "text") for i in view.canvas.find_all() if view.canvas.type(i) == "text")
+           or by["program392.exe"] not in [view.items[i] for i in view._drawn], "it doesn't say that it is still open")
+    app.show(0)
+    pump(app, 0.5)
+    expect(page._look_job is None, "goes on measuring while another page is shown")
+    app.destroy()
+
+
 def tabs():
     """The tabs of the terminal, with a stand-in for the shell."""
     import core
@@ -505,7 +598,7 @@ def terminal():
 
 if __name__ == "__main__":
     try:
-        {"multitool": multitool, "example": example, "terminal": terminal, "flows": flows, "tabs": tabs}[sys.argv[1]]()
+        {"multitool": multitool, "example": example, "terminal": terminal, "flows": flows, "tabs": tabs, "tasks": tasks}[sys.argv[1]]()
     except Exception:
         problems.append(traceback.format_exc())
     print("\n".join(problems) or "ALL FINE")

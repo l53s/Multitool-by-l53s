@@ -108,12 +108,13 @@ TOOL_DEFAULTS = {
     "term_keep_output": False, "term_default_shell": "cmd", "term_history": False, "term_history_items": [],
     "prebuild_pages": True, "remember_window": True, "window": {},
     "tooltips": True,
-    "temp_age": "24h", "cam_watch": False, "wifi_watch": False,
+    "temp_age": "24h", "tasks_view": "apps", "tasks_sort": "ram", "cam_watch": False, "wifi_watch": False,
     "collapsed_groups": [], "recent_folders": {}, "launches": 0,
 }
 _CHOICES = {"motion": ("normal", "fast", "relaxed", "off"), "notify_done": ("off", "flash", "flash_sound"),
             "clock": ("24h", "12h", "off"), "temp_age": ("1h", "24h", "7d", "30d", "all"),
-            "term_default_shell": ("cmd", "powershell")}
+            "term_default_shell": ("cmd", "powershell"),
+            "tasks_view": ("apps", "all", "devices", "net"), "tasks_sort": ("cpu", "ram", "gpu", "name")}
 MAX_RECENT, MAX_HISTORY = 8, 200
 
 

@@ -16,7 +16,7 @@ from l53s_ui.brand import C
 from l53s_ui.canvaslist import CanvasList, CardCanvas
 from l53s_ui.widgets import animator, copyable, smooth_set, tooltip
 from guard_pages import (CameraPage, ConnectionsPage, DriversPage, FolderSizePage, KillSwitchPage, RamPage,
-                         SandboxPage, WifiPage, restart_as_admin)
+                         SandboxPage, TaskManagerPage, WifiPage, restart_as_admin)
 
 
 class SystemPage(Page):
@@ -1838,7 +1838,7 @@ class TerminalPage(Page):
         super().destroy()
 
 
-PAGES = [SystemPage, CleanupPage, BackupPage, TerminalPage, RamPage, NotesPage, SortPage, DuplicatesPage,
-         BiggestPage, FolderSizePage, HashPage, DownloadPage, ConvertPage, NetworkPage, ConnectionsPage,
+PAGES = [SystemPage, TaskManagerPage, CleanupPage, BackupPage, TerminalPage, RamPage, NotesPage, SortPage,
+         DuplicatesPage, BiggestPage, FolderSizePage, HashPage, DownloadPage, ConvertPage, NetworkPage, ConnectionsPage,
          IPLookupPage, ProxyCheckPage, LinkScanPage, DriversPage, WifiPage, SandboxPage, CameraPage,
          KillSwitchPage]

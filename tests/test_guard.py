@@ -473,5 +473,92 @@ class Files(unittest.TestCase):
         self.assertEqual(core._iso_date("?"), "")
 
 
+
+class TaskManager(unittest.TestCase):
+    CHROME, OTHER = r"C:\Chrome\chrome.exe", r"D:\Copy\chrome.exe"
+
+    def programs(self, critical=lambda pid: False, own=()):
+        self.paths = {10: self.CHROME, 11: self.CHROME, 12: self.OTHER, 13: r"C:\Windows\System32\svchost.exe", 14: ""}
+        return guard.Programs(4, own, path_of=lambda pid: self.paths.get(pid, ""), info_of=lambda path: ("", ""),
+                              store_of=lambda pid: "Microsoft.WindowsCamera_8wekyb3d8bbwe" if pid == 14 else "", critical=critical)
+
+    def sample(self, at, *processes, gpu=None, windows=None, connections=(), uses=()):
+        return guard.Sample(at, [guard.Process(*p) for p in processes], gpu, windows or {}, list(connections), list(uses))
+
+    def test_the_list_of_windows(self):
+        """Two entries as a 64-bit Windows lays them out; the name is given as an address."""
+        base, name = 0x7000, "a.exe".encode("utf-16-le")
+
+        def entry(step, pid, parent, length, address):
+            return (struct.pack("<IIqII", step, 1, 4096, 0, 0) + bytes(8) + struct.pack("<qqqHH4xQ", 1000, 30, 12, length, length, address)
+                    + bytes(8) + struct.pack("<QQ", pid, parent)).ljust(0x100, b"\0")
+        raw = entry(0x110, 4, 0, 0, 0) + name.ljust(16, b"\0") + entry(0, 77, 4, len(name), base + 0x100)
+        self.assertEqual(guard.parse_process_list(raw, base), [guard.Process(4, 0, "System", 1000, 42, 4096),
+                                                               guard.Process(77, 4, "a.exe", 1000, 42, 4096)])
+        self.assertEqual(guard.parse_process_list(b"", base), [])
+
+    def test_same_path_is_one_row(self):
+        rows = self.programs().update(self.sample(1, (10, 1, "chrome.exe", 5, 0, 100), (11, 10, "chrome.exe", 6, 0, 50), (12, 1, "chrome.exe", 7, 0, 9)))
+        self.assertEqual([(r.path, len(r.processes), r.ram) for r in rows], [(self.CHROME, 2, 150), (self.OTHER, 1, 9)])
+
+    def test_cpu(self):
+        def cpu(programs, at, *processes):
+            return [r.cpu for r in programs.update(self.sample(at, *processes))]
+        p, second = self.programs(), 10 ** 7
+        self.assertEqual(cpu(p, 100, (10, 1, "chrome.exe", 5, 0, 1)), [None])                             # nothing to compare with
+        self.assertEqual(cpu(p, 102, (10, 1, "chrome.exe", 5, 4 * second, 1)), [50.0])                    # 4 s in 2 s on 4 cores
+        self.assertEqual(cpu(p, 104, (10, 1, "chrome.exe", 5, 4 * second, 1), (11, 1, "chrome.exe", 9, second, 1)), [0.0])      # a new one has no value yet
+        self.assertEqual(cpu(p, 106, (10, 1, "chrome.exe", 99, 0, 1)), [None])                            # the same number, another process
+        self.assertEqual(cpu(p, 4000, (10, 1, "chrome.exe", 99, second, 1)), [None])                      # after standby
+
+    def test_gpu(self):
+        self.assertEqual(guard.gpu_engine("pid_4711_luid_0x00000000_0x0000C1E5_phys_0_eng_3_engtype_VideoDecode"),
+                         (4711, "luid_0x00000000_0x0000C1E5_phys_0_eng_3"))
+        self.assertIsNone(guard.gpu_engine("_Total"))
+        self.assertEqual(guard.busiest([("3d", 20.0), ("video", 30.0), ("3d", 15.0)]), 35.0)
+        self.assertIsNone(guard.busiest([]))
+        one = (10, 1, "chrome.exe", 5, 0, 1)
+        self.assertIsNone(self.programs().update(self.sample(1, one))[0].gpu)                             # can't be measured: not 0
+        self.assertEqual(self.programs().update(self.sample(1, one, gpu={}))[0].gpu, 0.0)
+
+    def test_camera_goes_by_the_whole_path(self):
+        uses = [{"device": "webcam", "key": self.OTHER.replace("\\", "#"), "until": None},
+                {"device": "microphone", "key": self.CHROME.replace("\\", "#"), "until": 5.0},
+                {"device": "microphone", "key": "Microsoft.WindowsCamera_8wekyb3d8bbwe", "until": None}]
+        rows = self.programs().update(self.sample(1, (10, 1, "chrome.exe", 5, 0, 1), (12, 1, "chrome.exe", 5, 0, 1),
+                                                  (14, 1, "WindowsCamera.exe", 5, 0, 1), uses=uses))
+        self.assertEqual([(r.camera, r.microphone) for r in rows], [(False, False), (True, False), (False, True)])
+
+    def test_internet(self):
+        def talk(pid, remote, state="ESTABLISHED"):
+            return {"proto": "tcp", "state": state, "remote": remote, "rport": 443, "pid": pid}
+        rows = self.programs().update(self.sample(1, *((pid, 1, "x", 5, 0, 1) for pid in (10, 12, 13)), connections=[
+            talk(10, "1.2.3.4"), talk(10, "192.168.0.9"), talk(12, "192.168.0.9"), talk(13, "127.0.0.1"), talk(13, "8.8.8.8", "TIME_WAIT")]))
+        self.assertEqual([r.net for r in rows], ["net", "lan", None])
+
+    def test_what_must_not_end(self):
+        one = [(pid, 1, name, 5, 0, 1) for pid, name in ((10, "chrome.exe"), (12, "chrome.exe"), (13, "svchost.exe"), (14, "other.exe"))]
+        rows = self.programs(critical={10: False, 12: True, 13: False}.get, own=(10,)).update(self.sample(1, *one))
+        self.assertEqual([r.locked for r in rows], ["tasks_own", "tasks_protected", "tasks_protected", "tasks_unknown"])
+        for row in rows:
+            self.assertEqual(guard.end_program(row, end=lambda pid, born: self.fail("ended")), (0, 1))
+
+    def test_ending(self):
+        row = self.programs().update(self.sample(1, (11, 10, "chrome.exe", 6, 0, 9), (10, 1, "chrome.exe", 5, 0, 1)))[0]
+        asked = []
+        self.assertEqual(guard.end_program(row, end=lambda pid, born: asked.append((pid, born)) or {10: "denied", 11: "gone"}[pid]), (1, 1))
+        self.assertEqual(asked, [(10, 5), (11, 6)])            # the one that started the other goes first
+
+    def test_rows_stay_and_keep_their_place(self):
+        p, a, b = self.programs(), (10, 1, "chrome.exe", 5, 0, 1), (12, 1, "zoom.exe", 5, 0, 2)
+        first = p.update(self.sample(1, a, b))
+        again = p.update(self.sample(3, a, b, (13, 1, "svchost.exe", 5, 0, 99)))
+        self.assertTrue(first[0] is again[0] and first[1] is again[1])
+        self.assertEqual([r.ram for r in guard.arrange(again, "all", "ram")], [99, 2, 1])
+        self.assertEqual([r.ram for r in guard.arrange(again, "all", "ram", shown=first)], [1, 2, 99])
+        self.assertEqual([r.file for r in guard.arrange(again, "all", "name", "ZOOM")], ["zoom.exe"])
+        self.assertEqual(guard.arrange(again, "apps", "ram"), [])
+
+
 if __name__ == "__main__":
     unittest.main()

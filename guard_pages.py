@@ -1,5 +1,6 @@
 """The modules around security and monitoring, and the watchers behind them that go on
 working while another page is shown."""
+import os
 import threading
 import time
 from pathlib import Path
@@ -10,11 +11,12 @@ import guard
 from core import human
 from l53s_ui import Meter, Page, button, font, label, section, t
 from l53s_ui import tokens
-from l53s_ui.brand import C
+from l53s_ui.brand import C, level_color
+from l53s_ui.canvaslist import CanvasList
 from l53s_ui.errors import error_detail
 from l53s_ui.jobs import Repeat
-from l53s_ui.widgets import ask, auto_wrap
-from l53s_ui.winapi import explore, system_path
+from l53s_ui.widgets import ask, auto_wrap, copy_text, popup, show_menu, toast
+from l53s_ui.winapi import close_windows, explore, system_path
 
 
 # ── watchers ──
@@ -254,6 +256,289 @@ class RamPage(GuardPage):
             self.term.ok(t("ram_done", human(freed)))
             self.look()
         self.bg(guard.clear_standby, done, busy=self.btn, failed=self.fail)
+
+
+class TaskManagerPage(GuardPage):
+    """What runs, what it uses, and a way to end it. The first item of the list is None: the
+    headings, which also sort."""
+    key = "tasks"
+    category = "system"
+    EVERY = 2000
+    PATIENCE = 5000                        # how long a program has to close by itself
+    MORE = 5                               # connections and processes that are listed
+
+    def build(self):
+        p = self.panel()
+        r = self.row(p, (tokens.SPACE_M, tokens.SPACE_S))
+        self.meters = {}
+        for i, (key, name) in enumerate((("cpu", "CPU"), ("ram", "RAM"), ("gpu", "GPU"))):
+            r.grid_columnconfigure(i, weight=1, uniform="meter")
+            self.meters[key] = Meter(r, name)
+            self.meters[key].grid(row=0, column=i, sticky="ew", padx=(tokens.SPACE_L if i else 0, 0))
+        r = self.row(p, (tokens.SPACE_XS, tokens.SPACE_M))
+        self.views = {t("tasks_v_" + name): name for name in guard.TASK_FILTERS}
+        self.view_sel = ctk.CTkSegmentedButton(r, values=list(self.views), height=tokens.H_CONTROL, font=font(),
+                                               command=lambda name: self._keep("tasks_view", self.views[name]))
+        self.view_sel.set(t("tasks_v_" + self.settings["tasks_view"]))
+        self.view_sel.pack(side="left")
+        self.pause = ctk.CTkSwitch(r, text=t("tasks_pause"), font=font(), progress_color=C.accent)
+        self.pause.pack(side="right")
+        self.search = ctk.CTkEntry(r, height=tokens.H_CONTROL, placeholder_text=t("search"))
+        self.search.pack(side="left", fill="x", expand=True, padx=tokens.SPACE_L)
+        self.search.bind("<KeyRelease>", lambda e: self._show())
+        self.note = self.note_line(p, "// " + t("tasks_note"), (0, tokens.SPACE_M))
+        self.list = CanvasList(self, self)
+        self.list.pack(fill="both", expand=True)
+        self.initial_focus = self.list.canvas
+        self.list.canvas.bind("<Delete>", lambda e: self._end_selected())
+        self.reader = guard.TaskReader()
+        self.programs = guard.Programs(os.cpu_count() or 1, (os.getpid(), os.getppid()))
+        self.rows, self.open, self._busy, self._look = [], None, False, {}
+        self.empty = self.empty_state(self.list.canvas, "e_tasks")
+
+    # ── measuring ──
+    def look(self):
+        if not self._busy and not self.pause.get() and self._root().state() != "iconic":
+            self._busy = True
+            self.bg(lambda: self._measure(self.reader.read()), self._measured, failed=self._failed, always=self._free)
+
+    def _measure(self, sample):            # in the background: it may read files
+        return self.programs.update(sample), guard.busiest(x for found in (sample.gpu or {}).values() for x in found), sample.gpu is not None
+
+    def _free(self):
+        self._busy = False
+
+    def _failed(self, error):
+        if not self.rows:                  # otherwise what is there stays, and the next try comes soon
+            self._job_failed(error)
+
+    def _measured(self, result):
+        self.rows, gpu, has_gpu = result
+        cpu, (used, total) = core.cpu_load("tasks"), core.ram()
+        self.meters["cpu"].set(cpu or 0, 100, "")
+        self.meters["ram"].set(used, total, human(used))
+        self.meters["gpu"].set(gpu or 0, 100, "" if has_gpu else t("tasks_no_gpu"))
+        self._show(True)
+
+    # ── the list ──
+    def _keep(self, name, value):
+        self.settings[name] = value
+        self._root().save_soon()
+        self._show()
+        self.list.jump(0)
+
+    def _settled(self):
+        """The order stays while somebody is about to click or reads the details."""
+        c = self.list.canvas
+        x, y = c.winfo_pointerx() - c.winfo_rootx(), c.winfo_pointery() - c.winfo_rooty()
+        return self.open is not None or (0 <= x < c.winfo_width() and 0 <= y < c.winfo_height())
+
+    def _show(self, live=False):
+        if self.empty is not None and self.rows:
+            self.empty.destroy()
+            self.empty = None
+        shown = self.list.items[1:]
+        rows = guard.arrange(self.rows, self.settings["tasks_view"], self.settings["tasks_sort"], self.search.get(),
+                             shown if live and self._settled() else None)
+        if self.open not in rows:
+            self.open = None
+        if len(rows) == len(shown) and all(a is b for a, b in zip(rows, shown)):
+            for row in rows:               # only what looks different is drawn again
+                if self._look.get(id(row)) != self._state(row):
+                    self._refresh(row)
+        else:
+            self.list.set_items([None, *rows], keep=live)
+        self._look = {id(row): self._state(row) for row in rows}
+        apps = sum(1 for r in self.rows if r.windows)
+        self.note.configure(text="// " + t("tasks_sum", apps, sum(r.microphone for r in self.rows), sum(r.camera for r in self.rows),
+                                            sum(r.net is not None for r in self.rows)) + " · " + t("tasks_note"))
+
+    def _state(self, row):
+        """Everything that can be seen of a row."""
+        details = self._details(row) if row is self.open else None
+        return row.name, len(row.processes), self._numbers(row), row.camera, row.microphone, row.net, row.note, details
+
+    def _refresh(self, row):
+        if row is self.open:
+            self.list.relayout()           # the details may need another number of lines
+        else:
+            self.list.redraw(row)
+
+    def _numbers(self, row):
+        return ("…" if row.cpu is None else f"{row.cpu:.1f} %", human(row.ram),
+                "–" if row.gpu is None else f"{row.gpu:.0f} %")
+
+    def _details(self, row):
+        """[(name, text)] below an open row."""
+        found = [(t("tasks_maker"), " · ".join(dict.fromkeys(x for x in (row.name, row.company) if x))),
+                 (t("tasks_path"), row.path or t("tasks_no_path"))]
+        if row.since:
+            seconds = max(0, time.time() - row.since)
+            found.append((t("tasks_since"), t("tasks_since_v", time.strftime("%Y-%m-%d %H:%M", time.localtime(row.since)),
+                                              int(seconds // 3600), int(seconds % 3600 // 60))))
+        found.append((t("tasks_minute"), "".join("▁▂▃▄▅▆▇█"[min(7, int(v / 12.5))] for v in row.history) or "…"))
+
+        def some(items):
+            return ", ".join(items[:self.MORE]) + (f"  {t('tasks_more', len(items) - self.MORE)}" if len(items) > self.MORE else "")
+        if row.remote:
+            found.append((t("tasks_net"), some([(f"[{a}]" if ":" in a else a) + f":{port}" + (f" ({t('cn_lan')})" if private else "")
+                                               for a, port, private in row.remote])))
+        found.append((t("tasks_pids"), some([f"{p.pid} ({human(p.ram)})" for p in row.processes])))
+        if row.locked:
+            found.append(("[!]", t(row.locked)))
+        return found
+
+    LINE = 34
+
+    def _lines(self, view, row):
+        left = view.px(150)
+        return [(name, view.wrap(text, view.width - left - view.px(20), tokens.FONT_SMALL)) for name, text in self._details(row)]
+
+    def row_height(self, view, row):
+        if row is None:
+            return view.px(30)
+        if row is not self.open:
+            return view.px(self.LINE)
+        line = view.font(tokens.FONT_SMALL)[2]
+        return view.px(self.LINE) + sum(line * len(lines) + view.px(4) for _, lines in self._lines(view, row)) + \
+            len(self._button_rows(view, row)) * view.px(tokens.H_SMALL + 6) + view.px(18)
+
+    def _button_rows(self, view, item):
+        """The buttons below the details, in as many lines as they need."""
+        lines, room = [[]], 0
+        for action in self._actions(item):
+            wide = view.font(tokens.FONT_BODY, True)[1] * (len(action[0]) + 4) + view.px(24 + 8)      # see Row.button()
+            if lines[-1] and room + wide > view.width - view.px(24):
+                lines.append([])
+                room = 0
+            lines[-1].append(action)
+            room += wide
+        return lines
+
+    def draw_row(self, row, item):
+        view, px = row.view, row.view.px
+        narrow = view.width < px(620)
+        # right edges of the columns
+        gpu = view.width - px(16)
+        ram = gpu if narrow else gpu - px(66)
+        cpu = ram - px(96)
+        marks = cpu - px(76)               # and to the left of it, in slots that never move
+        slots = (("camera", px(158)), ("microphone", px(106)), ("net", px(48)))
+        columns = [("cpu", cpu), ("ram", ram)] + ([] if narrow else [("gpu", gpu)])
+        middle = px(self.LINE) / 2
+        if item is None:
+            row.box(0, 0, view.width, px(29), C.panel)
+            for key, x, anchor in [("name", px(36), "w"), *((k, x, "e") for k, x in columns)]:
+                on = key == self.settings["tasks_sort"]
+                text = (t("n_name").upper() if key == "name" else key.upper()) + (" ▾" if on else "")
+                row.text(x, px(15), text, C.accent if on else C.muted, tokens.FONT_SMALL, True,
+                         row.action(lambda key=key: self._keep("tasks_sort", key)), C.text, anchor)
+            return
+        is_open = item is self.open
+        if is_open:
+            low, high = view.map.span(view.items.index(item))
+            row.box(0, 0, view.width, high - low - 1, C.panel)
+        toggle = row.action(lambda: self._toggle(item))
+        row.box(0, 0, view.width, px(self.LINE) - 1, C.panel if is_open else C.term, "", toggle, C.tint)
+        row.text(px(20), middle, "▾" if is_open else "▸", C.accent, part=toggle, anchor="center")
+        count = f"  {len(item.processes)}×" if len(item.processes) > 1 else ""
+        note = f"  ← {t(item.note)}" if item.note else ""
+        char = view.font()[1]
+        room = max(6, int((marks - px(158) - px(46)) / char) - len(count))
+        name = item.name if len(item.name) <= room else item.name[:room - 1] + "…"
+        width = lambda text: view.canvas.tk.call("font", "measure", view.font()[0], text)            # noqa: E731
+        while len(name) > 6 and width(name + count) > marks - px(158 + 36 + 8):
+            name = name[:-2] + "…"         # letters of another font can be wider
+        faint = C.muted if item.locked else C.text
+        row.text(px(36), middle, name + count, faint, part=toggle, anchor="w")
+        if note and len(name) + len(note) <= room:
+            row.text(view.canvas.bbox(row.ids[-1])[2], middle, note, C.warn, tokens.FONT_SMALL, part=toggle, anchor="w")
+        for what, back in slots:
+            value = getattr(item, what)
+            if value:
+                row.text(marks - back, middle, f"[{t('tasks_m_' + (value if what == 'net' else what))}]",
+                         C.warn if what != "net" else C.accent if value == "net" else C.muted, tokens.FONT_SMALL, True, toggle, anchor="w")
+        for (key, x), text in zip(columns, self._numbers(item)):
+            amount = {"cpu": (item.cpu or 0) / 100, "gpu": (item.gpu or 0) / 100, "ram": 0}[key]
+            row.text(x, middle, text, C.muted if text in "…–" else C.text if amount < 0.7 else level_color(amount), part=toggle, anchor="e")
+        if not is_open:
+            return
+        y = px(self.LINE) + px(2)
+        for name, lines in self._lines(view, item):
+            row.text(px(36), y, name, C.warn if name == "[!]" else C.muted, tokens.FONT_SMALL)
+            y += row.text(px(150), y, lines, C.text, tokens.FONT_SMALL) + px(4)
+        for actions in self._button_rows(view, item):
+            x = view.width - px(16)
+            for text, func, kind in actions:
+                x = row.button(x, y + px(6), text, func, kind) - px(8)
+            y += px(tokens.H_SMALL + 6)
+
+    def _actions(self, item):
+        found = []
+        if item.path:
+            found += [(t("tasks_copy"), lambda: copy_text(self, item.path), "ghost"),
+                      (t("tasks_folder"), lambda: core.open_in_explorer(item.path), "ghost")]
+        if not item.locked:
+            found.append((t("tasks_kill"), lambda: self.kill(item), "danger"))
+            if item.windows:
+                found.append((t("tasks_end"), lambda: self.end(item), "primary"))
+        elif item.locked == "tasks_unknown" and not core.is_admin():
+            found.append((t("as_admin"), lambda: restart_as_admin(self), "ghost"))
+        return found
+
+    def _toggle(self, item):
+        self.open = None if item is self.open else item
+        self.list.relayout()
+        self._look.pop(id(item), None)
+
+    def row_selectable(self, item):
+        return item is not None
+
+    def row_key(self, item, what):
+        if item is not None and what != "double":           # its two clicks have opened and closed it
+            self._toggle(item)
+
+    def row_menu(self, item, event):
+        m = popup(self)
+        for text, func, _ in reversed(self._actions(item)):
+            m.add_command(label=text, command=func)
+        show_menu(m, event.x_root, event.y_root)
+
+    # ── ending ──
+    def _end_selected(self):
+        item = self.list.items[self.list.cursor] if self.list.cursor else None
+        if item is not None and not item.locked:
+            self.end(item) if item.windows else self.kill(item)
+
+    def _still(self, item, seen):
+        """Of the processes from before, those that go on."""
+        return {(p.pid, p.born) for p in item.processes} & seen if any(r is item for r in self.rows) else set()
+
+    def end(self, item):
+        """Ask the program to close, as its X does. It is never forced to."""
+        seen = {(p.pid, p.born) for p in item.processes}
+        if not close_windows(item.windows):                    # a program with more rights than the Multitool
+            return toast(self._root(), t("tasks_denied", len(seen)), "warn")
+        item.note = "tasks_closing"
+        self._refresh(item)
+
+        def later():
+            item.note = "tasks_still" if self._still(item, seen) and item.windows else None
+            if any(row is item for row in self.list.items):
+                self._refresh(item)
+        self.later(self.PATIENCE, later)
+
+    def kill(self, item):
+        """End everything of the program at once, after a question that can't be switched off."""
+        question = t("tasks_explorer_q") + "\n\n" if item.file.lower() == "explorer.exe" else ""
+        if not self.confirm(question + t("tasks_kill_q", item.name, len(item.processes)), danger=True):
+            return
+
+        def done(result):
+            ended, denied = result
+            toast(self._root(), t("tasks_denied", denied) if denied else t("tasks_ended", item.name), "warn" if denied else "ok")
+            self.look()
+        self.bg(lambda: guard.end_program(item), done)
 
 
 # ── files ──

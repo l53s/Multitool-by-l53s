@@ -171,6 +171,116 @@ def end_process(pid):
         return False
 
 
+# ── programs, their windows and how to end them (each call has its signature made anew,
+# so no thread can change the one another thread is using) ──
+@functools.lru_cache(maxsize=None)
+def _call(library, name, restype, *argtypes):
+    f = _library(library)[name]
+    f.restype, f.argtypes = restype, argtypes
+    return f
+
+
+@functools.lru_cache(maxsize=None)
+def _library(name):
+    return dll(name)
+
+
+_PTR, _U32 = ctypes.c_void_p, ctypes.c_uint32
+
+
+def _open(pid, rights=0x1000):             # PROCESS_QUERY_LIMITED_INFORMATION
+    return _call("kernel32", "OpenProcess", _PTR, _U32, ctypes.c_int, _U32)(rights, 0, pid)
+
+
+def _close(handle):
+    _call("kernel32", "CloseHandle", ctypes.c_int, _PTR)(handle)
+
+
+def windows_of_programs():
+    """{pid: [window]} of all windows somebody can see. Store apps live inside a window of
+    ApplicationFrameHost.exe: it counts for the app itself. The desktop is none of them: asked to
+    close, it would offer to shut the PC down."""
+    user, found = "user32", {}
+    kind = ctypes.WINFUNCTYPE(ctypes.c_int, _PTR, ctypes.c_ssize_t)
+    owner = _call(user, "GetWindowThreadProcessId", _U32, _PTR, ctypes.POINTER(_U32))
+    name = _call(user, "GetClassNameW", ctypes.c_int, _PTR, ctypes.c_wchar_p, ctypes.c_int)
+    cloaked = _call("dwmapi", "DwmGetWindowAttribute", ctypes.c_long, _PTR, _U32, _PTR, _U32)
+
+    def pid_of(window):
+        pid = _U32()
+        owner(window, ctypes.byref(pid))
+        return pid.value
+
+    def class_of(window):
+        text = ctypes.create_unicode_buffer(64)
+        name(window, text, 64)
+        return text.value
+
+    def look(window, _):
+        hidden = _U32()
+        if (_call(user, "IsWindowVisible", ctypes.c_int, _PTR)(window)
+                and _call(user, "GetWindowTextLengthW", ctypes.c_int, _PTR)(window)
+                and not _call(user, "GetWindow", _PTR, _PTR, _U32)(window, 4)              # GW_OWNER: a dialog
+                and not (cloaked(window, 14, ctypes.byref(hidden), 4) == 0 and hidden.value)           # DWMWA_CLOAKED
+                and class_of(window) not in ("Progman", "WorkerW")):
+            pid = pid_of(window)
+            if class_of(window) == "ApplicationFrameWindow":
+                inside = []
+                child = kind(lambda w, _: (inside.append(pid_of(w)) if class_of(w) == "Windows.UI.Core.CoreWindow" else None, 1)[1])
+                _call(user, "EnumChildWindows", ctypes.c_int, _PTR, kind, ctypes.c_ssize_t)(window, child, 0)
+                pid = next((p for p in inside if p != pid), pid)
+            found.setdefault(pid, []).append(window)
+        return 1
+    _call(user, "EnumWindows", ctypes.c_int, kind, ctypes.c_ssize_t)(kind(look), 0)
+    return found
+
+
+def close_windows(windows):
+    """Ask them to close, as a click on their X does. The program may still ask about saving."""
+    post = _call("user32", "PostMessageW", ctypes.c_int, _PTR, _U32, ctypes.c_size_t, ctypes.c_ssize_t)
+    return sum(bool(post(window, 0x10, 0, 0)) for window in windows)                       # WM_CLOSE
+
+
+def store_name(pid):
+    """The family name of a store app ("Microsoft.WindowsCamera_8wekyb3d8bbwe"), "" for others."""
+    handle = _open(pid)
+    if not handle:
+        return ""
+    size, text = _U32(256), ctypes.create_unicode_buffer(256)
+    code = _call("kernel32", "GetPackageFamilyName", ctypes.c_long, _PTR, ctypes.POINTER(_U32), ctypes.c_wchar_p)(
+        handle, ctypes.byref(size), text)
+    _close(handle)
+    return text.value if code == 0 else ""
+
+
+def is_critical(pid):
+    """Whether Windows stops when this process ends. None: Windows doesn't say."""
+    handle = _open(pid)
+    if not handle:
+        return None
+    answer = ctypes.c_int()
+    ok = _call("kernel32", "IsProcessCritical", ctypes.c_int, _PTR, ctypes.POINTER(ctypes.c_int))(handle, ctypes.byref(answer))
+    _close(handle)
+    return bool(answer.value) if ok else None
+
+
+def end_exactly(pid, born):
+    """End the process that has this number and this start time: "ended", "gone" (it is over, or
+    the number belongs to another program now) or "denied"."""
+    handle = _open(pid, 0x1001)            # also PROCESS_TERMINATE
+    if not handle:
+        return "gone" if ctypes.get_last_error() == 87 else "denied"                       # ERROR_INVALID_PARAMETER
+    try:
+        times = [ctypes.c_uint64() for _ in range(4)]
+        if not _call("kernel32", "GetProcessTimes", ctypes.c_int, *[_PTR] * 5)(handle, *map(ctypes.byref, times)):
+            return "denied"
+        if times[0].value != born:
+            return "gone"
+        return "ended" if _call("kernel32", "TerminateProcess", ctypes.c_int, _PTR, _U32)(handle, 1) else "denied"
+    finally:
+        _close(handle)
+
+
 # ── a console of Windows without its window ──
 class _STARTUPINFO(ctypes.Structure):
     _fields_ = [("cb", ctypes.c_uint32), *((n, ctypes.c_void_p) for n in ("reserved", "desktop", "title")),
