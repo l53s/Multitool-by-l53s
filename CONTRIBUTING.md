@@ -5,7 +5,7 @@ Ideas, bug reports and pull requests are welcome.
 ## Run from source
 
 ```bat
-python -m pip install --user customtkinter yt-dlp
+python -m pip install --user -r requirements.txt
 pythonw main.py
 ```
 

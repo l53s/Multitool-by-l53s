@@ -324,6 +324,7 @@ class FolderSizePage(GuardPage):
             self.term.info(t("fs_unread", self.data.unread))
         if subs:
             self.term.info(t("fs_hint"))
+        self.say(self.term.info, t("fs_links"))
         self.to_top()
         self._up_state()
 

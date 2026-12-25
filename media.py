@@ -172,7 +172,7 @@ def download(url, fmt, quality, out_dir, on_line, cookies_browser=None, audio_bi
     def look(info, *, incomplete=False):
         """yt-dlp asks this about every video, and about a playlist before it opens it."""
         # the videos in a playlist have a number, the playlist itself has none
-        if "playlist" in info and not info.get("playlist_index") and info.get("playlist_count") != 1:
+        if info.get("playlist") and not info.get("playlist_index") and info.get("playlist_count") != 1:
             found.append(IsPlaylist(info.get("playlist_title") or info.get("playlist") or url, info.get("playlist_count")))
             raise yt_dlp.utils.DownloadCancelled("playlist")
     if playlist:

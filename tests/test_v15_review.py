@@ -479,7 +479,7 @@ class B3Brands(unittest.TestCase):
             self.assertIn("typo", codes(host), host)
         for host in ("paypal.co", "google.shop", "amazon.cm"):
             self.assertIn("ending", codes(host), host)
-        for host in ("amazon.com.be", "stearns.com", "1and1.com", "discord.gg", "google.fr", "amazon.eu", "dkb.de"):
+        for host in ("amazon.com.be", "stearns.com", "1and1.com", "discord.gg", "apple.co", "google.co", "google.fr", "amazon.eu", "dkb.de"):
             self.assertEqual(core.scan_link(host)["verdict"], "clean", host)
 
 
@@ -780,6 +780,9 @@ class DMedia(DataCase):
         self.assertEqual((e.exception.title, e.exception.count, list(folder.iterdir())), ("My list", None, []))        # a feed doesn't say how many
         load(playlist=True)
         self.assertEqual(sorted(f.name for f in folder.iterdir()), ["a [a].wav", "b [b].wav"])
+        url = f"http://127.0.0.1:{srv.server_port}/single.wav"
+        load()                             # one file is no playlist
+        self.assertIn("single [single].wav", [f.name for f in folder.iterdir()])
 
     def test_placeholders_in_the_folder(self):
         folder = self.tmp / "$HOME %(title)s"
@@ -789,7 +792,8 @@ class DMedia(DataCase):
 
     def test_playlist_is_asked_about(self):
         ask = self.download()["match_filter"]
-        for info in ({"title": "one video"}, {"playlist": "x", "playlist_index": 2, "playlist_count": 9}, {"playlist": "x", "playlist_count": 1}):
+        for info in ({"title": "one video"}, {"playlist": "x", "playlist_index": 2, "playlist_count": 9}, {"playlist": "x", "playlist_count": 1},
+                     {"playlist": None, "playlist_index": None}):       # what yt-dlp sets for every single video
             self.assertIsNone(ask(info, incomplete=True))
         self.assertNotIn("match_filter", self.download(playlist=True))
 
@@ -836,6 +840,64 @@ class EProject(unittest.TestCase):
     def test_version_stays(self):
         self.assertIn('VERSION = "1.5"', (ROOT / "main.py").read_text(encoding="utf-8"))
         self.assertTrue(i18n.S["cl_v15"])
+
+
+
+def program_file(folder, name, subsystem):
+    """The first bytes of an exe: 2 = with windows, 3 = for the console."""
+    head = b"MZ".ljust(60, b"\0") + (64).to_bytes(4, "little")
+    file = folder / name
+    file.write_bytes(head + b"PE\0\0".ljust(92, b"\0") + subsystem.to_bytes(2, "little") + bytes(40))
+    return str(file)
+
+
+class TerminalPrograms(DataCase):
+    """notepad.exe (5) with a helper (7), and ping.exe (6), all started in the shell (1)."""
+
+    def setUp(self):
+        super().setUp()
+        self.tree, self.ended, self.sent = {1: [(5, "notepad.exe")], 5: [(7, "helper.exe")]}, [], []
+        paths = {5: program_file(self.tmp, "w.exe", 2), 6: program_file(self.tmp, "c.exe", 3), 7: str(self.tmp / "gone.exe")}
+
+        def below(pid):
+            return [x for child in self.tree.get(pid, []) for x in (*below(child[0]), child)]
+        for name, value in (("descendants", below), ("program_path", paths.get), ("end_process", lambda pid: self.ended.append(pid) or True)):
+            self.patch(core, name, value)
+        self.shell = core.ShellSession.__new__(core.ShellSession)
+        self.shell.alive, self.shell.on_output, self.shell.screen = True, None, core.Screen(80, 25)
+        self.shell._lock, self.shell.proc, self.shell.write = threading.Lock(), types.SimpleNamespace(pid=1), self.sent.append
+
+    def test_what_kind_of_program(self):
+        self.assertTrue(winapi.window_program(program_file(self.tmp, "a.exe", 2)))
+        self.assertFalse(winapi.window_program(program_file(self.tmp, "b.exe", 3)))
+        self.assertFalse(winapi.window_program(""))
+
+    def test_stop_leaves_windows_alone(self):
+        self.shell.stop(0.1)
+        self.assertEqual(self.ended, [])
+        self.tree[1].append((6, "ping.exe"))
+        self.shell.stop(0.1)
+        self.assertEqual(self.ended, [6])
+
+    def test_clear_with_an_open_window(self):
+        self.shell.clear()
+        self.assertEqual(self.sent, ["\x1b", "cls\r"])
+
+    def test_paste_takes_no_control_characters(self):
+        self.shell.paste("a\x03b\tc\x1b[201~\nd")
+        self.assertEqual(self.sent, ["ab\tc[201~\rd"])
+
+
+class OnlineOnly(DataCase):
+    def test_duplicates_do_not_download(self):
+        for name in "ab":
+            (self.tmp / name).write_text("same")
+        self.patch(core, "_only_online", lambda st: True)
+        read = []
+        self.patch(core, "hashes", lambda *a: read.append(a))
+        online = []
+        self.assertEqual(core.find_duplicates(self.tmp, lambda f: None, online=online), [])
+        self.assertEqual((len(online), read), (2, []))
 
 
 if __name__ == "__main__":

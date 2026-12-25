@@ -303,6 +303,8 @@ class BrandApp(UiJobs, ctk.CTk):
             want = self.tool_settings["last_page"]
         return next((i for i, p in enumerate(self.PAGES) if p.key == want), 0)
 
+    RELOAD_ENDS = ("jobs",)                # what of leaving_ends() also stops when the pages are built again
+
     def leaving_ends(self):
         """What would stop if the app ended now: {name: question}."""
         names = ", ".join(dict.fromkeys(job.text for job in self.jobs_running))
@@ -1218,7 +1220,7 @@ class BrandApp(UiJobs, ctk.CTk):
     # ── apply settings: rebuild the whole UI behind a loading screen ──
     def may_reload(self):
         """The pages are built again, and their jobs end with them."""
-        return self.may_leave(known=[name for name in self.leaving_ends() if name != "jobs"])
+        return self.may_leave(known=[name for name in self.leaving_ends() if name not in self.RELOAD_ENDS])
 
     def _reload(self):
         self._show_overlay(self._do_reload)

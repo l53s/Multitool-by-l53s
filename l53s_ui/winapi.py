@@ -1,5 +1,6 @@
 """Small Windows calls (GUI-free). Each one falls back quietly where Windows isn't there."""
 import ctypes
+import functools
 import os
 import socket
 import subprocess
@@ -121,6 +122,38 @@ def descendants(pid, running=None, born=_born):
                 found.append((child, name))
                 todo.append(child)
     return found[::-1]
+
+
+def program_path(pid):
+    """The full path of a running program, "" if Windows doesn't say."""
+    try:
+        k32, ptr = dll("kernel32"), ctypes.c_void_p
+        k32.OpenProcess.restype, k32.CloseHandle.argtypes = ptr, (ptr,)
+        k32.QueryFullProcessImageNameW.argtypes = (ptr, ctypes.c_uint32, ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_uint32))
+        handle = k32.OpenProcess(0x1000, 0, pid)         # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ""
+        size = ctypes.c_uint32(32768)
+        text = ctypes.create_unicode_buffer(size.value)
+        ok = k32.QueryFullProcessImageNameW(handle, 0, text, ctypes.byref(size))
+        k32.CloseHandle(handle)
+        return text.value if ok else ""
+    except (AttributeError, OSError):
+        return ""
+
+
+@functools.lru_cache(maxsize=512)
+def window_program(path):
+    """True for a program made for windows (Notepad), False for one that uses the console, or if
+    that can't be read. A shell doesn't wait for the first kind."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(64)
+            f.seek(int.from_bytes(head[60:64], "little"))
+            pe = f.read(94)                # "PE", 20 bytes about the file, then the optional header
+        return head[:2] == b"MZ" and pe[:4] == b"PE\0\0" and int.from_bytes(pe[92:94], "little") == 2
+    except OSError:
+        return False
 
 
 def end_process(pid):

@@ -35,8 +35,8 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 # l53s_ui.storage / .i18n are GUI-free, so the logic here stays testable without tkinter
 from l53s_ui.jobs import Cancelled, check_cancel
-from l53s_ui.winapi import (CREATE_NO_WINDOW, PseudoConsole, descendants, dll, end_process, explore, run_hidden, system_path,
-                            windows_dir)
+from l53s_ui.winapi import (CREATE_NO_WINDOW, PseudoConsole, descendants, dll, end_process, explore, program_path,
+                            run_hidden, system_path, window_program, windows_dir)
 from l53s_ui.storage import (DATA_DIR, LEGACY_KEYS, SHARED_SETTINGS, atomic_write, data_file,
                              drop_legacy_keys, open_json, tool_settings_name, tool_slug)
 
@@ -516,11 +516,17 @@ def safe_to_delete(groups):
     return ok, skipped
 
 
-def find_duplicates(folder, progress, cancel=None, unread=None):
+def _only_online(st):
+    """Whether a file is in the cloud and not on this PC: reading it would download it."""
+    return bool(getattr(st, "st_file_attributes", 0) & (0x400000 | 0x40000 | 0x1000))    # recall on access, on open, offline
+
+
+def find_duplicates(folder, progress, cancel=None, unread=None, online=None):
     """Group identical files by content. Each group is (size, [(path, mtime), ...])
     sorted oldest-first. Symlinks are skipped; hardlinks (same device+inode) are
-    counted once — deleting them frees no space. What can't be read goes to the list `unread`."""
-    unread = [] if unread is None else unread
+    counted once — deleting them frees no space. What can't be read goes to the list `unread`,
+    what is only in the cloud to `online`."""
+    unread, online = [] if unread is None else unread, [] if online is None else online
     by_size = defaultdict(list)
     seen_inodes = set()
     for root, files in _walk(folder, unread, cancel):
@@ -532,6 +538,9 @@ def find_duplicates(folder, progress, cancel=None, unread=None):
                     continue
                 st = os.stat(_long(p))
                 if st.st_size <= 0:
+                    continue
+                if _only_online(st):
+                    online.append(p)
                     continue
                 ident = (st.st_dev, st.st_ino)
                 if st.st_ino and ident in seen_inodes:   # a hardlink to one already seen
@@ -1888,8 +1897,8 @@ _MULTI_TLDS = {"co.uk", "com.au", "co.jp", "com.br", "co.nz", "org.uk", "ac.uk",
 # These two-letter endings are open to everybody or known for typing errors (paypal.co, .cm).
 _ODD_COUNTRIES = {"co", "cm", "om", "ne", "me", "io", "ai", "cc", "tv", "ws", "to", "pw", "su", "la", "gg", "sh", "vc", "ly"}
 _BRAND_OTHER_DOMAINS = {"discord.gg", "discord.new", "discord.media", "facebook.net", "whatsapp.net", "netflix.net",
-                        "google.dev", "google.org", "google.net", "microsoft.net", "amazon.dev", "amazon.jobs",
-                        "amazon.science", "apple.news", "ebay.org", "telekom.net", "paypal.me", "steam.tv"}
+                        "google.co", "google.dev", "google.org", "google.net", "microsoft.net", "amazon.dev", "amazon.jobs",
+                        "amazon.science", "apple.co", "apple.news", "ebay.org", "telekom.net", "paypal.me", "steam.tv"}
 # characters of other alphabets that look like Latin letters
 _LOOK_ALIKE = dict(zip("авсԁеһіјӏмнопрԛѕтухԝүѵεικνορτυχωαβɡɩ", "abcdehijlmhonpqstyxwyveikvoptuxwabgi"))
 _SAME_LOOK = set("асԁеһіјӏорԛѕухԝүѵινορυαɡɩ")             # those that can't be told apart at all
@@ -2661,7 +2670,7 @@ class ShellSession:
             self._typed.put(text)
 
     def paste(self, text):
-        text = re.sub(r"\r?\n", "\r", text).replace("\x1b", "")
+        text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", "", re.sub(r"\r?\n", "\r", text))
         self.write(f"\x1b[200~{text}\x1b[201~" if self.screen.bracketed else text)
 
     def run(self, commands):
@@ -2678,7 +2687,7 @@ class ShellSession:
     def clear(self):
         """Empty the screen, and the lines above it. May block for a moment. A program that is
         running keeps its screen, only it knows what is on there."""
-        idle = self.alive and not self.running()
+        idle = self.alive and not self.busy()
         with self._lock:
             self.screen.forget_history()
         if idle:
@@ -2692,15 +2701,24 @@ class ShellSession:
         """[(pid, name)] of what runs in the shell, without the shell itself."""
         return [(pid, name) for pid, name in descendants(self.proc.pid) if name.lower() != "conhost.exe"]
 
+    def busy(self):
+        """[(pid, name)] of what the shell waits for: running() without programs that have a
+        window instead of the console, and without what those have started."""
+        found = self.running()
+        apart = {pid for pid, _ in found if window_program(program_path(pid))}
+        for pid in list(apart):
+            apart.update(child for child, _ in descendants(pid))
+        return [(pid, name) for pid, name in found if pid not in apart]
+
     def stop(self, patience=1.5):
-        """Ctrl+C, and what is still there after a moment is ended. Blocks. Returns how many
-        programs that were."""
-        found = [pid for pid, _ in self.running()]
+        """Ctrl+C, and what is still there after a moment is ended, but no program with a window
+        of its own. Blocks. Returns how many programs that were."""
+        found = [pid for pid, _ in self.busy()]
         self.write("\x03")
         end = time.monotonic() + patience
         while found and time.monotonic() < end:
             time.sleep(0.1)
-            found = [pid for pid, _ in self.running() if pid in found]
+            found = [pid for pid, _ in self.busy() if pid in found]
         return sum(end_process(pid) for pid in found)
 
     def close(self):

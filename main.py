@@ -54,8 +54,13 @@ class Multitool(BrandApp):
         core.repair_autostart()
         guard.repair_sandbox_menu(core.launch_command(), t("sbx_menu_text"))
 
+    RELOAD_ENDS = ("jobs", "terminal")
+
     def leaving_ends(self):
         found = super().leaving_ends()
+        terminal = next((p for p in self.pages.values() if p.key == "terminal"), None)
+        if terminal is not None and (names := terminal.busy_names()):
+            found["terminal"] = t("trm_leave_q", names)
         if self.guards.switch.state == "armed":
             found["killswitch"] = t("ks_close_armed")
         return found

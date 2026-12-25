@@ -1167,7 +1167,7 @@ class Console(Terminal):
         super().__init__(parent, **kw)
         self._first = self._count = 0      # the number of the line at the top of the widget, and how many there are
         self._app_keys = False
-        self._ansi, self._styles = brand.ansi_palette(), set()
+        self._ansi, self._styles, self._most_styles = brand.ansi_palette(), set(), self.MAX_STYLES
         inner = self._textbox
         inner.configure(spacing1=0, spacing2=0, spacing3=0, takefocus=True)
         for event in ("<End>", "<Control-c>", "<Control-C>"):
@@ -1226,9 +1226,27 @@ class Console(Terminal):
         self.clear()
         self._first = self._count = 0
 
+    MAX_STYLES = 512                       # Tk gets slow with thousands of tags
+
+    @staticmethod
+    def _soft(color):
+        """32 steps for red, green and blue: nobody sees the difference, and there are fewer tags."""
+        if not isinstance(color, str):
+            return color
+        return "#" + "".join(f"{round(int(color[i:i + 2], 16) / 255 * 31) * 255 // 31:02x}" for i in (1, 3, 5))
+
+    def _drop_styles(self):
+        """Forget the looks that no line uses any more."""
+        inner = self._textbox
+        for name in [name for name in self._styles if not inner.tag_nextrange(name, "1.0")]:
+            inner.tag_delete(name)
+            self._styles.discard(name)
+        self._most_styles = max(self.MAX_STYLES, 2 * len(self._styles))
+
     def _tags(self, style, cursor):
         if cursor:
             return ("cursor",)
+        style = (self._soft(style[0]), self._soft(style[1]), *style[2:])
         if not any(style):                 # also 0: black letters, but they are not False
             if style[0] is None and style[1] is None:
                 return ()
@@ -1248,6 +1266,8 @@ class Console(Terminal):
         """Draw what has changed."""
         inner, first, lines = self._textbox, self._first, screen.lines
         self._app_keys = screen.app_keys
+        if len(self._styles) > self._most_styles:
+            self._drop_styles()
         self._drop_hint()
         inner.configure(state="normal")
         if self._count and screen.first >= first + self._count:

@@ -274,6 +274,25 @@ def tabs():
         expect(page.tab is wanted, f"{key} went to the wrong tab")
     expect(page.shell_sel.get() == t("trm_cmd"), "the switch shows the other tab's shell")
 
+    # nothing that runs ends without a question, and several lines are not run by accident
+    first.session.proc.busy = [(9, "robocopy.exe")]
+    expect("robocopy.exe" in app.leaving_ends().get("terminal", ""), f"closing the app: {app.leaving_ends()}")
+    l53s_ui.shell.ask = lambda app, title, text, **k: (asked.append(text), "no")[1]
+    expect(not app.may_reload() and len(asked) == 1, f"a new look: {asked}")
+    page._select(first)
+    answers[:], three = [False, False, True], first.session.proc
+    page._ask_restart()
+    pump(app, 0.3)
+    expect(len(asked) == 2 and three.alive and first.session.proc is three, f"restart: {asked}")
+    three.sent = ""
+    for text in ("dir\r\n", "one\ntwo\n", "one\ntwo\n"):
+        page._typed(first, text, True)
+    pump(app, 0.3)
+    expect(three.sent == "dirone\rtwo\r" and len(asked) == 4 and "two" in asked[-1], f"pasting: {three.sent!r} {asked}")
+    three.busy = []
+    page._select(second)
+    asked.clear()
+
     # closing: asks only if something runs, and takes the shell along
     two.busy, answers[:] = [(7, "ping.exe")], [False, True]
     close(second)
@@ -441,6 +460,34 @@ def terminal():
     inner.event_generate("<Key>", keysym="x")
     pump(app, 0.1)
     expect(typed == [("x", False)] and console._follow, f"typing gives {typed}")
+
+    # thousands of colors: the looks that are gone are forgotten
+    screen = core.Screen(80, 10)
+    for n in range(40):
+        screen.feed("\x1b[H" + "".join(f"\x1b[38;2;{(n * 7 + i) % 256};{i % 256};{n * 5 % 256}m#" for i in range(700)))
+        console.show(screen.take())
+    expect(len(console._styles) < 3 * console.MAX_STYLES, f"{len(console._styles)} tags")
+
+    # a list that changes its order between pressing and letting go: no click on another row
+    hit, rows = [], ["chrome", "explorer"]
+    owner = types.SimpleNamespace(row_height=lambda view, item: 30, row_selectable=lambda item: True, row_key=lambda item, what: None,
+                                  draw_row=lambda row, item: row.button(200, 3, "END", lambda: hit.append(item)))
+    from l53s_ui.canvaslist import CanvasList
+    with widgets.building():               # as for every page
+        view = CanvasList(app, owner)
+    view.place(x=0, y=0, relwidth=1, relheight=1)
+    view.set_items(rows)
+    pump(app, 0.5)
+    for order, wanted in ((rows[::-1], []), (rows, ["chrome"])):
+        view.set_items(rows)
+        app.update()
+        press = types.SimpleNamespace(x=170, y=15)
+        view._press(press)
+        view.set_items(order, keep=True)
+        app.update()
+        view._release(press)
+        expect(hit == wanted, f"clicked {hit}")
+    view.destroy()
 
     # Ctrl+C copies what is selected (without the spaces at the ends of lines), then it stops again
     screen = core.Screen(40, 10)

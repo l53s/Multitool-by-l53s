@@ -260,14 +260,14 @@ class DuplicatesPage(Page):
 
     def _scan(self, folder):
         self.clear(f"[*] {t('working')}")
-        unread = []
+        unread, online = [], []
 
         def progress(f):
             smooth_set(self.bar, f)
             self.job_progress(self.btn, f)
         # throttled: a scan reports once per file, far too often to redraw the bar each time
-        self.bg(lambda cancel: core.find_duplicates(folder, self.throttled(progress), cancel, unread),
-                lambda groups: self.done(groups, len(unread)),
+        self.bg(lambda cancel: core.find_duplicates(folder, self.throttled(progress), cancel, unread, online),
+                lambda groups: self.done(groups, len(unread), len(online)),
                 self.del_btn, busy=self.btn, cancel=threading.Event(), text=t("job_scan"),
                 always=lambda: smooth_set(self.bar, 0, animate=False), failed=self._scan_failed,
                 cancelled=lambda: self.clear(f"[!] {t('cancelled')}"))
@@ -281,10 +281,10 @@ class DuplicatesPage(Page):
         self.list.set_items([message] if message else [])
         self.update_summary()
 
-    def done(self, groups, unread=0):
+    def done(self, groups, unread=0, online=0):
         self.bar.set(1)
         self.clear()
-        missing = [f"[!] {t('fs_unread', unread)}"] if unread else []
+        missing = [f"[!] {t(key, n)}" for key, n in (("fs_unread", unread), ("dup_online", online)) if n]
         if not groups:
             return self.list.set_items([f"[+] {t('nodupes')}", *missing])
         # members arrive oldest first
@@ -1463,7 +1463,7 @@ class TerminalPage(Page):
         top = self.panel()
         r = self.row(top, (tokens.SPACE_M, 10))
         self.shell_sel = ctk.CTkSegmentedButton(r, values=[t("trm_ps"), t("trm_cmd")],
-                                                command=lambda *_: self._restart())
+                                                command=lambda *_: self._ask_restart())
         self.shell_sel.set(t("trm_ps" if self.settings["term_default_shell"] == "powershell" else "trm_cmd"))
         self.shell_sel.pack(side="left")
         self.admin_sw = ctk.CTkSwitch(r, text=t("trm_admin"), command=self._toggle_admin,
@@ -1472,7 +1472,7 @@ class TerminalPage(Page):
         if core.is_admin():
             self.admin_sw.select()
             self.admin_sw.configure(state="disabled")
-        button(r, t("trm_restart"), self._restart, kind="ghost").pack(side="right")
+        button(r, t("trm_restart"), self._ask_restart, kind="ghost").pack(side="right")
         stop = button(r, t("trm_stop"), self._stop, kind="danger")
         stop.pack(side="right", padx=tokens.SPACE_S)
         tooltip(stop, "tip_stop")
@@ -1601,6 +1601,25 @@ class TerminalPage(Page):
             tab.session.close()
         tab.session = None
 
+    def busy_names(self):
+        """What the shells of all tabs wait for, as a text; "" if they are all idle."""
+        return ", ".join(dict.fromkeys(name for tab in self._tabs if tab.session and tab.session.alive
+                                       for _, name in tab.session.busy()))
+
+    def _ask_restart(self):
+        """The user wants a new shell: ask first if that ends something."""
+        tab = self.tab
+
+        def then(busy):
+            if tab is not self.tab:
+                return                     # another tab was chosen while Windows was asked
+            names = ", ".join(dict.fromkeys(name for _, name in busy))
+            if names and not self.confirm(t("trm_restart_q", names), danger=True):
+                self.shell_sel.set(t("trm_ps" if tab.shell == "powershell" else "trm_cmd"))
+            else:
+                self._restart()
+        self.quick(tab.session.busy if tab.session and tab.session.alive else list, then)
+
     def _restart(self):
         """Start the shell of the tab in front (again)."""
         tab = self.tab
@@ -1648,8 +1667,19 @@ class TerminalPage(Page):
             if "\r" in text:
                 self._restart()
             return
+        if pasted and not tab.session.screen.bracketed:
+            lines = text.strip("\r\n").splitlines()
+            if len(lines) < 2:
+                text = "".join(lines)      # a line break at its end would run it at once
+            elif not self._may_paste(lines) or tab.session is None:
+                return
         (tab.session.paste if pasted else tab.session.write)(text)
         self.ui_wake()
+
+    def _may_paste(self, lines):
+        """Every line break starts what stands before it, so show it first."""
+        shown = [line[:80] + ("…" if len(line) > 80 else "") for line in lines[:6]]
+        return self.confirm(t("trm_paste_q", len(lines), "\n".join(shown + ["…"] * (len(lines) > 6))), danger=True)
 
     def _stop(self):
         """End the program that runs in the shell. The session stays, with its folder and variables."""
@@ -1677,7 +1707,7 @@ class TerminalPage(Page):
             else:
                 self.clear()
         if session is not None and session.alive:
-            self.quick(session.running, then)
+            self.quick(session.busy, then)
 
     def _run_command(self, commands):
         if self.session is None or not self.session.alive:
@@ -1686,11 +1716,12 @@ class TerminalPage(Page):
         if self.session:
             self.session.run(commands)
             self.ui_wake()
+        return self.session is not None
 
     def _send(self):
         self._remember(self.cmd.get())
-        self._run_command(self.cmd.get())
-        self.cmd.delete(0, "end")
+        if self._run_command(self.cmd.get()):
+            self.cmd.delete(0, "end")      # it stays there if no shell could be started
 
     # ── history ──
     def _remember(self, command):

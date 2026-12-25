@@ -284,10 +284,10 @@ class CanvasList(CanvasView):
         return None
 
     def _place_of(self, part):
-        """(row, which of its parts): stays the same when the row is drawn again."""
+        """(item, which of its parts): stays the same when the row is drawn again or moves."""
         for i, ids in self._drawn.items():
             if part in ids:
-                return i, [x for x in ids if isinstance(x, str)].index(part)
+                return self.items[i], [x for x in ids if isinstance(x, str)].index(part)
         return None
 
     def _point(self, part):
