@@ -119,24 +119,44 @@ The sidebar groups the 24 modules into **System · Files · Media · Network · 
 
 <table>
   <tr>
-    <td align="center"><img src="screenshots/terminal.png" alt="Terminal"><br><sub><b>Terminal</b> — real PowerShell/CMD, shortcuts, admin</sub></td>
+    <td align="center"><img src="screenshots/terminal.png" alt="Terminal"><br><sub><b>Terminal</b> — real PowerShell/CMD in tabs, with live output</sub></td>
+    <td align="center"><img src="screenshots/tasks.png" alt="Task manager"><br><sub><b>Task manager</b> — CPU, RAM, GPU, camera, mic and internet per app</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="screenshots/connections.png" alt="Connections"><br><sub><b>Connections</b> — which programs talk to the internet</sub></td>
     <td align="center"><img src="screenshots/linkscan.png" alt="Link scanner"><br><sub><b>Link scanner</b> — phishing check with a verdict</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="screenshots/wifi.png" alt="Wi-Fi guard"><br><sub><b>Wi-Fi guard</b> — spots copied networks, random MAC</sub></td>
+    <td align="center"><img src="screenshots/drivers.png" alt="Driver check"><br><sub><b>Driver check</b> — against Microsoft's list</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="screenshots/sandbox.png" alt="Sandbox"><br><sub><b>Sandbox</b> — open suspicious files in Windows Sandbox</sub></td>
+    <td align="center"><img src="screenshots/camguard.png" alt="Cam/mic alert"><br><sub><b>Cam/mic alert</b> — who used camera and microphone</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="screenshots/killswitch.png" alt="VPN kill switch"><br><sub><b>VPN kill switch</b> — no VPN, no internet</sub></td>
+    <td align="center"><img src="screenshots/foldersize.png" alt="Folder sizes"><br><sub><b>Folder sizes</b> — what fills your drive, level by level</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="screenshots/system.png" alt="System info"><br><sub><b>System info</b> — CPU/RAM usage, GPU + driver, temps</sub></td>
+    <td align="center"><img src="screenshots/ram.png" alt="RAM cleaner"><br><sub><b>RAM cleaner</b> — empties the standby memory</sub></td>
   </tr>
   <tr>
     <td align="center"><img src="screenshots/proxychecker.png" alt="Proxy checker"><br><sub><b>Proxy checker</b> — alive vs dead, with latency</sub></td>
     <td align="center"><img src="screenshots/iplookup.png" alt="IP lookup"><br><sub><b>IP lookup</b> — location, ISP, ASN, flags</sub></td>
   </tr>
   <tr>
-    <td align="center"><img src="screenshots/system.png" alt="System info"><br><sub><b>System info</b> — CPU/RAM usage, GPU + driver, temps</sub></td>
-    <td align="center"><img src="screenshots/download.png" alt="Media download"><br><sub><b>Download</b> — MP3 / MP4 up to 4K</sub></td>
+    <td align="center"><img src="screenshots/download.png" alt="Download"><br><sub><b>Download</b> — MP3 / MP4 up to 4K</sub></td>
+    <td align="center"><img src="screenshots/convert.png" alt="Convert"><br><sub><b>Convert</b> — video/audio → MP3</sub></td>
   </tr>
   <tr>
     <td align="center"><img src="screenshots/settings.png" alt="Settings"><br><sub><b>Settings</b> — in the menu, 13 schemes & light mode</sub></td>
     <td align="center"><img src="screenshots/whatsnew.png" alt="What's new"><br><sub><b>What's new</b> — the 🔔 bell, all versions in tabs</sub></td>
   </tr>
   <tr>
-    <td align="center"><img src="screenshots/convert.png" alt="Convert to MP3"><br><sub><b>Convert</b> — video/audio → MP3</sub></td>
     <td align="center"><img src="screenshots/backup.png" alt="Backup"><br><sub><b>Backup</b> — save & restore your data</sub></td>
+    <td align="center"><img src="screenshots/cleanup.png" alt="Cleanup"><br><sub><b>Cleanup</b> — empty folders and old temp files</sub></td>
   </tr>
   <tr>
     <td align="center"><img src="screenshots/notes.png" alt="Notes"><br><sub><b>Notes</b></sub></td>
