@@ -191,6 +191,8 @@ class BrandApp(UiJobs, ctk.CTk):
             for ms in (300, 1000, 2500):
                 self.after(ms, self._taskbar_only_icon)
         self.title(f"l53s // {self.NAME}")
+        # with a size other than 100 % customtkinter holds the window at 600 × 500 for a second
+        self.maxsize(self._max_width, self._max_height)
         self.minsize(*self.MIN_SIZE)
         self._restore_window()
         self.grid_columnconfigure(1, weight=1)

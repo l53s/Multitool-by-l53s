@@ -308,6 +308,8 @@ def tasks():
     app.geometry("980x640")
     app.show(next(i for i, p in enumerate(app.PAGES) if p.key == "tasks"))
     page = lambda: app.pages[app.current]                       # noqa: E731
+    pump(app, 0.2)
+    expect(app.winfo_width() >= 980, f"the window opens too small: {app.winfo_geometry()}")
     expect(until(app, lambda: len(page().list.items) > 1), "no programs")
     page, view = page(), page().list
     page._settled = lambda: page.open is not None               # wherever the pointer is
@@ -348,7 +350,8 @@ def tasks():
     last = max(i for i in view._drawn if view.map.span(i)[1] <= view.position() + view.view_height())
     page._toggle(view.items[last])
     pump(app, 0.6)
-    expect(view.map.span(last)[1] <= view.position() + view.view_height() + 1, "the buttons of an open row are out of sight")
+    low, high = view.map.span(last)        # with large letters it may be higher than the list itself
+    expect(high <= view.position() + view.view_height() + 1 or high - low > view.view_height(), "the buttons of an open row are out of sight")
     page._toggle(view.items[last])
 
     # ending: never without a question, never what is locked, and closing never becomes ending
@@ -597,7 +600,8 @@ def terminal():
     pump(app, 0.8)
     console = app.pages[0].console
     inner = console._textbox
-    expect(sizes and sizes[-1] == console.fitting(), f"the size is {sizes}")
+    expect(until(app, lambda: sizes and sizes[-1] == console.fitting(), 5),
+           f"told {sizes}, it is {console.fitting()} in {console.winfo_width()}x{console.winfo_height()} of {app.winfo_geometry()}")
 
     # what it shows is always what the screen holds, however it got there
     rnd, screen = random.Random(3), core.Screen(40, 8, history=30)
