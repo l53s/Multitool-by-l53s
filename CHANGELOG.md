@@ -2,7 +2,7 @@
 
 The same texts as in the app (🔔 next to the title).
 
-## 1.5 — in progress
+## [1.5](https://github.com/l53s/windows-multitool/releases/tag/v1.5) — 2026-12-26
 
 ### New: security
 
